@@ -300,6 +300,15 @@ class SpatialIndexManager:
             return matches[0]
         return None, 0.0, "unmatched"
 
+    def _prepared_footprint(self, idx):
+        """shapely prepared footprint `idx` (fast repeated contains tests)."""
+        cache = self.__dict__.setdefault("_prepared_cache", {})
+        p = cache.get(idx)
+        if p is None or p[0] is not self.footprint_polygons[idx]:
+            from shapely.prepared import prep
+            p = cache[idx] = (self.footprint_polygons[idx], prep(self.footprint_polygons[idx]))
+        return p[1]
+
     def match_feature_geometry(
         self,
         poly_geom_or_coords: Union[Polygon, Point, List[Tuple[float, float]], Any],
@@ -315,6 +324,7 @@ class SpatialIndexManager:
         if not self.image_records:
             return []
 
+        ring = None         # (n, 2) array of a plain ring: the fast path below
         if isinstance(poly_geom_or_coords, list):
             if len(poly_geom_or_coords) < 3:
                 if len(poly_geom_or_coords) == 1:
@@ -322,7 +332,12 @@ class SpatialIndexManager:
                 else:
                     poly_geom = Polygon(poly_geom_or_coords)
             else:
-                poly_geom = Polygon(poly_geom_or_coords)
+                try:
+                    ring = np.asarray(poly_geom_or_coords, dtype=np.float64)[:, :2]
+                    poly_geom = Polygon(ring)       # from an array: no per-vertex Python loop
+                except Exception:
+                    ring = None
+                    poly_geom = Polygon(poly_geom_or_coords)
         else:
             poly_geom = poly_geom_or_coords
 
@@ -337,8 +352,14 @@ class SpatialIndexManager:
                 # _get_wgs84_transformer.
                 transformer = self._get_wgs84_transformer(shapefile_crs)
                 if transformer is not None:
-                    from shapely.ops import transform
-                    geom_wgs84 = transform(transformer.transform, poly_geom)
+                    if ring is not None and len(ring) >= 3:
+                        # one array call instead of shapely.ops.transform's
+                        # per-geometry rebuild (most of the import time)
+                        x, y = transformer.transform(ring[:, 0], ring[:, 1])
+                        geom_wgs84 = Polygon(np.column_stack((x, y)))
+                    else:
+                        from shapely.ops import transform
+                        geom_wgs84 = transform(transformer.transform, poly_geom)
             except Exception as e:
                 logging.debug("Failed to reproject feature geometry to EPSG:4326: %s", e)
 
@@ -356,6 +377,11 @@ class SpatialIndexManager:
                     if g_b[2] < fp_b[0] or g_b[0] > fp_b[2] or g_b[3] < fp_b[1] or g_b[1] > fp_b[3]:
                         continue
                     try:
+                        # A crown well inside an image (the usual case) has
+                        # all of its area on it: no exact intersection needed.
+                        if g_b[0] >= fp_b[0] and g_b[2] <= fp_b[2] and g_b[1] >= fp_b[1] and g_b[3] <= fp_b[3]                                 and self._prepared_footprint(idx).contains(geom_wgs84):
+                            matches.append((self.image_records[idx]['filepath'], 1.0, "footprint_overlap"))
+                            continue
                         if min_overlap_ratio <= 0.0:
                             if footprint.intersects(geom_wgs84) or geom_wgs84.intersects(footprint):
                                 matches.append((self.image_records[idx]['filepath'], 1.0, "footprint_overlap"))

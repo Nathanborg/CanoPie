@@ -95,6 +95,22 @@ fast functions (wrapped in try/except — the app runs without NumExpr/Numba ins
    1-2 ms on Windows). Every sidecar writer must REPLACE the file (`polygon_lod.dump_sidecar`:
    temp file + os.replace), never write into it, or a linked crown changes on both images. A
    linked record pins its own `root` (`LazyPolygonRecord(pinned=...)`, kept in the overview).
+   - **Where a copy goes:** between georeferenced images with different frames,
+     `ProjectTab._georef_point_map` places the crown on the same GROUND instead: an affine
+     fitted to the georeference, a real copy, not a link. A stored viewer alignment wins over
+     the georeference. On the BCI mosaics the same ground sat ~11,000 × 6,600 px apart.
+   - **Jobs:** they are built once per image pair and ordered crown by crown, so a process
+     chunk parses each source sidecar once for all its targets (`run_job(cache=)`). A target
+     that already is the very same file is skipped.
+   - **Copy to all roots** (`broadcast`): when nothing pairs two images (no common name
+     suffix, no common size), every image of the target root gets the crowns. It used to be one
+     image by position.
+   - **Shapefile import:** each feature goes on every image that covers it (import option,
+     default), placed by that image's own georeference. Matching starts with a quick "fully
+     inside" prepared-footprint test. The CRS step is shared by the images of one feature.
+     Points stay (n, 2) arrays to the writer: 36 M BCI vertices are 0.6 GB as arrays against
+     ~5 GB as lists, and the worker's `finished` signal is `object`, not a `dict` deep-copied
+     to a QVariantMap.
 4. **ImageEditorDialog** applies non-destructive per-image edits saved as **.ax** sidecars.
 5. **MachineLearningManager** trains sklearn models from polygon labels and/or applies a
    model during CSV export. Heavy pixel math is offloaded to **performance.py** when available.

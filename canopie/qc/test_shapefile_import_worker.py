@@ -148,7 +148,7 @@ def test_imported_geometry_lands_inside_the_image(geo_project, tmp_path):
     for group, fmap in data.items():
         for fp, rec in fmap.items():
             pts = rec['points']
-            assert pts, f"{group}: no points"
+            assert len(pts), f"{group}: no points"
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
             assert 0 <= min(xs) and max(xs) <= W, f"{group}: x out of range {min(xs)}..{max(xs)}"
@@ -157,15 +157,30 @@ def test_imported_geometry_lands_inside_the_image(geo_project, tmp_path):
 
 
 def test_imported_records_are_json_serialisable(geo_project, tmp_path):
-    """Coordinates must be plain floats -- the reader builds them from a numpy
-    buffer, and mixed scalar types are a trap for anything downstream."""
+    """Coordinates must be plain floats once written -- the reader builds them
+    from a numpy buffer, and mixed scalar types are a trap for anything
+    downstream.
+
+    The worker hands points over as (n, 2) float64 arrays (2026-11-17: a BCI
+    crown map placed on every image that covers it is ~36 M vertices, 0.6 GB as
+    arrays against ~5 GB as Python lists), and the sidecar writer
+    (polygon_bulk.sidecar_payload) turns them into plain floats. So: arrays of
+    float64 here, plain floats in what is written."""
+    import numpy as np
+    from canopie import polygon_bulk
     shp = _write_shp(tmp_path, "inside", _inside(4), geo_project['wkt'])
     data, _, errs, _ = _run([shp], geo_project['info'], tmp_path)
     assert errs == []
 
-    blob = json.dumps(data)          # must not raise
-    assert json.loads(blob)
     for fmap in data.values():
+        for rec in fmap.values():
+            pts = rec['points']
+            assert isinstance(pts, np.ndarray) and pts.dtype == np.float64 and pts.shape[1] == 2
+    written = {g: {fp: polygon_bulk.sidecar_payload(rec, g, "1") for fp, rec in fmap.items()}
+               for g, fmap in data.items()}
+    blob = json.dumps(written)       # must not raise
+    assert json.loads(blob)
+    for fmap in written.values():
         for rec in fmap.values():
             for x, y in rec['points']:
                 assert type(x) is float and type(y) is float, (

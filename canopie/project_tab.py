@@ -9338,8 +9338,23 @@ class ProjectTab(QtWidgets.QWidget):
         jobs where the source file is current; copies otherwise."""
         from . import polygon_bulk
         jobs = []
-        for t, info in tinfo.items():
-            for g, key, rec in srcs:
+        pm_cache = {}           # (source key, target) -> point map: once per image pair, not per crown
+
+        def _pm(key, t):
+            k = (key, t)
+            if k not in pm_cache:
+                pm = self._aligned_point_map(key, t)
+                if pm is None:
+                    # georeferenced images with different frames: the same
+                    # ground through the georeference, not the same fraction
+                    pm = self._georef_point_map(key, t)
+                pm_cache[k] = pm
+            return pm_cache[k]
+
+        # crown by crown (each crown to every target): a writer reading a
+        # source sidecar then reuses it for all the images it goes to
+        for g, key, rec in srcs:
+            for t, info in tinfo.items():
                 old_key = info["existing"].get(g)
                 if old_key is not None and not replace:
                     continue
@@ -9352,7 +9367,13 @@ class ProjectTab(QtWidgets.QWidget):
                     "tag": "%s_%d" % (tag, len(jobs)),
                 }
                 cur = self._source_sidecar_if_current(g, key, rec)
-                pm = self._aligned_point_map(key, t)
+                pm = _pm(key, t)
+                if pm is None and cur and old_key is not None and os.path.exists(job["sidecar"]):
+                    try:
+                        if os.path.samefile(cur, job["sidecar"]):
+                            continue        # already this very file (a link from an earlier copy)
+                    except OSError:
+                        pass
                 if pm is not None:
                     # Viewer alignment: placed on the same ground, not the same
                     # fraction -- a real copy, never a hard link
@@ -9369,6 +9390,59 @@ class ProjectTab(QtWidgets.QWidget):
                     job["src"] = dict(rec)                      # in-memory edits win
                 jobs.append(job)
         return jobs
+
+    #: a georeference placement differing from the same-fraction one by less
+    #: than this (raw px, anywhere on the frame) keeps the fast same-fraction
+    #: copy (a hard link)
+    GEOREF_COPY_MIN_PX = 0.5
+
+    def _georef_point_map(self, fp_a, fp_b):
+        """Point map (view_alignment.map_record_points) placing a crown of
+        georeferenced image `fp_a` on the same ground of georeferenced image
+        `fp_b`: an affine fitted to the georeference between their raw pixels.
+        None when either image is not located, the two frames are the same
+        fraction for fraction (the plain copy is already right), or the
+        georeference is not affine between them."""
+        if not fp_a or not fp_b:
+            return None
+        cache = self.__dict__.setdefault("_georef_pm_cache", {})
+        try:
+            ax_a, wa, ha = self._align_raw_info(fp_a)
+            ax_b, wb, hb = self._align_raw_info(fp_b)
+        except Exception:
+            return None
+        key = (fp_a, fp_b, json.dumps(ax_a, sort_keys=True, default=str),
+               json.dumps(ax_b, sort_keys=True, default=str))
+        if key in cache:
+            return cache[key]
+        pm = None
+        try:
+            if wa and ha and wb and hb:
+                from . import canopy_finder as CF
+                from . import view_alignment as VA
+                ga = CF.frame_for(fp_a, ax=ax_a)
+                gb = CF.frame_for(fp_b, ax=ax_b)
+                if ga is not None and gb is not None and ga.located and gb.located:
+                    gx, gy = np.meshgrid(np.linspace(0, wa, 5), np.linspace(0, ha, 5))
+                    P = np.column_stack((gx.ravel(), gy.ravel()))
+                    Q = VA.export_to_raw(CF.map_px(ga, gb, VA.raw_to_export(P, ax_a, wa, ha)), ax_b, wb, hb)
+                    X = np.column_stack((P, np.ones(len(P))))
+                    A = np.linalg.lstsq(X, Q, rcond=None)[0].T
+                    if np.all(np.isfinite(A)) and np.abs(VA.apply(A, P) - Q).max() <= 1.0:
+                        # what the plain copy does: the same record fraction
+                        rec_a = VA.raw_to_record_pts(P, ax_a, wa, ha)
+                        frac = VA.record_to_raw_pts(rec_a * (wb / float(wa), hb / float(ha)), ax_b, wb, hb)
+                        if np.abs(frac - Q).max() > self.GEOREF_COPY_MIN_PX:
+                            pm = {"M": A.tolist(), "src_ax": ax_a, "dst_ax": ax_b,
+                                  "src_raw_wh": (wa, ha), "dst_raw_wh": (wb, hb), "kind": "georef"}
+                    else:
+                        logging.info("[copy] georeference %s -> %s is not affine; placing by fraction",
+                                     os.path.basename(fp_a), os.path.basename(fp_b))
+        except Exception as e:
+            logging.debug(f"[copy] georeference map failed: {e}")
+            pm = None
+        cache[key] = pm
+        return pm
 
     def import_polygons_bulk(self, imported, *, parent_widget=None, on_done=None, wait=False):
         """Install a shapefile import ({group: {filepath: record WITH points}})
@@ -9899,7 +9973,14 @@ class ProjectTab(QtWidgets.QWidget):
                             return [cand]
                     return [same_size[0]]
 
-            # 3) positional fallback
+            # 3) nothing pairs the images (no common name, no common size):
+            #    with broadcast (Copy to all roots) every image of the target
+            #    root gets the crowns. A position pairing here sent each crown
+            #    to ONE image per root -- in a project of separate orthomosaics
+            #    of one forest (BCI, Nathan 2026-11-17) the copy reached only
+            #    the first image of each root, never "all".
+            if broadcast_if_ambiguous and len(candidates) > 1:
+                return list(candidates)
             pos = index_map.get(src_fp, None)
             if pos is not None and 0 <= pos < len(candidates):
                 return [candidates[pos]]

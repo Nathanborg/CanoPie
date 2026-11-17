@@ -1694,6 +1694,25 @@ def _crs_cache_token(crs):
     """
     if crs is None:
         return None
+    hit = _crs_token_memo.get(id(crs))
+    if hit is not None and hit[0] is crs:
+        return hit[1]           # to_wkt() costs ~0.1 ms, twice per feature per image
+    tok = _crs_cache_token_uncached(crs)
+    if len(_crs_token_memo) > 64:
+        _crs_token_memo.clear()
+    _crs_token_memo[id(crs)] = (crs, tok)      # the object is held: its id cannot be reused
+    return tok
+
+
+_crs_token_memo = {}
+
+#: (input points object, transformer key, reprojected array): an import places
+#: one feature on every image that covers it, and those images nearly always
+#: share a CRS -- the CRS step is then the same for all of them
+_last_crs_step = [None, None, None]
+
+
+def _crs_cache_token_uncached(crs):
     try:
         to_wkt = getattr(crs, 'to_wkt', None)
         if callable(to_wkt):
@@ -1708,7 +1727,8 @@ def reproject_shapefile_geometry_to_image_pixels(
     shapefile_crs,
     target_image_path,
     ax_data=None,
-    ref_size=None
+    ref_size=None,
+    as_array=False
 ):
     """
     Inverse coordinate transform: Reprojects geographic coordinates from a Shapefile
@@ -1733,7 +1753,7 @@ def reproject_shapefile_geometry_to_image_pixels(
     list of (x_stored, y_stored)
         Canvas pixel points scaled to target image_ref_size.
     """
-    if not geo_points:
+    if geo_points is None or len(geo_points) == 0:
         return []
 
     pts_arr = np.asarray(geo_points, dtype=np.float64)
@@ -1819,8 +1839,13 @@ def reproject_shapefile_geometry_to_image_pixels(
                 _transformer_cache[trans_key] = transformer
 
             if transformer is not None:
-                x_out, y_out = transformer.transform(pts_arr[:, 0], pts_arr[:, 1])
-                pts_arr = np.column_stack([x_out, y_out])
+                last = _last_crs_step
+                if last[0] is geo_points and last[1] == trans_key and isinstance(geo_points, np.ndarray):
+                    pts_arr = last[2]
+                else:
+                    x_out, y_out = transformer.transform(pts_arr[:, 0], pts_arr[:, 1])
+                    pts_arr = np.column_stack([x_out, y_out])
+                    last[0], last[1], last[2] = geo_points, trans_key, pts_arr
         except Exception as e:
             logging.debug("CRS reprojection hook skipped: %s", e)
 
@@ -1837,7 +1862,12 @@ def reproject_shapefile_geometry_to_image_pixels(
     # 4 & 5. RAW pixels -> MODIFIED (.ax) pixels -> Stored reference pixels
     pts_arr = pts_arr @ M_comp[:2, :2].T + M_comp[:2, 2]
 
-    return [(float(x), float(y)) for x, y in pts_arr]
+    if as_array:
+        # (n, 2) float array: a bulk import keeps it an array to the sidecar
+        # (a crown map of 4,500 crowns x 540 vertices on 15 images is 36 M
+        # Python tuples otherwise -- most of the import time)
+        return pts_arr
+    return list(map(tuple, pts_arr.tolist()))
 
 
 def _sanitize_dbf_value(val):
@@ -1946,6 +1976,8 @@ def simplify_polygon_points(points, tolerance):
         simplified = poly.simplify(tolerance, preserve_topology=True)
         # Shapely simplify on a polygon returns a Polygon (if it doesn't collapse).
         if isinstance(simplified, shapely.geometry.Polygon):
+            if isinstance(points, np.ndarray):
+                return np.asarray(simplified.exterior.coords, dtype=np.float64)[:, :2]
             return list(simplified.exterior.coords)
         return points
     except Exception as e:

@@ -95,7 +95,7 @@ def copy_record(full, src_wh, dst_wh, stamp=None):
     if space == "pixel":
         space = "image"
     out["coord_space"] = space
-    pts = full.get("points") or []
+    pts = _points_of(full)
     if space == "norm_pixmap" or not (src_wh and dst_wh):
         sx = sy = 1.0
         out["points"] = _scaled(pts, 1.0, 1.0).tolist() if len(pts) else []
@@ -112,6 +112,13 @@ def copy_record(full, src_wh, dst_wh, stamp=None):
             patches, sx, sy, dst_wh if space != "norm_pixmap" else None)
     out["last_modified"] = stamp or time.strftime("%Y-%m-%d %H:%M:%S")
     return out
+
+
+def _points_of(rec):
+    """A record's points, [] when missing. Never `rec.get("points") or []`:
+    a shapefile import hands over (n, 2) arrays, whose truth value is an error."""
+    pts = rec.get("points")
+    return [] if pts is None else pts
 
 
 def coarse_points(pts, kind="polygon"):
@@ -132,7 +139,7 @@ def sidecar_path(polygons_dir, group, filepath):
 def sidecar_payload(rec, group, root_id, fallback_coords=None):
     """What a sidecar holds. Same fields as ProjectTab._sidecar_payload, but
     without its per-vertex Python loop."""
-    pts = rec.get("points") or []
+    pts = _points_of(rec)
     coords = rec.get("coordinates")
     if not (isinstance(coords, dict) and "latitude" in coords and "longitude" in coords):
         coords = fallback_coords
@@ -158,7 +165,7 @@ def sidecar_payload(rec, group, root_id, fallback_coords=None):
 def lazy_meta(payload, group):
     """The metadata of a LazyPolygonRecord for a sidecar just written (the same
     fields ProjectTab._load_polygons_from_dir builds from the overview)."""
-    pts = payload.get("points") or []
+    pts = _points_of(payload)
     return {
         "name": payload.get("name", group),
         "group": group,
@@ -191,7 +198,7 @@ def link_meta(rec, group, root_id):
     dp = dict.get(rec, "display_points")
     n = dict.get(rec, "full_point_count")
     if dp is None or n is None:
-        pts = rec.get("points") or []
+        pts = _points_of(rec)
         dp = coarse_points(pts, dict.get(rec, "type", "polygon"))
         n = len(pts)
     return {
@@ -207,7 +214,7 @@ def link_meta(rec, group, root_id):
     }
 
 
-def run_job(job, stamp=None):
+def run_job(job, stamp=None, cache=None):
     """One crown onto one image. Safe off the GUI thread: only files and the
     job's own data. Returns (meta, trash_path, linked) or raises.
 
@@ -247,9 +254,17 @@ def run_job(job, stamp=None):
     full = job.get("src")
     if full is None:
         path = job.get("src_path") or link_from
-        full = polygon_lod.read_sidecar(path)
-        if not isinstance(full, dict):
-            raise IOError("could not read %s" % path)
+        full = cache.get(path) if cache is not None else None
+        if full is None:
+            full = polygon_lod.read_sidecar(path)
+            if not isinstance(full, dict):
+                raise IOError("could not read %s" % path)
+            if cache is not None:
+                # jobs come crown by crown (one crown to every target image):
+                # the source sidecar is parsed once, not once per image
+                if len(cache) >= 8:
+                    cache.clear()
+                cache[path] = full
     src_wh = record_basis_wh(full, job.get("src_wh"))
     if job.get("point_map"):
         # viewer alignment: the same ground on an image with another grid
@@ -265,9 +280,10 @@ def run_job(job, stamp=None):
 def _run_chunk(jobs, indices, stamp):
     """Process-pool entry point: run a few jobs, report (index, meta, trash, error)."""
     out = []
+    cache = {}
     for i, job in zip(indices, jobs):
         try:
-            meta, trash, linked = run_job(job, stamp=stamp)
+            meta, trash, linked = run_job(job, stamp=stamp, cache=cache)
             out.append((i, dict(meta, _linked=linked), trash, None))
         except Exception as e:
             out.append((i, None, None, str(e) or type(e).__name__))

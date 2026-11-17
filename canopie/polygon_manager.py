@@ -79,7 +79,9 @@ class ShapefileImportWorker(QtCore.QObject):
     features to target images via spatial indexing.
     """
     progress = QtCore.pyqtSignal(int, int, int, str)
-    finished = QtCore.pyqtSignal(dict, list)  # (imported_all_polygons, warnings_list)
+    # `object`, not `dict`: a dict signal is converted to a QVariantMap when it
+    # crosses threads -- a deep copy of every vertex of the import
+    finished = QtCore.pyqtSignal(object, list)  # (imported_all_polygons, warnings_list)
     error = QtCore.pyqtSignal(str)
 
     def __init__(self, file_paths, project_folder, target_images_info, default_group="Imported_Polygons", import_options=None):
@@ -255,7 +257,7 @@ class ShapefileImportWorker(QtCore.QObject):
                         poly_geom_or_coords=raw_geom,
                         shapefile_crs=shp_crs_obj or shp_crs_wkt,
                         min_overlap_ratio=0.01,
-                        match_all_overlapping=False,
+                        match_all_overlapping=(self.import_options.get('place_on', 'all') == 'all'),
                         allow_fallback=False
                     )
 
@@ -280,17 +282,29 @@ class ShapefileImportWorker(QtCore.QObject):
                         skipped_no_match += 1
                         continue
 
+                    # one array for every image the feature goes on: the
+                    # reprojection then reuses its CRS step (shared CRS)
+                    try:
+                        geom_arr = np.asarray(raw_geom, dtype=np.float64)
+                        if geom_arr.ndim != 2 or geom_arr.shape[1] < 2:
+                            geom_arr = raw_geom
+                        else:
+                            geom_arr = np.ascontiguousarray(geom_arr[:, :2])
+                    except Exception:
+                        geom_arr = raw_geom
+
                     for tfp in target_fps:
                         target_info = info_by_fp.get(tfp, {})
                         ref_size = target_info.get('ref_size', {})
                         ax_data = target_info.get('ax_data')
 
                         stored_points = reproject_shapefile_geometry_to_image_pixels(
-                            geo_points=raw_geom,
+                            geo_points=geom_arr,
                             shapefile_crs=shp_crs_obj or shp_crs_wkt,
                             target_image_path=tfp,
                             ax_data=ax_data,
-                            ref_size=ref_size
+                            ref_size=ref_size,
+                            as_array=True
                         )
 
                         simplify_tol = self.import_options.get('simplify_tolerance')
@@ -300,7 +314,7 @@ class ShapefileImportWorker(QtCore.QObject):
                         if type_val == 'polygon' and len(stored_points) > 2:
                             if (abs(stored_points[0][0] - stored_points[-1][0]) < 1e-4 and
                                 abs(stored_points[0][1] - stored_points[-1][1]) < 1e-4):
-                                stored_points.pop()
+                                stored_points = stored_points[:-1]
 
                         ref_w = float(ref_size.get('w', 0)) if ref_size else 0.0
                         ref_h = float(ref_size.get('h', 0)) if ref_size else 0.0
@@ -309,11 +323,11 @@ class ShapefileImportWorker(QtCore.QObject):
                             ref_w = float(raw_w_t or 1000)
                             ref_h = float(raw_h_t or 1000)
 
-                        if stored_points:
-                            xs = [p[0] for p in stored_points]
-                            ys = [p[1] for p in stored_points]
+                        if len(stored_points):
+                            _sp = np.asarray(stored_points, dtype=np.float64).reshape(-1, 2)
+                            lo, hi = _sp.min(axis=0), _sp.max(axis=0)
                             margin = 100.0
-                            if max(xs) < -margin or min(xs) > ref_w + margin or max(ys) < -margin or min(ys) > ref_h + margin:
+                            if hi[0] < -margin or lo[0] > ref_w + margin or hi[1] < -margin or lo[1] > ref_h + margin:
                                 skipped_offimage += 1
                                 continue
 
@@ -324,6 +338,10 @@ class ShapefileImportWorker(QtCore.QObject):
                             'type': type_val,
                             'coord_space': 'image',
                             'image_ref_size': {'w': ref_w, 'h': ref_h},
+                            # an (n, 2) array to the sidecar writer: a crown map on
+                            # every image that covers it is ~36 M BCI vertices,
+                            # 0.6 GB as arrays against ~5 GB (and minutes of
+                            # garbage-collector scans) as Python lists
                             'points': stored_points,
                             'coordinates': {'latitude': lat_f, 'longitude': lon_f},
                             'properties': identity['clean_props']
@@ -4235,7 +4253,7 @@ class PolygonManager(QtWidgets.QDialog):
 
         thread.start()
 
-    @QtCore.pyqtSlot(dict, list)
+    @QtCore.pyqtSlot(object, list)
     def _on_shapefile_import_finished(self, imported_data, warnings, progress_dlg):
         # Close the progress dialog FIRST, and never behind a call that can
         # raise before it.
@@ -4298,6 +4316,8 @@ class PolygonManager(QtWidgets.QDialog):
         for group_name, file_dict in imported_data.items():
             parent.all_polygons.setdefault(group_name, {})
             for filepath, poly_payload in file_dict.items():
+                if isinstance(poly_payload.get('points'), np.ndarray):
+                    poly_payload['points'] = [tuple(p) for p in poly_payload['points'].tolist()]
                 parent.all_polygons[group_name][filepath] = poly_payload
                 if hasattr(parent, "_add_to_polygon_index"):
                     parent._add_to_polygon_index(group_name, filepath)

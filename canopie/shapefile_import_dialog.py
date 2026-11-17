@@ -110,6 +110,22 @@ class ShapefileImportDialog(QDialog):
         simplify_opts_layout.addStretch()
         geom_layout.addLayout(simplify_opts_layout)
 
+        # Where each crown goes. A crown map of one forest usually covers
+        # every orthomosaic of it: each image gets the crown, placed by its
+        # own georeference (the same ground, not the same fraction).
+        place_layout = QHBoxLayout()
+        place_layout.addWidget(QLabel("Place each feature on:"))
+        self.place_combo = QComboBox()
+        self.place_combo.addItem("Every image that covers it", "all")
+        self.place_combo.addItem("Only the image that covers it most", "best")
+        self.place_combo.setToolTip(
+            "Every image: each image whose footprint covers the feature gets it, placed by "
+            "that image's own georeference (a crown map over several orthomosaics of one "
+            "forest). Only the best image: one copy per feature.")
+        place_layout.addWidget(self.place_combo)
+        place_layout.addStretch()
+        geom_layout.addLayout(place_layout)
+
         geom_group.setLayout(geom_layout)
         layout.addWidget(geom_group)
 
@@ -202,7 +218,8 @@ class ShapefileImportDialog(QDialog):
             'selected_properties': selected_attrs,
             'name_field': name_field,
             'group_field': group_field,
-            'simplify_tolerance': tolerance
+            'simplify_tolerance': tolerance,
+            'place_on': self.place_combo.currentData() or 'all',
         }
 
 
