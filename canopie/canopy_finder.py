@@ -231,6 +231,16 @@ def _base_frame(path, fetch_missing=True):
         M.fetch([path])
         meta = M.get_meta(path)
     tr, info = M.exif_transform(meta, w, h) if meta else (None, "no EXIF")
+    if tr is None and meta and meta.get("lat") is not None and meta.get("alt_rel") is None:
+        # GPS but no height above ground: a flying height the user typed for
+        # this folder (a single frame has no overlap to measure it from)
+        typed = M.typed_height(path)
+        if typed:
+            tr2, info2 = M.exif_transform(dict(meta, alt_rel=typed), w, h)
+            if tr2 is not None:
+                tr, info = tr2, info2
+                info["note"] = "; ".join(x for x in (f"flying height typed: {typed:g} m", info.get("note"))
+                                         if x)
     if tr is None and meta and meta.get("lat") is not None:
         # GPS but no height above ground / sensor: measure the collection itself
         calib = calibrate_frame(path) or _borrowed_calibration(path)

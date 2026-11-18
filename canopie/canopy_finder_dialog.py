@@ -964,6 +964,15 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.btn_find.clicked.connect(self.start)
         self.btn_stop.clicked.connect(self.stop)
         run.addWidget(self.btn_find); run.addWidget(self.btn_stop); run.addWidget(self.progress, 1)
+        # A frame whose EXIF has GPS but no height above ground (Phase One P5:
+        # altitude above the ellipsoid only) and no neighbour frame to measure
+        # its ground size from cannot be located without it.
+        self.btn_height = QtWidgets.QPushButton("Flying height…")
+        self.btn_height.setToolTip("Height of the camera above the ground for the frames in the source "
+                                   "image's folder: needed when their EXIF has GPS but no height above "
+                                   "ground and there is no overlapping frame to measure it from")
+        self.btn_height.clicked.connect(self._set_flying_height)
+        run.addWidget(self.btn_height)
         lay.addLayout(run)
 
         self.table = QtWidgets.QTableWidget(0, len(self.COLS))
@@ -1342,8 +1351,28 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.btn_find.setEnabled(src_kind is not None and bool(self.selected_groups() or [self.group]))
         self.progress.setRange(0, 1); self.progress.setValue(0)
         self.progress.setFormat({"geotiff": "source: GeoTIFF", "exif": "source: raw frame located by EXIF",
-                                 "pixel": "source: not located (matched in image coordinates)"}.get(
+                                 "pixel": "source: not located (matched in image coordinates) -- "
+                                          "GPS but no height above ground? set its Flying height"}.get(
             src_kind, "the source image cannot be read"))
+        self.btn_height.setStyleSheet("QPushButton { border: 1px solid #e0a020; }" if src_kind == "pixel" else "")
+
+    def _set_flying_height(self):
+        from . import canopy_finder_meta as M
+        sfp = self.source_fp()
+        if not sfp:
+            return
+        folder = os.path.dirname(os.path.abspath(sfp))
+        cur = M.typed_height(sfp)
+        val, ok = QtWidgets.QInputDialog.getDouble(
+            self, "Flying height",
+            f"Height of the camera above the ground (m) for the frames in\n{folder}\n\n"
+            "Used for frames whose EXIF has GPS but no height above ground. 0 = none.",
+            float(cur or 150.0), 0.0, 10000.0, 1)
+        if not ok:
+            return
+        M.put_typed_height(folder, val)
+        self._scan_cache = {}               # the source and the targets are located anew
+        self._refresh_targets()
 
     def _tick_all(self, on):
         for i in range(self.target_list.count()):

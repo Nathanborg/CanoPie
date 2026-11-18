@@ -628,6 +628,30 @@ def put_calibration(key, calib):
         _DIRTY_DIRS.add(nd)
 
 
+def _typed_height_key(folder):
+    return os.path.normcase(os.path.abspath(folder)) + "|typed_agl"
+
+
+def typed_height(path):
+    """The flying height above the ground (m) the user typed for the folder of
+    `path`, or None. For cameras whose EXIF has GPS but no height above ground
+    (a Phase One P5 writes its altitude above the ellipsoid only) and no
+    neighbour frame to measure the ground size from (a single frame)."""
+    c = get_calibration(_typed_height_key(os.path.dirname(os.path.abspath(path))))
+    try:
+        h = float((c or {}).get("agl_m") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    return h if h > 0 else None
+
+
+def put_typed_height(folder, agl_m):
+    """Store (or, with None / 0, clear) the typed flying height of a folder."""
+    h = float(agl_m or 0.0)
+    put_calibration(_typed_height_key(folder), {"agl_m": h if h > 0 else 0.0})
+    save()
+
+
 def bearing_deg(lat0, lon0, lat1, lon1):
     """Compass bearing (degrees clockwise from north) from point 0 to point 1."""
     dx, dy = _local_m(lat0, lon0, lat1, lon1)
@@ -724,7 +748,10 @@ def exif_transform(meta, w, h, calib=None, heading=None):
     Pro R, MicaSense: GPSAltitude is above sea level, no heading -- needs `calib`,
     the ground size and heading measured from the frame's own flight line
     (canopy_finder.calibrate_frame); a typed flight height or sensor width was
-    dropped (2026-10-12): it did not change where crowns were found."""
+    dropped (2026-10-12): it did not change where crowns were found. A typed
+    flying height per FOLDER came back (2026-11-18, typed_height) only for
+    frames that have neither: a single Phase One P5 frame has GPS above the
+    ellipsoid and no overlapping frame to measure (canopy_finder._base_frame)."""
     if not meta or meta.get("lat") is None or meta.get("lon") is None:
         return None, "no GPS"
     focal = meta.get("focal")
