@@ -2076,6 +2076,93 @@ def _write_polygon_json(path, crown, shape_type, crop_pts, crop_wh, properties):
     return path, rec
 
 
+IMAGE_COORDS_DIR = "image_coordinates"
+
+
+def _crs_wkt_of(geo):
+    """The .prj WKT of a located frame (its own WKT, else from its EPSG)."""
+    if geo is None or not geo.located:
+        return None
+    if geo.crs_wkt:
+        return geo.crs_wkt
+    if geo.epsg:
+        try:
+            from .shapefile_io import wkt_for_epsg
+            return wkt_for_epsg(int(geo.epsg))
+        except Exception:
+            return None
+    return None
+
+
+def export_image_coordinates(src, results, folder):
+    """The crown on each WHOLE image it was matched in, plus the source, in
+    that image's own coordinates, so it can be imported onto the original
+    image (an orthomosaic) rather than onto an exported crop:
+
+      <crown>_<image>_polygons.json  CanoPie polygon record in the image's
+                                      full-frame pixels (its post-.ax frame in
+                                      units of the raw size, like a project's
+                                      polygons/ sidecars)
+      <crown>_<image>.shp (+ .dbf .shx .prj)
+                                      the crown in the image's map CRS (located
+                                      images only: a GeoTIFF's own CRS, an EXIF
+                                      frame's WGS 84)
+
+    The match's raw points are used (they follow outlines dragged in the
+    browser). Returns the written paths."""
+    import json
+    from .shapefile_io import write_shapefile
+    os.makedirs(folder, exist_ok=True)
+    written = []
+    entries = [("source", src.fp, src.geo, src.raw_pts,
+                {"status": "source"})]
+    for r in results:
+        if not r.has_polygon:
+            continue
+        tg = r.extra.get("frame") or frame_for(r.target_fp, ax=r.extra.get("ax") or {})
+        entries.append(("target", r.target_fp, tg, r.raw_pts,
+                        {"status": r.status,
+                         "score": None if r.score is None else round(float(r.score), 4),
+                         "offset_m": round(float(r.offset_m), 3) if r.offset_m is not None else None,
+                         "rotation_deg": round(float(r.angle), 3) if r.angle is not None else None,
+                         "method": r.method}))
+    crown = src.group or "crown"
+    for role, fp, geo, pts, info in entries:
+        if geo is None or pts is None:
+            continue
+        stem = os.path.splitext(os.path.basename(fp))[0]
+        e = np.asarray(pts, np.float64).reshape(-1, 2)
+        rec_pts, ref, _inside = geo.to_record(e)
+        props = dict({"role": role, "image": fp, "source_image": src.fp}, **info)
+        rec = {"name": crown, "type": src.shape_type or "polygon", "coord_space": "image", "root": "1",
+               "points": [[round(float(x), 3), round(float(y), 3)] for x, y in rec_pts],
+               "image_ref_size": ref, "properties": props}
+        jp = os.path.join(folder, f"{_safe(crown)}_{_safe(stem)}_polygons.json")
+        with open(jp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=1)
+        written.append(jp)
+        if not geo.located:
+            continue                    # no map coordinates for an image that is not located
+        world = geo.px_to_world(e)
+        ring = [(float(x), float(y)) for x, y in world]
+        if ring and ring[0] != ring[-1]:
+            ring.append(ring[0])
+        fprops = {"crown": str(crown), "role": role, "image": os.path.basename(fp),
+                  "status": str(info.get("status") or ""),
+                  "score": "" if info.get("score") is None else info["score"],
+                  "offset_m": "" if info.get("offset_m") is None else info["offset_m"],
+                  "rot_deg": "" if info.get("rotation_deg") is None else info["rotation_deg"],
+                  "method": str(info.get("method") or "")}
+        stem_out = os.path.join(folder, f"{_safe(crown)}_{_safe(stem)}")
+        is_point = (src.shape_type == "point") or len(ring) < 3
+        write_shapefile([{"geometry": ring[:1] if is_point else ring, "properties": fprops}], stem_out,
+                        crs_wkt=_crs_wkt_of(geo), shape_type=1 if is_point else 5)
+        for ext in (".shp", ".shx", ".dbf", ".prj"):
+            if os.path.exists(stem_out + ext):
+                written.append(stem_out + ext)
+    return written
+
+
 def export_crowns(src, results, out_dir, fmt="tif", frames=None, saved=None):
     """The crown of `src` in every image it was found in, as crops ALIGNED on
     the source crown crop -- same ground extent and orientation -- each at its
@@ -2087,6 +2174,10 @@ def export_crowns(src, results, out_dir, fmt="tif", frames=None, saved=None):
       polygons/<crown>_<crop>_polygons.json the crown on each crop (CanoPie format)
       project.json                          a CanoPie project: File > Load Project
       <crown>_metadata.csv                  one row per image
+      image_coordinates/                    the crown on each WHOLE image (source and
+                                            matches): CanoPie polygon JSON in the image's
+                                            pixels and a shapefile in its map CRS, to
+                                            import onto the original orthomosaic
 
     fmt "tif": GeoTIFF, every band, georeferenced on the crop's own grid (the
     targets are float32, NaN outside the image); "jpg": the shown bands,
@@ -2107,7 +2198,7 @@ def export_crowns(src, results, out_dir, fmt="tif", frames=None, saved=None):
     meta_path = os.path.join(d, _META_NAME.format(group=group))
     for name in _previous_export(meta_path):
         p = os.path.normpath(os.path.join(d, name))
-        if os.path.dirname(os.path.relpath(p, d)) not in ("", "polygons"):
+        if os.path.dirname(os.path.relpath(p, d)) not in ("", "polygons", IMAGE_COORDS_DIR):
             continue                                   # only what an export writes
         if os.path.isfile(p):
             try:
@@ -2184,6 +2275,10 @@ def export_crowns(src, results, out_dir, fmt="tif", frames=None, saved=None):
                          scale=r.extra.get("scale", ""), method=r.method,
                          saved=(saved or {}).get(r.target_fp, ""), bands=int(a.shape[2]),
                          crown_valid_frac=round(float((ok & cm_t).sum()) / max(1, int(cm_t.sum())), 4)))
+    try:
+        written.extend(export_image_coordinates(src, results, os.path.join(d, IMAGE_COORDS_DIR)))
+    except Exception as e:
+        logging.warning("[canopy_finder] crown in image coordinates not exported: %s", e)
     cols = ["file", "polygon_json", "role", "crown", "image", "date", "status", "score", "offset_m", "rotation_deg", "scale",
             "method", "saved", "bands", "width", "height", "crown_valid_frac", "pixel_size_m", "epsg",
             "gt0_x", "gt1_dx", "gt2_rx", "gt3_y", "gt4_ry", "gt5_dy", "image_path", "source_image"]

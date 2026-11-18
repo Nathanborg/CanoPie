@@ -190,6 +190,46 @@ def test_records_map_through_the_ax_crop_both_ways(scene):
     assert np.abs(np.asarray(r.record_points) - truth * (scene.m / 300.0)).max() < 1.0 * scene.m / 300.0
 
 
+def test_the_export_has_the_crown_on_each_whole_image(scene, tmp_path):
+    """Nathan, 2026-11-18: the matched crown must also come out in the ORIGINAL
+    image's coordinates (an orthomosaic), so it can be imported onto it: a
+    CanoPie polygon record in its full-frame pixels and a shapefile in its map
+    CRS, for the source and every match. Round trip: the shapefile imported onto
+    the target lands on the matched outline."""
+    import json
+    from ..shapefile_io import read_shapefile, reproject_shapefile_geometry_to_image_pixels, parse_crs_from_prj
+    ctx = CF.prepare_source(scene.src, scene.record(), {}, {"method": "stackreg"})
+    ctx.group = "crown"
+    r = CF.find_in_target(ctx, scene.tgt, {}, {"method": "stackreg"})
+    assert r.status == "found"
+    d, files = CF.export_crowns(ctx, [r], str(tmp_path))
+    ic = os.path.join(d, CF.IMAGE_COORDS_DIR)
+    names = sorted(os.listdir(ic))
+    for stem in ("crown_src", "crown_tgt"):
+        assert f"{stem}_polygons.json" in names
+        for ext in (".shp", ".shx", ".dbf", ".prj"):
+            assert stem + ext in names
+    # CanoPie record in the target's full-frame pixels (its raw basis)
+    rec = json.load(open(os.path.join(ic, "crown_tgt_polygons.json"), encoding="utf-8"))
+    assert rec["coord_space"] == "image" and rec["image_ref_size"] == {"w": scene.m, "h": scene.m}
+    assert np.abs(np.asarray(rec["points"]) - np.asarray(r.record_points)).max() < 1e-3
+    assert rec["properties"]["role"] == "target" and rec["properties"]["status"] == "found"
+    src_rec = json.load(open(os.path.join(ic, "crown_src_polygons.json"), encoding="utf-8"))
+    assert np.abs(np.asarray(src_rec["points"]) - scene.P).max() < 1e-3
+    # the shapefile is in the target's map coordinates ...
+    feats = read_shapefile(os.path.join(ic, "crown_tgt.shp"))
+    assert len(feats) == 1
+    ring = np.asarray(feats[0]["geometry"], np.float64)[:-1]
+    tg = CF.frame_for(scene.tgt, ax={})
+    assert np.abs(ring - tg.px_to_world(r.raw_pts)).max() < 1e-6
+    # ... and imported back onto the target it lands on the matched outline
+    _wkt, crs = parse_crs_from_prj(os.path.join(ic, "crown_tgt.prj"))
+    back = np.asarray(reproject_shapefile_geometry_to_image_pixels(
+        ring, crs, scene.tgt, ref_size={"w": scene.m, "h": scene.m}))
+    assert np.abs(back - np.asarray(r.record_points)).max() < 0.01
+    assert feats[0]["properties"]["role"] == "target"
+
+
 def test_pixels_come_from_the_ax_replay(scene, tmp_path):
     """A 90 degree .ax rotation + a NoData value: the crown is read and matched in
     the rotated frame, the NoData value is not data, and the exported square is
@@ -248,7 +288,7 @@ def test_the_export_is_the_aligned_crops_at_their_own_resolution(scene, tmp_path
     d, files = CF.export_crowns(ctx, [r], str(tmp_path), fmt="tif", saved={scene.tgt: "saved"})
     assert os.path.basename(d) == "crown_src"
     assert sorted(os.listdir(d)) == sorted(["crown_00_SOURCE_src.tif", "crown_01_tgt.tif", "crown_metadata.csv",
-                                            "polygons", "project.json"])
+                                            "polygons", "project.json", "image_coordinates"])
     src_f, tgt_f = os.path.join(d, "crown_00_SOURCE_src.tif"), os.path.join(d, "crown_01_tgt.tif")
     r0, c0, r1, c1 = ctx.bbox
     raw = tifffile.imread(scene.src)
