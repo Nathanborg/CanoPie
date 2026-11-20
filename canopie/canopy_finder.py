@@ -52,6 +52,12 @@ DEFAULTS = {
     "scale_max_exif": 1.4,           # was still found, 25 % too large broke the match (palm test, 2026-10-12);
                                      # the palm frames needed 1.15-1.2: margin above that
     "scale_step": 0.05,
+    # the source crop is read at most this many px across ("auto"), or at
+    # 1/source_factor: a Phase One P5 crown square was 11,250 px at 6.5 mm,
+    # matched against a 7 cm orthomosaic -- the work grid shrinks it to the
+    # target's resolution anyway, after a 34 s full-resolution read
+    "source_factor": "auto",
+    "source_max_px": 2048,
     "search_radius_pct": 15.0,       # two non-located images (phenocam): % of the image size
     "angle_range_pixel": 2.0,
     "min_crown_px": 12,              # warn below this crown size at the work resolution
@@ -607,6 +613,30 @@ def _is_tiff(path):
     return str(path).lower().endswith((".tif", ".tiff", ".cogref"))
 
 
+def _decode_reduced(path, k):
+    """A JPEG decoded at 1/k (k = 2, 4 or 8) by libjpeg's DCT scaling -- far
+    faster than a full decode of a 128 MP frame. EXIF orientation ignored and
+    RGB, like _decode. Cached with the full decodes."""
+    key = (os.path.normcase(os.path.abspath(path)), _mtime(path), "reduced", int(k))
+    with _FULL_LOCK:
+        arr = _FULL_CACHE.get(key)
+    if arr is not None:
+        return arr
+    flag = {2: cv2.IMREAD_REDUCED_COLOR_2, 4: cv2.IMREAD_REDUCED_COLOR_4, 8: cv2.IMREAD_REDUCED_COLOR_8}[int(k)]
+    buf = np.fromfile(path, dtype=np.uint8)
+    arr = cv2.imdecode(buf, flag | cv2.IMREAD_IGNORE_ORIENTATION)
+    if arr is None:
+        raise ValueError(f"cannot decode {os.path.basename(path)}")
+    arr = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB) if arr.ndim == 3 else arr[:, :, None]
+    with _FULL_LOCK:
+        _FULL_CACHE[key] = arr
+    return arr
+
+
+def _is_jpeg(path):
+    return str(path).lower().endswith((".jpg", ".jpeg"))
+
+
 def _decode(path):
     """Whole image (h, w, C) of a non-windowable file -- a TIFF via tifffile
     (memmap when possible), anything else via cv2 (BGR -> RGB, EXIF orientation
@@ -726,6 +756,16 @@ def read_raw_window(path, x0, y0, x1, y1, bands=None, factor=1.0):
                 else:
                     break
         dtype = rd.profile.dtype
+    elif factor >= 2.0 and _is_jpeg(path):
+        # a reduced JPEG decode stands for an overview level
+        k = 8 if factor >= 8 else (4 if factor >= 4 else 2)
+        from . import canopy_finder_meta as _M
+        wh = _M.image_size(path)
+        full = _decode_reduced(path, k)
+        n = full.shape[2]
+        dtype = full.dtype
+        iw, ih = (int(wh[0]), int(wh[1])) if wh else (full.shape[1] * k, full.shape[0] * k)
+        level, sx, sy = 1, iw / float(full.shape[1]), ih / float(full.shape[0])
     else:
         full = _decode(path)
         ih, iw, n = full.shape
@@ -1232,7 +1272,59 @@ def exhaustive_align(ref_u8, ref_valid, tgt_u8, tgt_real, cmask, cfg, cancel=Non
                  "canopy_frac": cf, "match_corr": mv, "accepted": best is not None}
 
 
+def _stackreg_seeds(cfg):
+    """Start angles for StackReg (it refines from a small rotation only): the
+    given `angle_seeds`, else every ~8 deg across +-angle_range, 0 first."""
+    seeds = cfg.get("angle_seeds")
+    if seeds:
+        return [float(a) for a in seeds]
+    AR = float(cfg.get("angle_range", 0.0) or 0.0)
+    if AR < 6.0:
+        return [0.0]
+    n = int(math.ceil(AR / 8.0))
+    step = AR / float(n)
+    return sorted({round(k * step, 3) for k in range(-n, n + 1)}, key=abs)
+
+
 def stackreg_align(ref_u8, ref_valid, tgt_u8, tgt_real, cmask, cfg, cancel=None):
+    """StackReg from one or more start angles (_stackreg_seeds): the source crop
+    is turned by the seed, registered, and the pose composed back. The best
+    (accepted, score) wins. A heading taken from the GPS track can be ~10 deg
+    off (aircraft crab): StackReg from 0 then settled on a wrong pose."""
+    best = None
+    rh, rw = ref_u8.shape[:2]
+    c = ((rw - 1) / 2.0, (rh - 1) / 2.0)
+    band = cfg.get("reg_band", "all")
+    w = float(cfg.get("ncc_mask_weight", 0.2))
+    minfrac = float(cfg.get("min_canopy_frac", 0.5))
+    for a in _stackreg_seeds(cfg):
+        if cancel is not None and cancel():
+            raise _Cancelled()
+        if abs(a) < 1e-9:
+            q2t, info = _stackreg_once(ref_u8, ref_valid, tgt_u8, tgt_real, cmask, cfg, cancel)
+        else:
+            Rs = cv2.getRotationMatrix2D(c, a, 1.0)                     # crop q -> turned crop q'
+            ru = cv2.warpAffine(ref_u8, Rs, (rw, rh), flags=cv2.INTER_LINEAR, borderValue=0)
+            if ru.ndim == 2:
+                ru = ru[:, :, None]
+            rv = cv2.warpAffine(ref_valid.astype(np.uint8), Rs, (rw, rh), flags=cv2.INTER_NEAREST) > 0
+            rm = cv2.warpAffine(cmask.astype(np.uint8), Rs, (rw, rh), flags=cv2.INTER_NEAREST) > 0
+            qs, _i = _stackreg_once(ru, rv, tgt_u8, tgt_real, rm, cfg, cancel)
+            q2t = np.empty((2, 3))
+            q2t[:, :2] = qs[:, :2] @ Rs[:, :2]
+            q2t[:, 2] = qs[:, :2] @ Rs[:, 2] + qs[:, 2]
+            comb, nw, nm, cf, _ = _score_pose(ref_u8, ref_valid, tgt_u8, tgt_real, q2t, cmask, band, w)
+            info = {"angle": math.degrees(math.atan2(q2t[1, 0], q2t[0, 0])), "ncc_window": nw, "ncc_mask": nm,
+                    "score": comb, "canopy_frac": cf, "match_corr": _i.get("match_corr"),
+                    "accepted": cf >= minfrac}
+        info["seed_deg"] = a
+        key = (bool(info.get("accepted", True)), info.get("score") if info.get("score") is not None else -2)
+        if best is None or key > best[0]:
+            best = (key, q2t, info)
+    return best[1], best[2]
+
+
+def _stackreg_once(ref_u8, ref_valid, tgt_u8, tgt_real, cmask, cfg, cancel=None):
     """Notebook use_stackreg path: coarse gated matchTemplate (no rotation)
     recentres the crop, then pystackreg RIGID_BODY on the registration grey."""
     from pystackreg import StackReg
@@ -1360,17 +1452,44 @@ def prepare_source(fp, rec, ax, cfg=None, group=""):
     bbox = compute_polygon_bbox(raw_pts, geo.raw_h, geo.raw_w, cfg)
     r0, c0, r1, c1 = bbox
     bands = _match_bands(file_band_count(fp), cfg)
-    arr, valid, _f, _o = frames_of(cfg).read(fp, ax, c0, r0, c1, r1, bands,
-                                             zero_is_nodata=cfg.get("zero_is_nodata", True))
-    cmask = build_canopy_mask(raw_pts, bbox)
+    fac = source_factor(cfg, c1 - c0, r1 - r0)
+    cw_r, ch_r = max(8, int(round((c1 - c0) / fac))), max(8, int(round((r1 - r0) / fac)))
+    if fac > 1.0:
+        # read reduced (a COG overview, a JPEG decoded at 1/k) and finish the
+        # reduction to exactly the crown square at 1/fac
+        arr, valid, _f, _o = frames_of(cfg).read(fp, ax, c0, r0, c1, r1, bands, factor=fac,
+                                                 zero_is_nodata=cfg.get("zero_is_nodata", True))
+        arr = np.asarray(arr)
+        arr = np.stack([cv2.resize(arr[:, :, b].astype(np.float32), (cw_r, ch_r), interpolation=cv2.INTER_AREA)
+                        for b in range(arr.shape[2])], axis=2)
+        valid = cv2.resize(valid.astype(np.float32), (cw_r, ch_r), interpolation=cv2.INTER_AREA) > 0.999
+    else:
+        arr, valid, _f, _o = frames_of(cfg).read(fp, ax, c0, r0, c1, r1, bands,
+                                                 zero_is_nodata=cfg.get("zero_is_nodata", True))
+    # the crown on the crop as it was read (crop px = (raw - origin) / scale)
+    sc = ((c1 - c0) / float(arr.shape[1]), (r1 - r0) / float(arr.shape[0]))
+    cmask = build_canopy_mask((raw_pts - (c0, r0)) / sc, (0, 0, arr.shape[0], arr.shape[1]))
     if cmask.any() and (valid & cmask).sum() < 0.5 * cmask.sum():
         raise ValueError(f"the crown lies on no-data pixels of {os.path.basename(fp)}")
     cx, cy = raw_pts.mean(axis=0)
     return SourceContext(fp=fp, group=group, geo=geo, raw_pts=raw_pts, bbox=bbox,
                          crop_u8=to_uint8(arr, valid), crop_valid=valid,
-                         cmask=build_canopy_mask(raw_pts, bbox), bands=bands,
+                         cmask=cmask, bands=bands,
                          gsd=gsd_m(geo, cx, cy),
                          shape_type=str(rec.get("type", "polygon") or "polygon"), ax=ax)
+
+
+def source_factor(cfg, w, h):
+    """Source px per crop px for a crown square of w x h source px: 1 (full),
+    a typed factor, or "auto" (at most `source_max_px` across)."""
+    f = (cfg or {}).get("source_factor", "auto")
+    if f in (None, "", "auto"):
+        cap = float((cfg or {}).get("source_max_px", 2048) or 2048)
+        return max(1.0, max(w, h) / cap)
+    try:
+        return max(1.0, float(f))
+    except (TypeError, ValueError):
+        return 1.0
 
 
 def pair_kind(a, b):
@@ -1431,8 +1550,14 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
         elif kind == "exif":
             Rsrc = float(cfg.get("search_radius_exif_m", 40.0)) / max(1e-6, min(src.gsd))
             AR = float(cfg.get("angle_range_exif", 20.0))
-            if "no heading" in (src.geo.note or "") or "no heading" in (tg.note or ""):
-                AR = 180.0
+            # a frame with no heading at all: the whole circle. One whose heading
+            # is its GPS track ("no heading in EXIF (GPS track used)": a Phase One
+            # P5 -- aircraft crab of ~10 deg) keeps +-angle_range_exif around
+            # it, so StackReg runs: the whole circle was 15 scales x 360 deg of
+            # exhaustive search, 450 s for one crown
+            for note in (src.geo.note or "", tg.note or ""):
+                if "no heading" in note and "GPS track used" not in note:
+                    AR = 180.0
             SR = (float(cfg.get("scale_min_exif", 0.7)), float(cfg.get("scale_max_exif", 1.4)))
         else:
             Rsrc = float(cfg.get("search_radius_m", 15.0)) / max(1e-6, min(src.gsd))
@@ -1473,7 +1598,7 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
         cw_w, ch_w = max(8, int(round(cw / s))), max(8, int(round(ch / s)))
         sxw, syw = cw / float(cw_w), ch / float(ch_w)
         q_pts = (src.raw_pts - (c0, r0)) / (sxw, syw)            # crown in work-crop coords
-        if s > 1.0 + 1e-6:
+        if s > 1.0 + 1e-6 or src.crop_u8.shape[:2] != (ch_w, cw_w):
             crop_w = cv2.resize(src.crop_u8, (cw_w, ch_w), interpolation=cv2.INTER_AREA)
             if crop_w.ndim == 2:
                 crop_w = crop_w[:, :, None]
@@ -1585,6 +1710,13 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
                     # the other scales only refine around the rotation found at scale 1
                     ecfg = dict(ecfg, angle_center=float(inf.get("angle") or 0.0),
                                 angle_range=max(float(cfg.get("angle_step", 1.0)), 1.0))
+                elif sg == 1.0 and len(sigmas) > 1 and use_sr:
+                    # StackReg: the other scales start from 0 and from the seed
+                    # that won at scale 1. Not that seed alone: at a wrong scale
+                    # (a ground size 20 % off) a turned start can score best and
+                    # the right scale was then never tried from 0
+                    won = float(inf.get("seed_deg", 0.0))
+                    ecfg = dict(ecfg, angle_seeds=[0.0] if abs(won) < 1e-9 else [0.0, won])
                 key = (bool(inf.get("accepted", True)), inf.get("score") if inf.get("score") is not None else -2)
                 if best is None or key > best[0]:
                     best = (key, sg, Asg, q2t, inf, T8, src_u8)
@@ -2240,7 +2372,7 @@ def export_crowns(src, results, out_dir, fmt="tif", frames=None, saved=None):
     jname = polygon_file(name, crop_pts, (np.asarray(s_arr).shape[1], np.asarray(s_arr).shape[0]),
                          {"role": "source", "image": src.fp, "image_points": [list(p) for p in s_pts],
                           "image_ref_size": s_ref})
-    cm = src.cmask
+    cm = build_canopy_mask(src.raw_pts, src.bbox)        # src.cmask may be on a reduced crop
     rows.append(dict(common, **grid((1.0, 1.0), np.asarray(s_arr).shape), file=name, polygon_json=jname,
                      role="source", image=os.path.basename(src.fp), image_path=src.fp,
                      date=_date_of(src.fp), status="source", score="", offset_m="", rotation_deg="", scale="",

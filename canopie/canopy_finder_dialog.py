@@ -933,6 +933,19 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         lk.setToolTip("KD-tree on the GPS of the frames: the k nearest the crown in each folder")
         g2.addWidget(lk, 1, 0); g2.addLayout(kn, 1, 1)
         g2.addWidget(QtWidgets.QLabel("Parallel searches:"), 1, 2); g2.addWidget(self.workers, 1, 3)
+        # Source resolution: a huge source (a Phase One P5 crown square was
+        # 11,250 px at 6.5 mm) is read reduced; the match is mapped back to the
+        # full-resolution coordinates
+        self.src_res = QtWidgets.QComboBox()
+        self.src_res.addItem("Auto (≤ 2048 px)", "auto")
+        for lab, v in (("Full", 1), ("½", 2), ("¼", 4), ("⅛", 8), ("1/16", 16)):
+            self.src_res.addItem(lab, v)
+        self.src_res.setToolTip("Resolution the source crown is read and matched at. Lower is much faster "
+                                "for very large frames (Phase One); the polygon found is still in each "
+                                "image's full-resolution coordinates. The match itself runs at about the "
+                                "coarser image's resolution anyway.")
+        self.src_res.setMaximumWidth(130)
+        g2.addWidget(QtWidgets.QLabel("Source resolution:"), 2, 0); g2.addWidget(self.src_res, 2, 1)
         g2.setColumnStretch(4, 1)
         f.addRow(g2)
         self.method.currentIndexChanged.connect(self._method_changed)
@@ -1389,7 +1402,8 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                 "search_radius_pct": self.radius_pct.value(),
                 "angle_range_pixel": self.angle_pixel.value(),
                 "refine_step": min(CF.DEFAULTS["refine_step"], self.step.value()),
-                "min_ncc": self.min_score.value(), "frames": self.frames, "workers": self.workers.value()}
+                "min_ncc": self.min_score.value(), "frames": self.frames, "workers": self.workers.value(),
+                "source_factor": self.src_res.currentData()}
 
     # ---------------- run ----------------
     def start(self):

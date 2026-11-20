@@ -145,6 +145,58 @@ def test_the_crown_is_found_through_a_known_shift_rotation_and_resolution(scene,
     assert 6.5 < r.offset_m < 8.5, r.offset_m
 
 
+@pytest.mark.parametrize("method", ["exhaustive", "stackreg"])
+def test_a_source_read_at_a_lower_resolution_still_lands_on_full_resolution_coordinates(scene, method):
+    """Nathan, 2026-11-19: a Phase One P5 crown square was 11,250 px at 6.5 mm,
+    read and prepared at full resolution (34 s) for a 7 cm orthomosaic. The
+    source is now read reduced (source_factor) and the match maps back to each
+    image's full-resolution coordinates."""
+    full = CF.prepare_source(scene.src, scene.record(), {}, {"method": method, "source_factor": 1})
+    ctx = CF.prepare_source(scene.src, scene.record(), {}, {"method": method, "source_factor": 4}, group="g")
+    r0, c0, r1, c1 = ctx.bbox
+    assert full.crop_u8.shape[:2] == (r1 - r0, c1 - c0)
+    assert abs(ctx.crop_u8.shape[0] - (r1 - r0) / 4.0) <= 1 and abs(ctx.crop_u8.shape[1] - (c1 - c0) / 4.0) <= 1
+    assert ctx.cmask.shape == ctx.crop_u8.shape[:2] and ctx.cmask.any()
+    r = CF.find_in_target(ctx, scene.tgt, {}, {"method": method})
+    assert r.status == "found", (r.status, r.message)
+    assert np.abs(np.asarray(r.raw_pts) - scene.truth()).max() < 1.5
+    # "auto" keeps a small crop as it is and caps a large one
+    assert CF.source_factor({"source_factor": "auto", "source_max_px": 2048}, 600, 500) == 1.0
+    assert CF.source_factor({"source_factor": "auto", "source_max_px": 2048}, 11247, 11603) == pytest.approx(
+        11603 / 2048.0)
+
+
+def test_a_large_jpeg_is_decoded_reduced(tmp_path):
+    """A reduced JPEG decode (libjpeg DCT scaling) stands for an overview level:
+    the window comes back at ~1/k with its raw pixel scale."""
+    rng = np.random.default_rng(3)
+    img = cv2.GaussianBlur((rng.random((800, 1200, 3)) * 255).astype(np.uint8), (0, 0), 3)
+    p = str(tmp_path / "big.jpg")
+    cv2.imwrite(p, cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 98])
+    arr, real, (fx, fy), (ox, oy) = CF.read_raw_window(p, 100, 200, 900, 600, [0, 1, 2], factor=4.0)
+    assert fx == pytest.approx(4.0) and fy == pytest.approx(4.0)
+    assert arr.shape[:2] == (100, 200) and real.all()
+    want = cv2.resize(img[200:600, 100:900], (200, 100), interpolation=cv2.INTER_AREA).astype(np.float32)
+    assert np.abs(arr.astype(np.float32) - want).mean() < 4.0
+
+
+def test_stackreg_finds_a_rotation_away_from_its_start(tmp_path):
+    """StackReg refines from a small rotation only; a heading from the GPS track
+    can be ~10 deg off (aircraft crab). It now starts from several angles across
+    +-angle_range."""
+    sc = Scene(str(tmp_path), theta=-18.0)
+    ctx = CF.prepare_source(sc.src, sc.record(), {}, {"method": "stackreg"}, group="g")
+    # from 0 only: StackReg settles ~8 px off at 18 deg
+    r0 = CF.find_in_target(ctx, sc.tgt, {}, {"method": "stackreg", "angle_range": 0.0})
+    assert np.abs(np.asarray(r0.raw_pts) - sc.truth()).max() > 3.0, "precondition: one start is not enough"
+    r = CF.find_in_target(ctx, sc.tgt, {}, {"method": "stackreg", "angle_range": 20.0})
+    assert r.status == "found", (r.status, r.message, r.score)
+    assert np.abs(np.asarray(r.raw_pts) - sc.truth()).max() < 1.0
+    assert abs(abs(r.angle) - 18.0) < 0.8, r.angle
+    assert sorted(CF._stackreg_seeds({"angle_range": 20.0})) == [-20.0, -13.333, -6.667, 0.0, 6.667, 13.333, 20.0]
+    assert CF._stackreg_seeds({"angle_range": 5.0}) == [0.0]
+
+
 def test_geo_only_is_the_plain_projection(scene):
     ctx = CF.prepare_source(scene.src, scene.record(), {}, {"method": "geo"})
     r = CF.find_in_target(ctx, scene.tgt, {}, {"method": "geo"})
