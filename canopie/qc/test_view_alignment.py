@@ -531,6 +531,24 @@ def test_my_corrected_crowns_update_the_alignment(aligned, qapp):
             pt._poly_index_lookup = saved_lookup
 
 
+def test_the_tooltip_survives_an_unmeasured_error(aligned):
+    """A fit with < 3 spots stores loo_px None: the button's menu crashed
+    formatting it (Nathan, C:\BCI_a_bunch, 2026-11-20)."""
+    pt = aligned.pt
+    aligned.dlg.apply()
+    A = pt._alignment_sets()
+    _sid, st = A.set_for(aligned.scene.src)
+    for t in st["targets"].values():
+        t["loo_px"] = None
+        t["mode"] = None
+    on, tip = pt.view_alignment_state(aligned.vs)
+    assert "between spots" in tip
+    for t in st["targets"].values():
+        t["rms_px"] = None
+    _on, tip = pt.view_alignment_state(aligned.vs)
+    assert "n/a" in tip
+
+
 def test_the_button_sits_beside_fix(viewer_factory):
     v = viewer_factory()
     zb = v._zoombar

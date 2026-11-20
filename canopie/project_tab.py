@@ -26555,9 +26555,17 @@ class ProjectTab(QtWidgets.QWidget):
         lines = [f"Reference: {os.path.basename(s['reference'])}"]
         tg = s.get("targets") or {}
         for k, t in list(tg.items())[:12]:
-            lines.append(f"{os.path.basename(k)}: {t.get('mode', 'global')} fit, "
-                         f"{t.get('n_used', 0)} spots, between spots "
-                         f"{t.get('loo_px', t.get('rms_px', float('nan'))):.1f} px")
+            # loo_px is None when it could not be measured (< 3 spots used):
+            # fall back to the fit error, and never format a None
+            err = t.get("loo_px")
+            if err is None:
+                err = t.get("rms_px")
+            try:
+                err_txt = f"{float(err):.1f} px"
+            except (TypeError, ValueError):
+                err_txt = "n/a"
+            lines.append(f"{os.path.basename(k)}: {t.get('mode') or 'global'} fit, "
+                         f"{t.get('n_used', 0)} spots, between spots {err_txt}")
         if len(tg) > 12:
             lines.append(f"... and {len(tg) - 12} more")
         return on, ("Aligned viewers (on)\n" if on else "Aligned viewers (off)\n") + "\n".join(lines)
