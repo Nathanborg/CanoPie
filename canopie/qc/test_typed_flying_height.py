@@ -66,6 +66,23 @@ def test_a_typed_height_locates_it_at_the_camera_scale(phase_one, tmp_path):
     assert M.typed_height(phase_one) is None
 
 
+def test_a_ground_elevation_gives_each_frame_its_own_height(phase_one):
+    """Nathan, 2026-11-20: frames flown at different GPS altitudes (333 m and
+    348 m) each get their own height from one typed ground elevation."""
+    M.put_ground_elevation(os.path.dirname(phase_one), 190.0)
+    assert M.typed_height(phase_one) == pytest.approx(333.03 - 190.0)
+    assert M.typed_setting(os.path.dirname(phase_one)) == ("ground", 190.0)
+    g = CF._base_frame(phase_one)
+    assert g.located and "ground elevation typed: 190 m (height 143 m)" in g.note
+    sw = M.sensor_width_mm(META, W)
+    assert min(CF.gsd_m(g, W / 2.0, H / 2.0)) == pytest.approx(143.03 * sw / (80.0 * W), rel=0.01)
+    # a ground above the camera is no height
+    M.put_ground_elevation(os.path.dirname(phase_one), 400.0)
+    assert M.typed_height(phase_one) is None
+    M.put_ground_elevation(os.path.dirname(phase_one), None)
+    assert M.typed_height(phase_one) is None
+
+
 def test_a_frame_with_its_own_height_ignores_the_typed_one(phase_one, monkeypatch):
     M.put_typed_height(os.path.dirname(phase_one), 500.0)
     monkeypatch.setattr(M, "get_meta", lambda p, full=True: dict(META, alt_rel=120.0))

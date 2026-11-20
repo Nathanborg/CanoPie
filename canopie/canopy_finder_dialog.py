@@ -946,6 +946,13 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                                 "coarser image's resolution anyway.")
         self.src_res.setMaximumWidth(130)
         g2.addWidget(QtWidgets.QLabel("Source resolution:"), 2, 0); g2.addWidget(self.src_res, 2, 1)
+        self.cb_hist = QtWidgets.QCheckBox("Match colours first")
+        self.cb_hist.setChecked(True)
+        self.cb_hist.setToolTip("Match the source crown's colours (per band) to the target where it is "
+                                "expected, before registering: images of different dates / cameras "
+                                "(a dry-season Phase One frame against a wet-season orthomosaic). "
+                                "The result is still scored on the source as it is.")
+        g2.addWidget(self.cb_hist, 2, 2, 1, 2)
         g2.setColumnStretch(4, 1)
         f.addRow(g2)
         self.method.currentIndexChanged.connect(self._method_changed)
@@ -980,7 +987,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         # A frame whose EXIF has GPS but no height above ground (Phase One P5:
         # altitude above the ellipsoid only) and no neighbour frame to measure
         # its ground size from cannot be located without it.
-        self.btn_height = QtWidgets.QPushButton("Flying height…")
+        self.btn_height = QtWidgets.QPushButton("Height above ground…")
         self.btn_height.setToolTip("Height of the camera above the ground for the frames in the source "
                                    "image's folder: needed when their EXIF has GPS but no height above "
                                    "ground and there is no overlapping frame to measure it from")
@@ -1365,25 +1372,96 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.progress.setRange(0, 1); self.progress.setValue(0)
         self.progress.setFormat({"geotiff": "source: GeoTIFF", "exif": "source: raw frame located by EXIF",
                                  "pixel": "source: not located (matched in image coordinates) -- "
-                                          "GPS but no height above ground? set its Flying height"}.get(
+                                          "GPS but no height above ground? set its Height above ground"}.get(
             src_kind, "the source image cannot be read"))
         self.btn_height.setStyleSheet("QPushButton { border: 1px solid #e0a020; }" if src_kind == "pixel" else "")
 
+    def _height_folders(self):
+        """Folders of raw frames the height can be set for: the source's, then
+        every target folder of non-GeoTIFF images (ortho -> Phase One: the
+        frames are the TARGETS)."""
+        out = []
+        sfp = self.source_fp()
+        if sfp:
+            out.append(os.path.dirname(os.path.abspath(sfp)))
+        try:
+            for t in self._candidate_targets():
+                fp = t.get("fp") if isinstance(t, dict) else None
+                if fp and not str(fp).lower().endswith((".tif", ".tiff", ".cogref")):
+                    d = os.path.dirname(os.path.abspath(fp))
+                    if d not in out:
+                        out.append(d)
+        except Exception:
+            pass
+        return out
+
     def _set_flying_height(self):
         from . import canopy_finder_meta as M
-        sfp = self.source_fp()
-        if not sfp:
+        folders = self._height_folders()
+        if not folders:
             return
-        folder = os.path.dirname(os.path.abspath(sfp))
-        cur = M.typed_height(sfp)
-        val, ok = QtWidgets.QInputDialog.getDouble(
-            self, "Flying height",
-            f"Height of the camera above the ground (m) for the frames in\n{folder}\n\n"
-            "Used for frames whose EXIF has GPS but no height above ground. 0 = none.",
-            float(cur or 150.0), 0.0, 10000.0, 1)
-        if not ok:
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Height above the ground")
+        lay = QtWidgets.QVBoxLayout(dlg)
+        lay.addWidget(QtWidgets.QLabel("For frames whose EXIF has GPS but no height above the ground "
+                                       "(Phase One: altitude above the ellipsoid only)."))
+        folder = QtWidgets.QComboBox()
+        for d in folders:
+            folder.addItem(d, d)
+        alts = QtWidgets.QLabel()
+        alts.setWordWrap(True)
+        rb_ground = QtWidgets.QRadioButton("Ground elevation (m): each frame's height = its GPS altitude - this")
+        rb_agl = QtWidgets.QRadioButton("One flying height above the ground (m) for every frame")
+        rb_ground.setChecked(True)
+        val = QtWidgets.QDoubleSpinBox()
+        val.setRange(-500.0, 10000.0); val.setDecimals(1); val.setSuffix(" m")
+        form = QtWidgets.QFormLayout()
+        form.addRow("Folder:", folder)
+        lay.addLayout(form)
+        lay.addWidget(alts)
+        lay.addWidget(rb_ground); lay.addWidget(rb_agl)
+        lay.addWidget(val)
+        lay.addWidget(QtWidgets.QLabel("<i>Clear: choose the flying height and type 0.</i>"))
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+
+        def _folder_changed():
+            d = folder.currentData()
+            frames = []
+            try:
+                frames = [t["fp"] for t in self._candidate_targets()
+                          if os.path.dirname(os.path.abspath(t["fp"])) == d]
+            except Exception:
+                frames = []
+            sfp = self.source_fp()
+            if sfp and os.path.dirname(os.path.abspath(sfp)) == d:
+                frames.insert(0, sfp)
+            vals = []
+            for fp in frames[:12]:
+                m = M.get_meta(fp, full=False) or {}
+                if m.get("alt_abs") is not None:
+                    vals.append(float(m["alt_abs"]))
+            alts.setText(("GPS altitude of the frames here: " +
+                          (f"{min(vals):.0f}-{max(vals):.0f} m" if len(vals) > 1 else f"{vals[0]:.0f} m"))
+                         if vals else "No GPS altitude read for the frames here yet.")
+            mode, v = M.typed_setting(d)
+            if mode == "agl":
+                rb_agl.setChecked(True); val.setValue(v)
+            elif mode == "ground":
+                rb_ground.setChecked(True); val.setValue(v)
+            else:
+                rb_ground.setChecked(True)
+                val.setValue(round(min(vals) - 150.0) if vals else 0.0)
+        folder.currentIndexChanged.connect(lambda _i: _folder_changed())
+        _folder_changed()
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
             return
-        M.put_typed_height(folder, val)
+        d = folder.currentData()
+        if rb_ground.isChecked():
+            M.put_ground_elevation(d, val.value())
+        else:
+            M.put_typed_height(d, max(0.0, val.value()))
         self._scan_cache = {}               # the source and the targets are located anew
         self._refresh_targets()
 
@@ -1403,7 +1481,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                 "angle_range_pixel": self.angle_pixel.value(),
                 "refine_step": min(CF.DEFAULTS["refine_step"], self.step.value()),
                 "min_ncc": self.min_score.value(), "frames": self.frames, "workers": self.workers.value(),
-                "source_factor": self.src_res.currentData()}
+                "source_factor": self.src_res.currentData(), "hist_match_source": self.cb_hist.isChecked()}
 
     # ---------------- run ----------------
     def start(self):

@@ -632,23 +632,69 @@ def _typed_height_key(folder):
     return os.path.normcase(os.path.abspath(folder)) + "|typed_agl"
 
 
+def _typed_entry(path):
+    return get_calibration(_typed_height_key(os.path.dirname(os.path.abspath(path)))) or {}
+
+
 def typed_height(path):
-    """The flying height above the ground (m) the user typed for the folder of
+    """The height above the ground (m) the user typed for the folder of
     `path`, or None. For cameras whose EXIF has GPS but no height above ground
     (a Phase One P5 writes its altitude above the ellipsoid only) and no
-    neighbour frame to measure the ground size from (a single frame)."""
-    c = get_calibration(_typed_height_key(os.path.dirname(os.path.abspath(path))))
+    neighbour frame to measure the ground size from (a single frame).
+
+    Either a GROUND ELEVATION (the frame's own GPS altitude minus it: frames
+    flown at different altitudes each get their own height) or one flying
+    height for the whole folder."""
+    c = _typed_entry(path)
     try:
-        h = float((c or {}).get("agl_m") or 0.0)
+        if c.get("mode") == "ground" and c.get("ground_m") is not None:
+            meta = get_meta(path, full=False) or {}
+            alt = meta.get("alt_abs")
+            if alt is None:
+                return None
+            h = float(alt) - float(c["ground_m"])
+            return h if h > 1.0 else None
+        h = float(c.get("agl_m") or 0.0)
     except (TypeError, ValueError):
         return None
     return h if h > 0 else None
 
 
+def typed_height_note(path):
+    """How the typed height of `path` was set, for the frame's note."""
+    c = _typed_entry(path)
+    h = typed_height(path)
+    if h is None:
+        return ""
+    if c.get("mode") == "ground":
+        return f"ground elevation typed: {float(c['ground_m']):g} m (height {h:.0f} m)"
+    return f"flying height typed: {h:g} m"
+
+
+def typed_setting(folder):
+    """("ground" | "agl", value) typed for a folder, or (None, None)."""
+    c = get_calibration(_typed_height_key(folder)) or {}
+    if c.get("mode") == "ground" and c.get("ground_m") is not None:
+        return "ground", float(c["ground_m"])
+    if float(c.get("agl_m") or 0.0) > 0:
+        return "agl", float(c["agl_m"])
+    return None, None
+
+
 def put_typed_height(folder, agl_m):
     """Store (or, with None / 0, clear) the typed flying height of a folder."""
     h = float(agl_m or 0.0)
-    put_calibration(_typed_height_key(folder), {"agl_m": h if h > 0 else 0.0})
+    put_calibration(_typed_height_key(folder), {"mode": "agl", "agl_m": h if h > 0 else 0.0})
+    save()
+
+
+def put_ground_elevation(folder, ground_m):
+    """Store the ground elevation of a folder's frames (in the datum of their
+    GPS altitude); None clears it."""
+    if ground_m is None:
+        put_calibration(_typed_height_key(folder), {"mode": "agl", "agl_m": 0.0})
+    else:
+        put_calibration(_typed_height_key(folder), {"mode": "ground", "ground_m": float(ground_m)})
     save()
 
 

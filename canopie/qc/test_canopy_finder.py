@@ -166,6 +166,21 @@ def test_a_source_read_at_a_lower_resolution_still_lands_on_full_resolution_coor
         11603 / 2048.0)
 
 
+@pytest.mark.parametrize("method", ["exhaustive", "stackreg"])
+def test_matching_colours_first_still_finds_the_crown(scene, method):
+    """Nathan, 2026-11-20: the source crown matched to the target's colours
+    BEFORE registration (his notebook did; here it was only in the score).
+    The target of this scene is the source darkened and offset (x 0.8 + 20)."""
+    cfg = {"method": method, "hist_match_source": True}
+    ctx = CF.prepare_source(scene.src, scene.record(), {}, cfg, group="g")
+    r = CF.find_in_target(ctx, scene.tgt, {}, cfg)
+    assert r.status == "found", (r.status, r.message, r.score)
+    assert np.abs(np.asarray(r.raw_pts) - scene.truth()).max() < 1.0
+    # scored on the source as it is: the same score scale as without matching
+    r0 = CF.find_in_target(ctx, scene.tgt, {}, {"method": method})
+    assert abs(r.score - r0.score) < 0.05
+
+
 def test_a_large_jpeg_is_decoded_reduced(tmp_path):
     """A reduced JPEG decode (libjpeg DCT scaling) stands for an overview level:
     the window comes back at ~1/k with its raw pixel scale."""
@@ -184,15 +199,15 @@ def test_stackreg_finds_a_rotation_away_from_its_start(tmp_path):
     """StackReg refines from a small rotation only; a heading from the GPS track
     can be ~10 deg off (aircraft crab). It now starts from several angles across
     +-angle_range."""
-    sc = Scene(str(tmp_path), theta=-18.0)
+    sc = Scene(str(tmp_path), theta=-26.0)
     ctx = CF.prepare_source(sc.src, sc.record(), {}, {"method": "stackreg"}, group="g")
-    # from 0 only: StackReg settles ~8 px off at 18 deg
+    # from 0 only: StackReg settles ~28 px off at 26 deg
     r0 = CF.find_in_target(ctx, sc.tgt, {}, {"method": "stackreg", "angle_range": 0.0})
     assert np.abs(np.asarray(r0.raw_pts) - sc.truth()).max() > 3.0, "precondition: one start is not enough"
-    r = CF.find_in_target(ctx, sc.tgt, {}, {"method": "stackreg", "angle_range": 20.0})
+    r = CF.find_in_target(ctx, sc.tgt, {}, {"method": "stackreg", "angle_range": 30.0})
     assert r.status == "found", (r.status, r.message, r.score)
     assert np.abs(np.asarray(r.raw_pts) - sc.truth()).max() < 1.0
-    assert abs(abs(r.angle) - 18.0) < 0.8, r.angle
+    assert abs(abs(r.angle) - 26.0) < 0.8, r.angle
     assert sorted(CF._stackreg_seeds({"angle_range": 20.0})) == [-20.0, -13.333, -6.667, 0.0, 6.667, 13.333, 20.0]
     assert CF._stackreg_seeds({"angle_range": 5.0}) == [0.0]
 

@@ -57,6 +57,12 @@ DEFAULTS = {
     # matched against a 7 cm orthomosaic -- the work grid shrinks it to the
     # target's resolution anyway, after a 34 s full-resolution read
     "source_factor": "auto",
+    # the source crop's colours matched to the target where the crown is expected,
+    # before registration (different dates / cameras). Off by default: on images
+    # of one date it hurt (viewer alignment's small polygon spots); Find canopy
+    # turns it on (its "Match colours first" box)
+    "hist_match_source": False,
+    "crown_max_px": 640,             # the crown square is registered at most this many px across
     "source_max_px": 2048,
     "search_radius_pct": 15.0,       # two non-located images (phenocam): % of the image size
     "angle_range_pixel": 2.0,
@@ -245,8 +251,7 @@ def _base_frame(path, fetch_missing=True):
             tr2, info2 = M.exif_transform(dict(meta, alt_rel=typed), w, h)
             if tr2 is not None:
                 tr, info = tr2, info2
-                info["note"] = "; ".join(x for x in (f"flying height typed: {typed:g} m", info.get("note"))
-                                         if x)
+                info["note"] = "; ".join(x for x in (M.typed_height_note(path), info.get("note")) if x)
     if tr is None and meta and meta.get("lat") is not None:
         # GPS but no height above ground / sensor: measure the collection itself
         calib = calibrate_frame(path) or _borrowed_calibration(path)
@@ -1594,6 +1599,10 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
         # image, but keep >= ~24 work px across the crown
         crown_src = float(np.ptp(src.raw_pts, axis=0).max())
         cap = (max(cw, ch) + 2.0 * Rsrc) / float(cfg.get("search_max_px", 1600))
+        # the crown square itself at most work_max_px across: registration cost
+        # grows with its area (a 26 m crown square at 3.9 cm was ~1,200 px,
+        # 0.4 s per StackReg run x ~35 runs); 640 px still gives ~8 cm pixels
+        cap = max(cap, max(cw, ch) / float(cfg.get("crown_max_px", 640) or 1e9))
         s = max(s, min(cap, crown_src / 24.0))
         cw_w, ch_w = max(8, int(round(cw / s))), max(8, int(round(ch / s)))
         sxw, syw = cw / float(cw_w), ch / float(ch_w)
@@ -1669,7 +1678,27 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
             engine = stackreg_align if use_sr else exhaustive_align
             ecfg = dict(cfg, angle_range=AR)
             best = None
-            for sg in sigmas:
+            # Coarse to fine over the scales: every other scale first, then the
+            # neighbours of the best (15 scales -> ~9 registrations; each one is
+            # 7 start angles' worth of StackReg at scale 1)
+            step_sc = max(0.01, float(cfg.get("scale_step", 0.05)))
+            queue = list(sigmas)
+            if len(sigmas) > 5 and cfg.get("scale_coarse_to_fine", True):
+                queue = [sg for sg in sigmas if abs(round((sg - 1.0) / step_sc)) % 2 == 0]
+            tried = set()
+            refined = False
+            while True:
+                if not queue:
+                    if refined or best is None:
+                        break
+                    refined = True              # the coarse pass is done: its best's neighbours
+                    queue = [v for v in sigmas if abs(v - best[1]) <= step_sc + 1e-9 and v not in tried]
+                    if not queue:
+                        break
+                sg = queue.pop(0)
+                if sg in tried:
+                    continue
+                tried.add(sg)
                 if cancel is not None and cancel():
                     raise _Cancelled()
                 Asg = _affine_scaled(A0, sg, centre)
@@ -1701,11 +1730,40 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
                 if src_u8.shape[2] != T8.shape[2]:
                     kk = min(src_u8.shape[2], T8.shape[2])
                     src_u8, T8 = src_u8[:, :, :kk], T8[:, :, :kk]
+                src_plain = src_u8
+                if cfg.get("hist_match_source", False) and Treal.any() and valid_w.any():
+                    # the source crop's colours matched to this target window,
+                    # per band, BEFORE registration (the notebook did; here it
+                    # was only in the score afterwards): two cameras / dates
+                    # differ non-linearly per band, which neither StackReg nor
+                    # the NCC search absorbs
+                    try:
+                        # the reference is the target where the crown is expected
+                        # (the crown square at the window's centre), not the whole
+                        # search window: its other content skewed the match
+                        Tc = T8[Rw:Rw + ch_w, Rw:Rw + cw_w]
+                        Rc = Treal[Rw:Rw + ch_w, Rw:Rw + cw_w]
+                        if Rc.sum() < 0.25 * Rc.size:
+                            Tc, Rc = T8, Treal
+                        src_u8 = hist_match_cdf(np.ascontiguousarray(src_u8), np.ascontiguousarray(Tc),
+                                                valid_w, Rc)
+                    except Exception as e:
+                        logging.debug("[canopy_finder] histogram matching skipped: %s", e)
                 try:
                     q2t, inf = engine(np.ascontiguousarray(src_u8), valid_w, np.ascontiguousarray(T8),
                                       Treal, cmask_w, ecfg, cancel)
                 except RuntimeError:
                     continue
+                if src_u8 is not src_plain:
+                    # registered on the matched colours, SCORED on the source as it
+                    # is: a matched source differs per target window (per scale),
+                    # and scores against different references picked a wrong scale
+                    comb, nw, nm, cf, _al = _score_pose(np.ascontiguousarray(src_plain), valid_w, T8, Treal, q2t,
+                                                        cmask_w, ecfg.get("reg_band", "all"),
+                                                        float(ecfg.get("ncc_mask_weight", 0.2)))
+                    inf = dict(inf, score=comb, ncc_window=nw, ncc_mask=nm, canopy_frac=cf,
+                               accepted=cf >= float(ecfg.get("min_canopy_frac", 0.5)))
+                    src_u8 = src_plain
                 if sg == 1.0 and len(sigmas) > 1 and method != "stackreg":
                     # the other scales only refine around the rotation found at scale 1
                     ecfg = dict(ecfg, angle_center=float(inf.get("angle") or 0.0),
