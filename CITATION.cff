@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use CanoPie in your research, please cite it as below."
 title: "CanoPie: A Graphical User Interface for Multitemporal Canopy Imagery Data Analysis"
 type: software
-version: 1.2.0
-date-released: "2026-11-12"
+version: 1.3.0
+date-released: "2026-11-28"
 doi: 10.5281/zenodo.23772111
 identifiers:
   - type: doi
@@ -35,3 +35,20 @@ authors:
     given-names: Scott C.
     orcid: "https://orcid.org/0000-0002-1579-1648"
     affiliation: "Michigan State University"
+references:
+  - type: software
+    title: "Overlay_drone_image"
+    version: 1.0.0
+    doi: 10.5281/zenodo.22943816
+    repository-code: "https://github.com/pauzca/Overlay_drone_image"
+    license: MIT
+    notes: "Approach followed (reimplemented) by CanoPie's DSM projection and raw-frame overlay in Find canopy."
+    authors:
+      - family-names: Uzcátegui León
+        given-names: Paula
+        orcid: "https://orcid.org/0009-0003-4565-8236"
+        affiliation: "Smithsonian Tropical Research Institute"
+      - family-names: Gonçalves
+        given-names: Nathan B.
+        orcid: "https://orcid.org/0000-0001-9068-6904"
+        affiliation: "Smithsonian Tropical Research Institute"

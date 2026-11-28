@@ -97,6 +97,79 @@ over the same ground and orientation, each at its own image's original resolutio
 CSV, and the crown on every crop as CanoPie polygon files: each crown's folder (by default in `canopy_exports`
 inside the project) opens in CanoPie with **File > Load Project**.
 
+**Surface model (DSM).** Optionally, give a digital surface model (a GeoTIFF of canopy surface elevations) and
+an orthomosaic in the dialog's *Surface model (DSM)* section. Each raw frame then becomes a pinhole camera at its
+GPS position (focal length from EXIF; attitude from the DJI gimbal tags or the Phase One IMU tags
+`Camera:Yaw/Pitch/Roll`), and crowns are projected onto the DSM instead of a flat footprint: a tall crown away
+from the frame centre, or a frame from a tilted camera, is searched for where it really appears. *GPS altitude
+offset* brings the GPS altitude to the model's vertical datum; without a usable altitude, the height above
+take-off over the model's lowest ground nearby is used. With a bare-ground model (a LiDAR DTM) instead of a
+surface model, set *Canopy over the model* to the canopy height so the rays stop at the crowns. A remote
+elevation service works as the model (e.g. an ArcGIS ImageServer with LERC tiles added as a `.cogref`).
+**Overlay frame** (or the result's right-click menu) orthorectifies a raw frame on the DSM into the
+orthomosaic's grid and lays it over the orthomosaic's viewer with an opacity slider, leaving ground hidden from
+the camera transparent; with no result yet it lays over the source frame itself, and an orthomosaic not open
+in the project gets a GeoTIFF in `canopy_exports/overlays`. No GDAL is needed: the model is read with
+CanoPie's own TIFF reader and coordinates are converted with pyproj.
+
+**Aligning frames of another date.** One crown is often too little to match a raw frame against an
+orthomosaic of another year. With *Align each frame on the orthomosaic first* (on by default), each whole raw
+frame, orthorectified on the DSM, is registered on the orthomosaic (StackReg and the exhaustive search, colours
+matched first). When both agree within 5 m, the shift found (the frame's GPS error) corrects its camera
+position; a shift at the edge of the ±25 m window is searched again with twice the margin. The crown is
+then placed two ways, and both are kept on the result: its **DSM projection** -- drawn on the orthomosaic,
+lifted to its own height on the DSM (the median height inside the outline, so it keeps its drawn shape) and
+projected through the frame's camera -- and its **registration**, the crown image itself matched in the frame
+around that projection. The registered crown is the outline; right-click → *Use the DSM projection* switches
+(and back). When the registration is not confident the DSM projection is kept, and crowns of one frame whose
+registrations agree within 3 m anchor the others. With a DSM camera the search is narrower: ±3° when the
+frame's heading is measured (IMU / gimbal), ±8 % in scale, ±12 m once the frame is aligned. On a Phase One P5
+flight over Barro Colorado (Feb 2026, on the Feb 2025 orthophoto and the Nov 2024 DSM) the EXIF positions were
+~15 m ahead of the images (a geotag 0.7-1.1 s late): whole-frame alignment, confirmed within 0.7 m on a second
+mosaic, is what puts the crown on the right tree. Projected one vertex at a time (before 2026-11-26), outlines
+drawn along a crown's edge deformed by up to 3 m off nadir; as one surface they keep their shape (0.1 m).
+
+**Retrieving raw frames for a crown.** Raw frames too large to mosaic (a Phase One P5 flight: 2,806 frames of
+~55 MB) stay raw: draw the crown on an orthomosaic and search a folder of raw frames (*Other folders / projects*;
+a Google Drive shortcut works). The *k* nearest frames to the crown by GPS are searched (*Nearest raw frames*,
+10 by default: with a GPS ~15 m ahead of its frames, the frame truly above a crown was often the 6th-10th
+nearest), each aligned on the orthomosaic first -- or, when it will not align there, on the DSM section's
+orthomosaic, moved by the offset between the two mosaics. With *keep the best* the best one is kept and
+saved: a frame aligned on the mosaic first, then the share of the crown inside the frame, then a placed crown
+(registered, or the DSM projection of an aligned frame) over a low score, then the most vertical view of the
+crown (from the camera, tilt and roll included: a banked frame sees a crown near its centre obliquely), then
+the score; the others are listed as alternatives. On an aligned frame a registration that moves the crown more
+than 5 m from its projection is taken to be on another crown and the projection is kept. Reading the GPS of a
+large flight takes a few minutes once (it is cached).
+
+**Overlay preview.** With several results selected, **Overlay frame** lays each raw frame over the
+orthomosaic as its own layer, with its polygons projected through the DSM (dashed) and the outlines Find canopy
+placed (solid); **Add frames…** adds more.
+
+**Stitching a big crown.** A crown wider than the strip two frames share can be cut by the edge of every
+frame. *Stitch a big crown no single frame holds whole* (on by default, or right-click a result → *Stitch this
+crown from its frames*) builds it from the frames it was found in: each placed by its matched crown,
+orthorectified on the DSM over the crown only, moved by one StackReg translation against the frames already
+laid, its colours matched to them, the best match on top. The result is a GeoTIFF on the orthomosaic's grid at
+the frames' own pixel (~6 mm on a Phase One frame), 1 cm or 2 cm. On Barro Colorado, keeping one frame in four
+along track, stitching made 87 % of the crowns whole (69 % in a single frame).
+
+**Raw frames while annotating.** In the Annotator, *Raw frames ▾ → Set up…* takes the frames' folder and the
+DSM; then every crown you open has its nearest frames (up to 5) found, stitched and laid over its orthomosaic,
+with a loading bar, an opacity slider and a tick per layer. *Canopy browser* opens the matches to check or move
+them (the overlay follows); *Prepare the next crowns* readies the following crowns in the background and
+*Pre-process all crowns* does them all. Only the placements are kept on disk (`raw_frames_placements.json`, a
+few KB a crown); overlays live in memory, and *Export this crown's GeoTIFFs* writes them when asked.
+*Annotate crowns with Claude* can then add the flight as one more date of the series: each crown stitched from
+its frames is scored like the orthomosaic dates, and its answers are stored on the crown's orthomosaic polygon
+as `<field>@<flight date>`.
+
+*Don't know where a raw frame lies on the orthomosaic?* Draw the crown on the raw frame (where you can see it)
+and search the orthomosaic from there: Find canopy works from a raw frame to a GeoTIFF as well. On Barro
+Colorado, Phase One P5 frames (10 Feb 2026) over the January 2025 whole-island orthophoto, with the 5 cm LiDAR
+DEM, a GPS altitude offset of -15 m and 30 m of canopy, put two palms within 1-4 m of where they were found
+(the flat EXIF model: 10-17 m).
+
 ### Running the tests
 ```sh
 pip install -r requirements-dev.txt
@@ -115,11 +188,22 @@ CanoPie is released under the [MIT License](LICENSE).
 If you use CanoPie in your research, please cite it:
 
 Gonçalves, N. B., & Stark, S. C. (2026). *CanoPie: A Graphical User Interface for Multitemporal Canopy Imagery
-Data Analysis* (Version 1.2.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.23772111
+Data Analysis* (Version 1.3.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.23772111
 
 This DOI always resolves to the latest version; each release also has its own DOI on
 [Zenodo](https://doi.org/10.5281/zenodo.23772111) (1.2.0: `10.5281/zenodo.24181400`; 1.1.0: `10.5281/zenodo.23772112`). GitHub's
 "Cite this repository" button (from `CITATION.cff`) gives the same reference in APA and BibTeX.
+
+### Acknowledgements
+The DSM projection and raw-frame overlay in *Find canopy in other images* follow the approach of
+[Overlay_drone_image](https://github.com/pauzca/Overlay_drone_image) by Paula Uzcátegui León and Nathan B.
+Gonçalves (MIT License; https://doi.org/10.5281/zenodo.22943816), whose projection code was adapted from
+[closeup-ortho](https://github.com/traitlab/closeup-ortho) by Étienne Laliberté. CanoPie reimplements the
+geometry (per-point ray casting on the DSM, without GDAL) rather than copying that code; if you use this
+feature, please also cite Overlay_drone_image:
+
+Uzcátegui León, P., & Gonçalves, N. B. (2026). *Overlay_drone_image* (Version 1.0.0) [Computer software].
+Zenodo. https://doi.org/10.5281/zenodo.22943816
 
 ### Funding
 This research was supported by Simons Foundation award 429440 (postdoctoral position of N.B. Gonçalves at
