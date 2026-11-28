@@ -1554,7 +1554,40 @@ class Annotator(PolygonManager):
         for b in (self.add_btn, self.edit_btn, self.remove_btn):
             b.setFlat(True)
             head.addWidget(b)
+        # --- the raw frames nearest the crown, laid over its orthomosaic (raw_frames.py)
+        self.raw_btn = QtWidgets.QToolButton()
+        self.raw_btn.setText("Raw frames")
+        self.raw_btn.setToolTip("The raw (Phase One) frames nearest the crown on screen, matched through the DSM "
+                                "and laid over its orthomosaic at high resolution")
+        self.raw_btn.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.raw_btn.setAutoRaise(True)
+        self.raw_menu = QtWidgets.QMenu(self.raw_btn)
+        self.raw_btn.setMenu(self.raw_menu)
+        self.raw_menu.aboutToShow.connect(self._fill_raw_menu)
+        # the canopy browser of the crown on screen: only when asked (opening it
+        # on every crown got in the way of stepping through them)
+        self.raw_browser_btn = QtWidgets.QPushButton("Canopy browser")
+        self.raw_browser_btn.setFlat(True)
+        self.raw_browser_btn.setToolTip("The crown's matches in its raw frames: check them, move a crown "
+                                        "that is off (its frame and the overlays follow)")
+        self.raw_browser_btn.clicked.connect(lambda: self._raw().open_browser())
         lay.addLayout(head)
+        # on a row of their own: in the header they made the window ~230 px
+        # wider, too wide to step aside from the crown (2026-11-27)
+        raw_row = QtWidgets.QHBoxLayout()
+        raw_row.setContentsMargins(0, 0, 0, 0)
+        # the raw frames of the crown on screen being found, matched, laid over, stitched
+        self.raw_bar = QtWidgets.QProgressBar()
+        self.raw_bar.setTextVisible(True)
+        self.raw_bar.setMaximumHeight(16)
+        self.raw_bar.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        self.raw_bar.setStyleSheet("QProgressBar { font-size: 10px; }")
+        self.raw_bar.hide()
+        raw_row.addWidget(self.raw_bar, 1)
+        raw_row.addStretch(0)
+        raw_row.addWidget(self.raw_btn)
+        raw_row.addWidget(self.raw_browser_btn)
+        lay.addLayout(raw_row)
         self.prop_list = QtWidgets.QListWidget()
         self.prop_list.setMaximumHeight(120)
         lay.addWidget(self.prop_list)
@@ -1604,6 +1637,9 @@ class Annotator(PolygonManager):
         foot = QtWidgets.QHBoxLayout()
         self.hint = QtWidgets.QLabel("")
         self.hint.setStyleSheet(_MUTED)
+        # a long status (a frame's path...) wraps instead of widening the window
+        self.hint.setWordWrap(True)
+        self.hint.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         foot.addWidget(self.hint, 1)
         close = QtWidgets.QPushButton("Close")
         close.clicked.connect(self.close)
@@ -1661,6 +1697,16 @@ class Annotator(PolygonManager):
         self._tree_rows = {}          # (group, norm_fp) -> polygon row
         self._label_members = {}      # label -> [(group, filepath, root)]
         self._marked_viewers = []     # [(widget, previous stylesheet)]
+        self.raw_frames = None        # raw_frames.RawFramesController, made on first use
+        self._raw_progress = None
+        self._raw_timer = QtCore.QTimer(self)
+        self._raw_timer.setSingleShot(True)
+        self._raw_timer.setInterval(200)          # stepping quickly through crowns: only the last one
+        self._raw_timer.timeout.connect(self._run_raw_frames)
+        self._raw_pending = None
+        self._raw_bar_timer = QtCore.QTimer(self)     # hides the bar once nothing is running
+        self._raw_bar_timer.setInterval(300)
+        self._raw_bar_timer.timeout.connect(self._raw_bar_check)
 
     # ------------------------------------------------------------ bookkeeping
     def _project(self):
@@ -1795,7 +1841,153 @@ class Annotator(PolygonManager):
         self._borrow_nav_keys(True)
         self.refresh()
 
+    # ------------------------------------------------------------ raw frames
+    def _raw(self, create=True):
+        """The raw frames controller: made on first use, or when the project
+        already has its settings (raw_frames.json) so following resumes."""
+        if self.raw_frames is None:
+            from . import raw_frames as RF
+            pt = self._project()
+            pf = getattr(pt, "project_folder", None) if pt is not None else None
+            if not create and not (pf and os.path.isfile(os.path.join(pf, RF.SETTINGS_FILE))):
+                return None
+            self.raw_frames = RF.RawFramesController(self)
+            self.raw_frames.status.connect(self.hint.setText)
+            self.raw_frames.batch_progress.connect(self._raw_batch_progress)
+            self.raw_frames.activity.connect(self._raw_activity)
+        return self.raw_frames
+
+    def _run_raw_frames(self):
+        if self._raw_pending is None:
+            return
+        group, key, force = self._raw_pending
+        self._raw_pending = None
+        try:
+            if self._raw().on_crown(group, key, force=force):
+                self._raw_activity(0, 0, f"{group}: loading its raw frames")
+        except Exception:
+            logging.warning("[annotator] raw frames failed", exc_info=True)
+            self.hint.setText("Raw frames failed (see the log)")
+
+    def _raw_activity(self, i, n, text):
+        bar = self.raw_bar
+        if n > 0:
+            bar.setRange(0, n)
+            bar.setValue(max(0, min(n, i)))
+            bar.setFormat(f"{text}  ({min(n, i + 1)}/{n})" if "of" not in text else text)
+        else:
+            bar.setRange(0, 0)                       # busy, not counted
+            bar.setFormat(text)
+        bar.setToolTip(text)
+        bar.show()
+        if not self._raw_bar_timer.isActive():
+            self._raw_bar_timer.start()
+
+    def _raw_bar_check(self):
+        rf = self.raw_frames
+        if self._raw_timer.isActive() or (rf is not None and rf.busy()):
+            return
+        self._raw_bar_timer.stop()
+        self.raw_bar.hide()
+
+    def _fill_raw_menu(self):
+        m = self.raw_menu
+        m.clear()
+        rf = self._raw()
+        s = rf.settings
+        m.addAction("Set up…", self.raw_setup)
+        a = m.addAction("Follow the Annotator (every crown opened)")
+        a.setCheckable(True)
+        a.setChecked(bool(s.get("follow")))
+        a.toggled.connect(lambda on: self._raw().set_option("follow", on))
+        a = m.addAction("Show the raw frames of this crown")
+        a.setEnabled(self.panel.group is not None)
+        a.triggered.connect(self.raw_show_current)
+        m.addAction("Open the canopy browser", lambda: self._raw().open_browser())
+        m.addSeparator()
+        a = m.addAction(f"Prepare the next {int(s.get('prefetch_n') or 5)} crowns in the background")
+        a.setCheckable(True)
+        a.setChecked(bool(s.get("prefetch")))
+        a.toggled.connect(self._raw_toggle_prefetch)
+        m.addAction("Pre-process all crowns…", self.raw_preprocess_all)
+        m.addSeparator()
+        a = m.addAction("Export this crown's GeoTIFFs…")
+        a.setEnabled(rf.current is not None)
+        a.triggered.connect(self.raw_export)
+
+    def raw_setup(self):
+        from . import raw_frames as RF
+        rf = self._raw()
+        dlg = RF.RawFramesSetupDialog(rf.settings, self)
+        if dlg.exec_() == QtWidgets.QDialog.Accepted:
+            rf.set_settings(dlg.s)
+            if self.panel.group is not None:
+                self._raw_pending = (self.panel.group, self.panel.filepath, True)
+                self._raw_timer.start()
+
+    def raw_show_current(self):
+        if self.panel.group is None:
+            return
+        rf = self._raw()
+        if not rf.ready():
+            self.raw_setup()
+            return
+        self._raw_pending = (self.panel.group, self.panel.filepath, True)
+        self._raw_timer.start()
+
+    def _raw_toggle_prefetch(self, on):
+        rf = self._raw()
+        rf.set_option("prefetch", on)
+        if on and rf.current is not None:
+            rf._prefetch_from(*rf.current)
+        elif not on:
+            rf.cancel_ahead()
+
+    def raw_preprocess_all(self):
+        rf = self._raw()
+        if not rf.ready():
+            self.raw_setup()
+            if not rf.ready():
+                return
+        n = rf.preprocess_all()
+        if n:
+            self._raw_progress = QtWidgets.QProgressDialog(f"Preparing the raw frames of {n} crown(s)...",
+                                                           "Stop", 0, n, self)
+            self._raw_progress.setWindowTitle("Raw frames")
+            self._raw_progress.setWindowModality(QtCore.Qt.NonModal)
+            self._raw_progress.setMinimumDuration(0)
+            self._raw_progress.canceled.connect(rf.cancel_ahead)
+            self._raw_progress.show()
+
+    def _raw_batch_progress(self, done, total):
+        p = self._raw_progress
+        if p is None:
+            return
+        try:
+            if total <= 0 or done >= total:
+                p.close()
+                self._raw_progress = None
+                return
+            p.setMaximum(total)
+            p.setValue(done)
+        except RuntimeError:
+            self._raw_progress = None
+
+    def raw_export(self):
+        rf = self._raw()
+        pt = self._project()
+        start = os.path.join(getattr(pt, "project_folder", "") or "", "canopy_exports")
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Export the crown's GeoTIFFs to", start)
+        if d:
+            rf.export_current(d, frames=True)
+
     def closeEvent(self, event):
+        self._raw_timer.stop()
+        self._raw_bar_timer.stop()
+        self.raw_bar.hide()
+        self._raw_pending = None
+        if self.raw_frames is not None:
+            self.raw_frames.shutdown()
         self.finish_drawing(ask=False)
         self._zoom_timer.stop()
         self._click_timer.stop()
@@ -1886,6 +2078,13 @@ class Annotator(PolygonManager):
             self._zoom_timer.start()
         else:
             self._mark_viewers(key)
+        try:
+            rf = self._raw(create=False)
+            if rf is not None and rf.settings.get("follow") and rf.ready():
+                self._raw_pending = (group, key, False)
+                self._raw_timer.start()
+        except Exception:
+            logging.warning("[annotator] raw frames not shown", exc_info=True)
 
     def _run_pending_zoom(self):
         job, self._pending_zoom = self._pending_zoom, None

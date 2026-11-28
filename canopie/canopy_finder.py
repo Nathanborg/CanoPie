@@ -83,6 +83,52 @@ DEFAULTS = {
     # crop context (notebook compute_polygon_bbox)
     "buffer_ratio": 0.3, "min_buffer": 30, "context_ring_ratio": 2.0,
     "min_context_ring": 0, "max_context_ring": 5300,
+    # a digital surface model (GeoTIFF path): raw frames become cameras projected
+    # onto it (canopie/dsm_geometry.py); None = the flat EXIF footprint
+    "dsm": None,
+    "dsm_z_offset": 0.0,             # m added to the GPS altitude to reach the DSM's vertical datum
+    # with a DSM: register each WHOLE raw frame (orthorectified) on the orthomosaic
+    # first and correct its camera position by the shift found (its GPS error)
+    "frame_align": True,
+    # A raw frame projected through its camera onto the DSM leaves less to search
+    # than the flat EXIF footprint: its rotation is known from an IMU / gimbal
+    # heading, its scale from the camera height over the DSM, and its position --
+    # once the whole frame is aligned on the mosaic -- to a few metres. The EXIF
+    # ranges above (+-20 deg, 0.7-1.4) then only let a similar crown nearby win:
+    # a Phase One crown "found" 13 m away on a palm cluster at 15 deg and x0.85
+    # (Barro Colorado, Feb 2026 flight on the Feb 2025 orthophoto, 2026-11-25)
+    "dsm_angle_range": 3.0,          # +- deg when the frame's heading is measured (not its GPS track)
+    "dsm_scale_range": 0.08,         # +- relative scale with a DSM camera
+    "dsm_aligned_radius_m": 12.0,    # search radius once the whole frame is aligned on the mosaic
+    # A frame aligned on the mosaic: True = its DSM projection is the outline
+    # (the registered crown kept as the alternative); False = the registered
+    # crown, as before. Off: the comparison that once favoured the projection
+    # judged both outlines by casting them back through a second aligned camera
+    # onto the same DSM, which returns the projection to the drawn crown by
+    # construction (its "error" was the 0.69 m between the two cameras, 0.21 m
+    # once that is removed) -- no evidence either way (2026-11-26)
+    "dsm_aligned_projection": False,
+    # ... but on an aligned frame the registration may refine the crown, not
+    # relocate it: moved further than this from the projection (m), it is
+    # taken to be on another crown and the projection is kept. Aligned Phase
+    # One frames: projection and registration 1.4 m apart (median, 90 % within
+    # 3.4 m); the one registration 17 m away sat on a neighbour (2026-11-26)
+    "dsm_aligned_max_move_m": 5.0,
+    # the crown projected as one surface at its own height (median DSM inside
+    # the outline) rather than each vertex at the DSM under it -- see
+    # dsm_geometry.dsm_prior: the outline keeps its drawn shape
+    "dsm_rigid": True,
+    # Coarse to fine: the search (all scales, angles, the whole radius) on a grid
+    # where the crown is ~coarse_crown_px across, then a narrow refinement
+    # (fine_radius_m, fine_angle, +-fine_scale) with the crown up to
+    # fine_crown_px across -- the final outline. A Phase One crown search was
+    # 19.5 s of StackReg in 22 s at ~210 px (2026-11-24).
+    "coarse_to_fine": False,
+    "coarse_crown_px": 64,
+    "fine_crown_px": 1024,
+    "fine_radius_m": 2.0,
+    "fine_angle": 2.0,
+    "fine_scale": 0.03,
 }
 
 
@@ -193,6 +239,20 @@ class NotLocated(ValueError):
     pass
 
 
+#: (dsm path, GPS altitude offset, surface offset) of the search running in this
+#: process: raw frames with a GPS altitude but no height above ground take it
+#: from the DSM instead of measuring it from overlapping frames (set_dsm_hint)
+_DSM_HINT = None
+
+
+def set_dsm_hint(cfg):
+    """Use cfg's DSM (if any) for raw frames' height above ground."""
+    global _DSM_HINT
+    p = (cfg or {}).get("dsm")
+    _DSM_HINT = ((str(p), float((cfg or {}).get("dsm_z_offset") or 0.0),
+                  float((cfg or {}).get("dsm_surface_offset") or 0.0)) if p else None)
+
+
 def _geometry_active(ax, raw_w, raw_h):
     ops, _wh = G.frame_plan(ax or {}, raw_w, raw_h)
     return bool(ops)
@@ -252,6 +312,31 @@ def _base_frame(path, fetch_missing=True):
             if tr2 is not None:
                 tr, info = tr2, info2
                 info["note"] = "; ".join(x for x in (M.typed_height_note(path), info.get("note")) if x)
+    if tr is None and meta and meta.get("lat") is not None and meta.get("alt_abs") is not None and _DSM_HINT:
+        # GPS altitude and a DSM: the height above the canopy is their difference.
+        # Measuring it from the overlap instead downloads neighbouring frames
+        # (a Phase One P5 frame is ~55 MB, streamed from Google Drive: 3 min
+        # for the first frame of a folder, and the disk fills)
+        try:
+            from . import dsm_geometry as DG
+            dsm = DG.open_dsm(_DSM_HINT[0], _DSM_HINT[2])
+            z = float(dsm.sample([float(meta["lat"])], [float(meta["lon"])])[0])
+            where = "over the DSM"
+            if not np.isfinite(z):
+                # the frame is beyond the DSM (it covered the 50 ha plot, the frames
+                # the island): its median elevation stands for the ground here,
+                # rather than downloading 7 overlapping frames to measure it
+                z = dsm.median_elevation()
+                where = "over the DSM's median elevation (frame outside the DSM: approximate)"
+            agl = float(meta["alt_abs"]) + float(_DSM_HINT[1]) - z
+            if np.isfinite(agl) and 5.0 < agl < 3000.0:
+                tr2, info2 = M.exif_transform(dict(meta, alt_rel=agl), w, h)
+                if tr2 is not None:
+                    tr, info = tr2, info2
+                    info["note"] = "; ".join(x for x in (f"height {agl:.0f} m {where}", info.get("note"))
+                                             if x)
+        except Exception as e:
+            logging.debug("[canopy_finder] no height from the DSM for %s: %s", os.path.basename(str(path)), e)
     if tr is None and meta and meta.get("lat") is not None:
         # GPS but no height above ground / sensor: measure the collection itself
         calib = calibrate_frame(path) or _borrowed_calibration(path)
@@ -1449,6 +1534,7 @@ def prepare_source(fp, rec, ax, cfg=None, group=""):
     """Everything about the source crown the targets need (read once). All
     coordinates are in the source's post-.ax frame (what its viewer shows)."""
     cfg = merged_cfg(cfg)
+    set_dsm_hint(cfg)
     ax = ax or {}
     geo = frame_for(fp, ax=ax)
     if geo is None:
@@ -1515,7 +1601,198 @@ def _affine_scaled(A, sigma, c):
     return out
 
 
+def _src_to_target_affine(src, res):
+    """2x3 source raw px -> target frame px of a result (from its q2raw)."""
+    r0, c0, r1, c1 = src.bbox
+    sxw, syw = res.extra.get("work_scale") or (1.0, 1.0)
+    q = np.asarray(res.q2raw, np.float64)
+    A = np.empty((2, 3))
+    A[:, 0] = q[:, 0] / sxw
+    A[:, 1] = q[:, 1] / syw
+    A[:, 2] = q[:, 2] - A[:, :2] @ np.array([c0, r0], np.float64)
+    return A
+
+
+def _dsm_search(cfg, AR, SR, Rsrc, gsd, raw_fps, aligned):
+    """The EXIF search ranges narrowed for a crown projected through a DSM
+    camera (see DEFAULTS["dsm_angle_range"]): (AR, SR, Rsrc, note). The angle
+    only when every raw frame of the pair has a measured heading (IMU / gimbal /
+    EXIF yaw -- a heading taken from the GPS track misses the aircraft's crab);
+    the radius only when the frame was aligned on the mosaic."""
+    from . import dsm_geometry as DG
+    out = []
+    a2 = float(cfg.get("dsm_angle_range", 3.0) or 0.0)
+    if a2 > 0 and AR > a2 and raw_fps and all(DG.heading_measured(p) for p in raw_fps):
+        AR = a2
+        out.append(f"±{a2:g}°")
+    k = float(cfg.get("dsm_scale_range", 0.08) or 0.0)
+    if SR is not None and k > 0:
+        lo, hi = max(SR[0], 1.0 - k), min(SR[1], 1.0 + k)
+        if lo < hi and (lo, hi) != tuple(SR):
+            SR = (lo, hi)
+            out.append(f"scale ±{k * 100:g} %")
+    r2 = float(cfg.get("dsm_aligned_radius_m", 12.0) or 0.0)
+    if aligned and r2 > 0 and Rsrc > r2 / max(gsd, 1e-9):
+        Rsrc = r2 / max(gsd, 1e-9)
+        out.append(f"±{r2:g} m (frame aligned)")
+    return AR, SR, Rsrc, ", ".join(out)
+
+
 def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
+    """Locate the source crown in one target image (see _find_once). With
+    cfg["coarse_to_fine"]: found at a low resolution first, then refined at a
+    high one around that answer -- the final outline is the refined one; when
+    the refinement is not confident the coarse answer stays (noted). With a
+    DSM, both outlines stay on the result: the registered crown
+    (extra["registered_pts"]) and the DSM projection (geo_pts), so the user can
+    switch between them; cfg["dsm_aligned_projection"] makes the projection
+    the outline on a frame aligned on the mosaic (see _aligned_projection)."""
+    res = _find_in_target(src, target_fp, target_ax, cfg, cancel)
+    mcfg = merged_cfg(cfg)
+    if (res.raw_pts is not None and res.geo_pts is not None and res.extra.get("dsm")
+            and not res.extra.get("dsm_kept") and str(mcfg.get("method", "")).lower() != "geo"):
+        res.extra.setdefault("registered_pts", np.asarray(res.raw_pts, np.float64).reshape(-1, 2).copy())
+        res.extra.setdefault("registered_status", res.status)
+    try:
+        return _aligned_projection(src, res, mcfg)
+    except Exception:
+        logging.exception("[canopy_finder] keeping the DSM projection failed")
+        return res
+
+
+def _aligned_projection(src, res, cfg):
+    """On a frame whose camera was aligned on the mosaic (whole-frame
+    registration, dsm_geometry.frame_correction) the DSM projection is trusted:
+    when the registration was not confident (its outline already the
+    projection), the result counts as placed (extra["aligned_projection"]);
+    when the registration moved the crown more than
+    cfg["dsm_aligned_max_move_m"] from it -- the camera is right to ~0.7 m, so
+    a longer move is onto another crown -- or always with
+    cfg["dsm_aligned_projection"], the projection becomes the outline: the
+    registered one moves to extra["registered_pts"] (its score stays the
+    result's score, its shift extra["registered_offset_m"]) and the result
+    becomes status "geo" with extra["aligned_projection"]."""
+    if cfg.get("prior_affine") is not None:
+        return res
+    if str(cfg.get("method", "")).lower() == "geo" or res.raw_pts is None or res.geo_pts is None:
+        return res
+    if not res.extra.get("dsm") or not str(res.extra.get("frame_align") or "").startswith("frame aligned"):
+        return res
+    geo = np.asarray(res.geo_pts, np.float64).reshape(-1, 2)
+    tg = res.extra.get("frame")
+    if res.extra.get("dsm_kept"):                     # low score: the projection is already the outline
+        # a leafless or changed crown that registration could not match, on a
+        # frame whose camera the whole canopy around it placed: the projection
+        # is the answer, not a fallback (a bare Phase One crown on BCI was
+        # suggested last, behind other frames' matches, 2026-11-26)
+        res.extra["aligned_projection"] = True
+        return res
+    if tg is None:
+        return res
+    rec_pts, rec_ref, inside = tg.to_record(geo)
+    if not inside:                                    # the projection leaves this image's crop (.ax)
+        return res
+    reg = np.asarray(res.raw_pts, np.float64).reshape(-1, 2)
+    d = reg.mean(axis=0) - geo.mean(axis=0)
+    try:
+        g = gsd_m(tg, *geo.mean(axis=0))
+        moved = float(math.hypot(d[0] * g[0], d[1] * g[1]))
+    except Exception:
+        moved = float("nan")
+    limit = float(cfg.get("dsm_aligned_max_move_m", 5.0) or 0.0)
+    too_far = bool(limit > 0 and np.isfinite(moved) and moved > limit)
+    if not cfg.get("dsm_aligned_projection", False) and not too_far:
+        return res
+    res.extra["registration_too_far"] = too_far
+    res.extra.update(registered_pts=reg, registered_status=res.status, registered_offset_m=moved,
+                     registered_angle=res.angle, dsm_kept=True, aligned_projection=True)
+    # the work crop -> target map of the projection: the source -> target affine
+    # fitted on the crown's vertices (the DSM projection is near-affine over a crown)
+    P = np.asarray(src.raw_pts, np.float64).reshape(-1, 2)
+    if len(P) >= 3 and res.q2raw is not None:
+        X = np.column_stack((P, np.ones(len(P))))
+        sol, *_ = np.linalg.lstsq(X, geo, rcond=None)
+        A = sol.T
+        r0, c0, r1, c1 = src.bbox
+        sxw, syw = res.extra.get("work_scale") or (1.0, 1.0)
+        q2raw = np.empty((2, 3))
+        q2raw[:, :2] = A[:, :2] @ np.diag([sxw, syw])
+        q2raw[:, 2] = A[:, :2] @ np.array([c0, r0], np.float64) + A[:, 2]
+        res.q2raw = q2raw
+        cw_w, ch_w = (c1 - c0) / sxw, (r1 - r0) / syw
+        qc = np.array([[0, 0], [cw_w, 0], [cw_w, ch_w], [0, ch_w]], np.float64)
+        sq = qc @ q2raw[:, :2].T + q2raw[:, 2]
+        res.square = (int(max(0, math.floor(sq[:, 0].min()))), int(max(0, math.floor(sq[:, 1].min()))),
+                      int(min(tg.raw_w, math.ceil(sq[:, 0].max()))), int(min(tg.raw_h, math.ceil(sq[:, 1].max()))))
+    res.raw_pts = geo.copy()
+    res.record_points, res.image_ref_size = rec_pts, rec_ref
+    res.offset_px, res.offset_m, res.angle = (0.0, 0.0), 0.0, 0.0
+    res.status = "geo"
+    sc = "-" if res.score is None else f"{res.score:.2f}"
+    res.message = (res.message + "; " if res.message else "") + (
+        f"registration moved the crown {moved:.1f} m on a frame aligned on the mosaic (score {sc}): "
+        f"the DSM projection kept" if too_far else
+        f"frame aligned on the mosaic: the DSM projection kept (registration score {sc} would move it {moved:.1f} m)")
+    return res
+
+
+def _find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
+    mcfg = merged_cfg(cfg)
+    if not mcfg.get("coarse_to_fine") or mcfg.get("prior_affine") is not None or \
+            str(mcfg.get("method", "")).lower() == "geo":
+        return _find_once(src, target_fp, target_ax, cfg, cancel)
+    t0 = time.perf_counter()
+    ccfg = dict(cfg or {}, coarse_to_fine=False,
+                crown_max_px=float(mcfg.get("coarse_crown_px", 64)),
+                search_max_px=min(float(mcfg.get("search_max_px", 1600)), 640.0))
+    coarse = _find_once(src, target_fp, target_ax, ccfg, cancel)
+    coarse.extra["coarse_seconds"] = round(time.perf_counter() - t0, 2)
+    if coarse.status != "found" or coarse.q2raw is None:
+        coarse.message = (coarse.message + "; " if coarse.message else "") + "coarse search only (not found)"
+        coarse.seconds = time.perf_counter() - t0
+        return coarse
+    fr, fa, fs = (float(mcfg.get("fine_radius_m", 2.0)), float(mcfg.get("fine_angle", 2.0)),
+                  float(mcfg.get("fine_scale", 0.03)))
+    fcfg = dict(cfg or {}, coarse_to_fine=False, prior_affine=_src_to_target_affine(src, coarse).tolist(),
+                crown_max_px=float(mcfg.get("fine_crown_px", 1024)), search_max_px=4096,
+                search_radius_m=fr, search_radius_exif_m=fr, angle_range=fa, angle_range_exif=fa,
+                scale_min_exif=1.0 - fs, scale_max_exif=1.0 + fs, scale_step=fs,
+                dsm_keep_projection=False)
+    fine = _find_once(src, target_fp, target_ax, fcfg, cancel)
+    if fine.status != "found" or fine.raw_pts is None:
+        coarse.message = (coarse.message + "; " if coarse.message else "") + \
+            f"high-resolution refinement not confident ({fine.status}, score " \
+            f"{'-' if fine.score is None else f'{fine.score:.2f}'}): the coarse match kept"
+        coarse.seconds = time.perf_counter() - t0
+        return coarse
+    # the refined outline, reported against the coarse search's start (the DSM
+    # projection / georeference): offsets, anchoring and the best-frame choice
+    # keep working on it
+    fine.geo_pts = coarse.geo_pts
+    for k in ("dsm", "frame_align", "pair", "frame", "ax"):
+        if k in coarse.extra:
+            fine.extra[k] = coarse.extra[k]
+    d = np.asarray(fine.raw_pts).mean(axis=0) - np.asarray(coarse.geo_pts).mean(axis=0)
+    fine.offset_px = (float(d[0]), float(d[1]))
+    try:
+        tg = coarse.extra.get("frame")
+        g = gsd_m(tg, *np.asarray(fine.raw_pts).mean(axis=0))
+        fine.offset_m = float(math.hypot(d[0] * g[0], d[1] * g[1]))
+    except Exception:
+        pass
+    moved = float(np.linalg.norm(np.asarray(fine.raw_pts).mean(axis=0) - np.asarray(coarse.raw_pts).mean(axis=0)))
+    fine.extra["coarse_score"] = coarse.score
+    fine.extra["coarse_work_gsd_m"] = coarse.extra.get("work_gsd_m")
+    fine.extra["coarse_seconds"] = coarse.extra.get("coarse_seconds")
+    fine.message = "; ".join(x for x in (coarse.message,
+                                          f"refined at high resolution (score {coarse.score:.2f} -> {fine.score:.2f}, "
+                                          f"moved {moved:.0f} px)") if x)
+    fine.method = coarse.method
+    fine.seconds = time.perf_counter() - t0
+    return fine
+
+
+def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
     """Locate the source crown in one target image. Never raises: problems come
     back as a Result status.
 
@@ -1533,6 +1810,7 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
     try:
         target_ax = target_ax or {}
         frames = frames_of(cfg)
+        set_dsm_hint(cfg)
         tg = frame_for(target_fp, ax=target_ax)
         if tg is None:
             res.status, res.message = "no_georef", "cannot read this image"
@@ -1577,8 +1855,72 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
             A0 = np.asarray(prior, np.float64).reshape(2, 3)
             geo_pts = src.raw_pts @ A0[:, :2].T + A0[:, 2]
         else:
-            A0 = local_affine(src.geo, tg, c0 - Rsrc, r0 - Rsrc, c1 + Rsrc, r1 + Rsrc)
-            geo_pts = map_px(src.geo, tg, src.raw_pts)
+            dp = None
+            if cfg.get("dsm") and kind == "exif":
+                # a raw frame on either side and a DSM: the crown is projected through
+                # the camera onto the surface (relief displacement, gimbal tilt) instead
+                # of the flat footprint (canopie/dsm_geometry.py)
+                from . import dsm_geometry as DG
+                dcfg = cfg
+                if tg.kind == "exif" and src.geo.kind == "geotiff":
+                    # Before the frame's pixels are read (a Phase One frame: 55 MB
+                    # streamed from a cloud drive, the slowest step of a search): by
+                    # its GPS and attitude alone, is the crown anywhere near this
+                    # frame? Further outside than any GPS error seen (2 x the
+                    # alignment margin, 50 m), the frame is skipped unread.
+                    try:
+                        dp0 = DG.dsm_prior(src.geo, tg, src.raw_pts, cfg)
+                        if dp0 is not None:
+                            q0 = np.asarray(dp0[1], np.float64)
+                            gx, gy = gsd_m(tg, tg.raw_w / 2.0, tg.raw_h / 2.0)
+                            out_m = max(float((-q0[:, 0]).min() * gx), float((q0[:, 0] - tg.raw_w).min() * gx),
+                                        float((-q0[:, 1]).min() * gy), float((q0[:, 1] - tg.raw_h).min() * gy))
+                            if out_m > 2.0 * float(cfg.get("frame_align_margin_m", 25.0)):
+                                res.geo_pts = q0
+                                res.extra["skipped_unread"] = True
+                                res.status = "outside_footprint"
+                                res.message = (f"the crown is {out_m:.0f} m outside this frame by its GPS "
+                                               f"(frame not read)")
+                                return res
+                    except Exception:
+                        pass
+                if cfg.get("frame_align"):
+                    # the raw frame's GPS error measured by registering the whole
+                    # frame on the orthomosaic of this pair (dsm_geometry.frame_correction)
+                    fr = (src.fp if src.geo.kind == "exif" and tg.kind == "geotiff" else
+                          target_fp if tg.kind == "exif" and src.geo.kind == "geotiff" else None)
+                    if fr is not None:
+                        mo = target_fp if fr == src.fp else src.fp
+                        dcfg, fnote = DG.frame_shift_cfg(cfg, fr, mo)
+                        if fnote:
+                            res.extra["frame_align"] = fnote
+                            res.message = (res.message + "; " if res.message else "") + fnote
+                dp = DG.dsm_prior(src.geo, tg, src.raw_pts, dcfg)
+                if dp is not None and tg.kind == "exif":
+                    # how obliquely this frame sees the crown (camera tilt and roll
+                    # included): the best-frame choice prefers the most vertical view
+                    try:
+                        res.extra["view_deg"] = DG.view_angle(
+                            tg, dp[1], DG.open_dsm(cfg["dsm"], cfg.get("dsm_surface_offset") or 0.0), dcfg)
+                    except Exception:
+                        pass
+            if dp is not None:
+                A0, geo_pts, dnote = dp
+                res.extra["dsm"] = dnote
+                res.message = (res.message + "; " if res.message else "") + dnote
+                if kind == "exif":
+                    AR, SR, Rsrc, tight = _dsm_search(cfg, AR, SR, Rsrc, min(src.gsd),
+                                                      [p for p, gg in ((src.fp, src.geo), (target_fp, tg))
+                                                       if gg.kind == "exif"],
+                                                      bool(res.extra.get("frame_align", "").startswith("frame aligned")))
+                    if tight:
+                        res.extra["dsm_search"] = tight
+                        res.message += "; search narrowed by the DSM camera: " + tight
+            else:
+                A0 = local_affine(src.geo, tg, c0 - Rsrc, r0 - Rsrc, c1 + Rsrc, r1 + Rsrc)
+                geo_pts = map_px(src.geo, tg, src.raw_pts)
+                if cfg.get("dsm") and kind == "exif":
+                    res.message = (res.message + "; " if res.message else "") + "DSM not used here (flat model)"
         res.geo_pts = geo_pts
         res.extra["ax"], res.extra["frame"] = target_ax, tg
         gcx, gcy = geo_pts.mean(axis=0)
@@ -1798,6 +2140,27 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
                                                      borderMode=cv2.BORDER_CONSTANT, borderValue=0)
             res.extra["source_u8"] = src_u8
             res.extra["scale"] = sg
+            if status == "low_score" and res.extra.get("dsm") and cfg.get("dsm_keep_projection", True):
+                # Registration was not confident. Between a Phase One frame of
+                # Feb 2026 and the Nov 2024 orthomosaic it then moved crowns
+                # 5-45 m onto other crowns, while the DSM projection was ~4 m
+                # off (Barro Colorado, 2026-11-24): keep the projection. The
+                # registered outline stays in extra["registered_pts"].
+                res.extra["registered_pts"] = raw_t
+                res.extra["dsm_kept"] = True
+                dm = raw_t.mean(axis=0) - geo_pts.mean(axis=0)
+                tg_gsd = gsd_m(tg, *geo_pts.mean(axis=0))
+                moved_m = float(math.hypot(dm[0] * tg_gsd[0], dm[1] * tg_gsd[1]))
+                raw_t = geo_pts.copy()
+                q2raw = np.empty((2, 3))
+                q2raw[:, :2] = A0[:, :2] @ Dg
+                q2raw[:, 2] = A0[:, :2] @ np.array([c0, r0], np.float64) + A0[:, 2]
+                info = dict(info, angle=0.0)
+                q2t = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+                status = "geo"
+                res.message = (res.message + "; " if res.message else "") + \
+                    (f"low score ({score:.2f}): the DSM projection kept (registration had moved it "
+                     f"{moved_m:.1f} m)" if score is not None else "the DSM projection kept")
 
         res.raw_pts = raw_t
         res.q2raw = q2raw
@@ -1817,7 +2180,12 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
         res.record_points, res.image_ref_size = pts, ref
         res.status = status if inside else "outside_frame"
         if not inside:
-            res.message = "found, but outside this image's crop (.ax)"
+            if _geometry_active(target_ax, tg.ref_w or tg.raw_w, tg.ref_h or tg.raw_h):
+                res.message = "found, but outside this image's crop (.ax)"
+            else:
+                # no .ax crop: the crown simply falls outside this frame (a raw
+                # frame at the edge of the k nearest)
+                res.status, res.message = "outside_footprint", "the crown is outside this image"
         return res
     except _Cancelled:
         res.status, res.message = "error", "cancelled"
@@ -2030,9 +2398,11 @@ class ProcessSearch:
 # ════════════════════════════════════════════════════════════════════════
 # Export
 # ════════════════════════════════════════════════════════════════════════
-def write_geotiff_crop(src_fp, arr, x0, y0, out_path, geo=None):
+def write_geotiff_crop(src_fp, arr, x0, y0, out_path, geo=None, alpha=False):
     """Write `arr` (h, w, C), cut at (x0, y0) of the frame `geo` (default: the
-    file's own GeoTIFF frame), as a GeoTIFF (see _geo_extratags)."""
+    file's own GeoTIFF frame), as a GeoTIFF (see _geo_extratags). alpha=True:
+    an 8-bit RGBA array, written as RGB + an alpha band (viewers then draw it
+    as a colour image with transparency, not four grey bands)."""
     import tifffile
     a = np.asarray(arr)
     if a.ndim == 2:
@@ -2040,6 +2410,9 @@ def write_geotiff_crop(src_fp, arr, x0, y0, out_path, geo=None):
     photometric = "rgb" if (a.shape[2] == 3 and a.dtype == np.uint8) else "minisblack"
     data = a[:, :, 0] if a.shape[2] == 1 else a
     kw = {} if a.shape[2] == 1 else {"planarconfig": "contig"}
+    if alpha and a.shape[2] == 4 and a.dtype == np.uint8:
+        photometric = "rgb"
+        kw["extrasamples"] = ["unassalpha"]
     tifffile.imwrite(out_path, data, photometric=photometric, compression="deflate",
                      extratags=_geo_extratags(src_fp, x0, y0, geo), **kw)
     return out_path
@@ -2058,15 +2431,26 @@ def _geo_extratags(src_fp, x0, y0, geo=None):
         keys = [1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326]
         extratags.append((34735, "H", len(keys), tuple(keys), True))
     elif geo is not None and geo.kind == "geotiff" and own is not None:
-        with tifffile.TiffFile(src_fp) as tif:
-            tags = tif.pages[0].tags
-            for code, dtype in ((34735, "H"), (34736, "d"), (34737, "s"), (42113, "s"), (42112, "s")):
-                t = tags.get(code)
-                if t is not None:
-                    v = t.value
-                    if code == 34737 and isinstance(v, bytes):
-                        v = v.decode("ascii", "replace")
-                    extratags.append((code, dtype, 0 if dtype == "s" else len(v), v, True))
+        try:
+            with tifffile.TiffFile(src_fp) as tif:
+                tags = tif.pages[0].tags
+                for code, dtype in ((34735, "H"), (34736, "d"), (34737, "s"), (42113, "s"), (42112, "s")):
+                    t = tags.get(code)
+                    if t is not None:
+                        v = t.value
+                        if code == 34737 and isinstance(v, bytes):
+                            v = v.decode("ascii", "replace")
+                        extratags.append((code, dtype, 0 if dtype == "s" else len(v), v, True))
+        except Exception:
+            # not a local TIFF (a .cogref pointer to a remote COG / ArcGIS tile
+            # service): GeoKeys from its EPSG code
+            if geo.epsg:
+                e = int(geo.epsg)
+                if _is_geographic(geo):
+                    keys = [1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, e]
+                else:
+                    keys = [1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, e]
+                extratags.append((34735, "H", len(keys), tuple(keys), True))
     if geo is not None and geo.located:
         t = geo.transform
         X0 = t[0] + x0 * t[1] + y0 * t[2]

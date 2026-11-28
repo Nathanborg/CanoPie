@@ -122,12 +122,19 @@ class CanopyTile(QtWidgets.QGraphicsView):
         self.set_view_rotation(self.view_rotation() + ddeg)
 
     # entry: fp, x0, y0, pixmap, pts (N,2 raw), gsd
-    def load(self, pixmap):
+    def load(self, pixmap, scale=(1.0, 1.0), offset=(0.0, 0.0)):
+        """pixmap: the window around the crown, possibly reduced -- `scale` raw px
+        per pixmap px, its top-left `offset` raw px from (x0, y0). The scene stays
+        in raw pixels (outline, handles, edits), the picture is just stretched."""
         sc = self.scene()
         sc.clear()
         self._handles = []
-        sc.addPixmap(pixmap)
-        sc.setSceneRect(QtCore.QRectF(pixmap.rect()))
+        item = sc.addPixmap(pixmap)
+        fx, fy = float(scale[0]), float(scale[1])
+        item.setTransform(QtGui.QTransform.fromScale(fx, fy))
+        item.setPos(float(offset[0]), float(offset[1]))
+        item.setTransformationMode(QtCore.Qt.SmoothTransformation)
+        sc.setSceneRect(QtCore.QRectF(float(offset[0]), float(offset[1]), pixmap.width() * fx, pixmap.height() * fy))
         pen = QtGui.QPen(QtGui.QColor("#00e5ff" if self.entry.get("kind") == "source" else "#76ff03"), 0)
         pen.setCosmetic(True); pen.setWidthF(2.0)
         self.poly_item = _Outline(self, self._local_poly(), pen)
@@ -324,7 +331,7 @@ class CanopyBrowser(QtWidgets.QWidget):
         out = [src]
         rows = sorted(((i, r, t, s) for i, (r, t, s) in enumerate(results)
                        if r.has_polygon and t.get("group", self.group) == self.group and not t.get("rejected")),
-                      key=lambda e: -(e[1].score if e[1].score is not None else -2))
+                      key=lambda e: (e[2].get("rank") or 999, -(e[1].score if e[1].score is not None else -2)))
         for i, r, t, s in rows:
             x0, y0, x1, y1 = r.square
             m = int(0.15 * max(x1 - x0, y1 - y0))
@@ -336,7 +343,10 @@ class CanopyBrowser(QtWidgets.QWidget):
             out.append({"kind": "target", "fp": r.target_fp, "label": t.get("root", ""),
                         "pts": np.asarray(r.raw_pts, np.float64), "x0": x0 - m, "y0": y0 - m,
                         "x1": x1 + m, "y1": y1 + m, "gsd": g, "row": i, "external": bool(t.get("external")),
-                        "status": r.status, "score": r.score, "ax": t.get("ax") or {}})
+                        "status": r.status, "score": r.score, "ax": t.get("ax") or {},
+                        "status_text": (self.dlg._status_text(r) if hasattr(self.dlg, "_status_text") else None),
+                        "rank": t.get("rank"), "best_of": t.get("best_of"), "best": bool(t.get("best")),
+                        "inside": self.dlg._crown_inside(r) if hasattr(self.dlg, "_crown_inside") else None})
         self.entries = out
         self.title.setText(f"source {os.path.basename(ctx.fp)} — {len(out) - 1} image(s) with the crown")
         self._apply_filter()
@@ -383,18 +393,30 @@ class CanopyBrowser(QtWidgets.QWidget):
         self.prev_btn.setEnabled(p > 0); self.next_btn.setEnabled(p < self.n_pages() - 1)
         self._build_page()
 
+    #: a tile's picture is read at most this many px across: a Phase One crown
+    #: window (~3,000 px at 6.5 mm) was read at full resolution -- the whole
+    #: 13,468 x 9,564 JPEG decoded (~390 MB) for every tile shown
+    TILE_MAX_PX = 900
+
     def _pixmap_for(self, e):
+        """(pixmap, (raw px per pixmap px x, y), offset of its corner from (x0, y0))."""
         key = (D._norm(e["fp"]), e["x0"], e["y0"], e["x1"], e["y1"])
-        pm = self._pix_cache.get(key)
-        if pm is None:
-            # the post-.ax frame: oriented, cropped and stretched-from like the viewer
-            arr, v, _f, _o = self.dlg.frames.read(e["fp"], e.get("ax") or {}, e["x0"], e["y0"], e["x1"], e["y1"],
-                                                  self.ctx.bands)
+        hit = self._pix_cache.get(key)
+        if hit is None:
+            span = max(e["x1"] - e["x0"], e["y1"] - e["y0"])
+            factor = max(1.0, span / float(self.TILE_MAX_PX))
+            # the post-.ax frame: oriented, cropped and stretched-from like the viewer;
+            # reduced (a COG overview, a JPEG decoded at 1/2-1/8) when it is large
+            arr, v, f, o = self.dlg.frames.read(e["fp"], e.get("ax") or {}, e["x0"], e["y0"], e["x1"], e["y1"],
+                                                self.ctx.bands, factor=factor if factor > 1.5 else 1.0)
             pm = _qpixmap(CF.to_uint8(arr, v))
+            fx, fy = (f if f else (1.0, 1.0))
+            ox, oy = (o if o else (e["x0"], e["y0"]))
+            hit = (pm, (float(fx), float(fy)), (float(ox) - e["x0"], float(oy) - e["y0"]))
             if len(self._pix_cache) > 60:
                 self._pix_cache.clear()
-            self._pix_cache[key] = pm
-        return pm
+            self._pix_cache[key] = hit
+        return hit
 
     def _build_page(self):
         for t, w in self.tiles:
@@ -416,7 +438,8 @@ class CanopyBrowser(QtWidgets.QWidget):
                 v.addWidget(head)
                 tile = CanopyTile(e)
                 try:
-                    tile.load(self._pixmap_for(e))
+                    pm, sc_, off = self._pixmap_for(e)
+                    tile.load(pm, sc_, off)
                 except Exception as ex:
                     logging.exception("[canopy_browser] %s", e["fp"])
                     head.setText(head.text() + f"  <span style='color:#c62828'>read failed: {ex}</span>")
@@ -427,6 +450,11 @@ class CanopyBrowser(QtWidgets.QWidget):
                 b_save = QtWidgets.QPushButton("Save")
                 b_rej = QtWidgets.QPushButton("Reject")
                 b_grid = QtWidgets.QPushButton("Show in grid")
+                b_use = QtWidgets.QPushButton("Use this frame")
+                b_use.setToolTip("Keep this frame as the crown's best among its nearest frames (saved when "
+                                 "results are saved automatically); the other frames are set aside")
+                b_use.setVisible(e["kind"] == "target" and bool(e.get("rank")))
+                b_use.clicked.connect(lambda _c=False, e=e: self._use_frame(e))
                 st = self._saved_state(e)
                 b_save.setEnabled(e["kind"] == "target" and not e["external"]
                                   and st not in ("saved", "replaced", "browser"))
@@ -443,7 +471,7 @@ class CanopyBrowser(QtWidgets.QWidget):
                     b.setToolTip(f"Rotate this view 90° {tip} (Ctrl + wheel: 5°). The image file is not "
                                  f"changed; a crown moved here lands where you put it on the image.")
                     b.clicked.connect(lambda _c=False, t=tile, d=d: t.rotate_by(d))
-                for b in (b_save, b_rej, b_grid, b_rl, b_rr):
+                for b in (b_use, b_save, b_rej, b_grid, b_rl, b_rr):
                     btns.addWidget(b)
                 v.addLayout(btns)
                 self.grid.addWidget(box, k // cols, k % cols)
@@ -460,8 +488,16 @@ class CanopyBrowser(QtWidgets.QWidget):
         sc = "" if e["score"] is None else f" · score {e['score']:.2f}"
         st = self._saved_state(e)
         ext = " · other project" if e["external"] else ""
-        return (f"<b>{name}</b> · {e['label']} · {D.STATUS_TEXT.get(e['status'], e['status'])}{sc}"
-                f"{' · ' + st if st and st != 'external' else ''}{ext}")
+        rk = ""
+        if e.get("best"):
+            rk = " · <span style='color:#2e7d32'><b>chosen</b></span>"
+        elif e.get("rank"):
+            rk = (f" · <span style='color:#e65100'><b>suggested best</b></span> (1 of {e.get('best_of')})"
+                  if e["rank"] == 1 else f" · match {e['rank']} of {e.get('best_of')}")
+        if e.get("inside") is not None and e.get("rank"):
+            rk += f" · {e['inside'] * 100:.0f} % of the crown"
+        return (f"<b>{name}</b> · {e['label']} · {e.get('status_text') or D.STATUS_TEXT.get(e['status'], e['status'])}{sc}"
+                f"{' · ' + st if st and st != 'external' else ''}{ext}{rk}")
 
     # ---------------- interaction ----------------
     def _on_view_changed(self, tile):
@@ -494,6 +530,9 @@ class CanopyBrowser(QtWidgets.QWidget):
         r.raw_pts = np.asarray(e["pts"], np.float64)
         if pts is not None:
             r.record_points, r.image_ref_size = pts, ref
+        r.extra["moved"] = True
+        if hasattr(self.dlg, "crown_moved"):          # the frame (and its overlay) follow the crown
+            self.dlg.crown_moved(e["row"])
 
     def refresh_page(self):
         self._build_page()
@@ -542,9 +581,25 @@ class CanopyBrowser(QtWidgets.QWidget):
             self.dlg.results[e["row"]][1]["rejected"] = True
             self.dlg._update_row(e["row"])
             self.dlg._drop_temp_outline(e["row"])
+            if hasattr(self.dlg, "frames_changed"):
+                self.dlg.frames_changed(e["row"])     # its overlay leaves, the crown is stitched without it
         self.visible = [x for x in self.visible if x is not e]
         self.entries = [x for x in self.entries if x is not e]
         self.set_page(self.page, force=True)
+
+    def _use_frame(self, e):
+        """The user's pick among the crown's nearest frames."""
+        if e.get("row") is None:
+            return
+        (self.dlg.use_frame if hasattr(self.dlg, "use_frame") else self.dlg.choose_frame)(e["row"])
+        self.refresh_entries()
+
+    def refresh_entries(self):
+        """Rebuild the current crown's tiles from the dialog's results (after a
+        choice: the alternatives leave, the chosen one is marked)."""
+        g = self.group
+        if g in getattr(self, "ctxs", {}):
+            self._show_crown(g)
 
     def _show_in_grid(self, e):
         pts, ref, _inside = self._record_space(e)

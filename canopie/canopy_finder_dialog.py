@@ -13,13 +13,16 @@ The search itself is canopie/canopy_finder.py (no Qt). This module only:
   * opens the canopy browser (canopie/canopy_browser.py).
 Images of another project or folder are never written to.
 """
+import json
 import logging
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
+import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import canopy_finder as CF
@@ -415,7 +418,17 @@ def classify_targets(src_fp, src_rec, src_ax, targets, opts, project_folder=None
             if progress is not None and i % 100 == 0:
                 progress(i, n, "checking georeference")
             (geo_t if g is not None else rest).append((t, g))
+    from . import dsm_geometry as DG
     for t, g in geo_t:
+        try:
+            # a DSM next to the orthomosaic (Nova pasta (8)) is not an image to
+            # register crowns on: listed, never searched -- this list is also
+            # what the worker searches for a second ticked crown
+            if DG.raster_role(t["fp"])[0] == "elevation":
+                out.append((t, "GeoTIFF · elevation model (DSM), not an image: not searched", False))
+                continue
+        except Exception:
+            pass
         if not sgeo.located:
             out.append((t, "georeferenced (the source is not located)", False))
             continue
@@ -440,7 +453,7 @@ def classify_targets(src_fp, src_rec, src_ax, targets, opts, project_folder=None
             listed, empty = 0, 0
             for nd, ts in by_dir.items():
                 sub = {t["fp"]: pos[t["fp"]] for t in ts}
-                near = M.nearest(sub, latlon[0], latlon[1], k=int(opts.get("k", 5)),
+                near = M.nearest(sub, latlon[0], latlon[1], k=int(opts.get("k", 10)),
                                  max_dist_m=opts.get("max_dist_m", 300.0))
                 by_fp = {t["fp"]: t for t in ts}
                 tag = f"[{os.path.basename(nd)}] " if len(by_dir) > 1 else ""
@@ -677,6 +690,483 @@ class CanopyFindWorker(QtCore.QThread):
         return left
 
 
+#: a crown's native detail over the orthomosaic is at most this many px across
+DETAIL_MAX_PX = 8000
+
+
+class RenderCache:
+    """The overlays already made for the Annotator's crowns (a stitched crown,
+    a frame laid over the mosaic), kept in memory so going back to a crown
+    shows them at once: least recently used dropped beyond `budget` bytes. A
+    key holds the crown's placements, so a crown moved since is made again."""
+
+    def __init__(self, budget):
+        from collections import OrderedDict
+        self.budget = int(budget)
+        self.items = OrderedDict()             # key -> (d, nbytes)
+        self.nbytes = 0
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def size(d):
+        n = 0
+        for v in (d or {}).values():
+            if isinstance(v, np.ndarray):
+                n += v.nbytes
+            elif isinstance(v, dict):
+                n += RenderCache.size(v)
+            elif isinstance(v, (list, tuple)):
+                for x in v:
+                    if isinstance(x, np.ndarray):
+                        n += x.nbytes
+                    elif isinstance(x, (list, tuple)):
+                        n += sum(y.nbytes for y in x if isinstance(y, np.ndarray))
+        return n
+
+    def get(self, key):
+        with self.lock:
+            hit = self.items.get(key)
+            if hit is None:
+                return None
+            self.items.move_to_end(key)
+            return hit[0]
+
+    def put(self, key, d):
+        n = self.size(d)
+        if n > self.budget:
+            return
+        with self.lock:
+            old = self.items.pop(key, None)
+            if old is not None:
+                self.nbytes -= old[1]
+            self.items[key] = (d, n)
+            self.nbytes += n
+            while self.nbytes > self.budget and len(self.items) > 1:
+                _k, (_d, m) = self.items.popitem(last=False)
+                self.nbytes -= m
+
+    def clear(self):
+        with self.lock:
+            self.items.clear()
+            self.nbytes = 0
+
+
+#: ~4 crowns stitched at a Phase One frame's own 6 mm (~250 MB each), ~50 at 2 cm
+RENDER_CACHE = RenderCache(1_200_000_000)
+
+
+class OverlayWorker(QtCore.QThread):
+    """Raw frames orthorectified on the DSM into an orthomosaic's grid
+    (dsm_geometry.overlay_on), one after another, off the GUI thread. Each
+    frame's polygons (its own pixels) are projected through the DSM onto the
+    orthomosaic too. One `done` per frame: a dict (see run)."""
+    done = QtCore.pyqtSignal(object)
+    failed = QtCore.pyqtSignal(str)
+    progress = QtCore.pyqtSignal(str)
+
+    def __init__(self, ortho_fp, ortho_ax, frames, dsm_fp, cfg, parent=None):
+        super().__init__(parent)
+        # frames: [(frame_fp, frame_ax, [(label, (N, 2) frame px), ...]), ...]
+        if isinstance(frames, str):                  # one frame, no polygons
+            frames = [(frames, {}, [])]
+        self.args = (ortho_fp, ortho_ax, list(frames), dsm_fp, cfg)
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        from . import dsm_geometry as DG
+        ortho, ax, frames, dsm_fp, cfg = self.args
+        try:
+            geo = CF.frame_for(ortho, ax=ax or {})
+            if geo is None or not geo.located or geo.kind != "geotiff":
+                raise ValueError(f"{os.path.basename(ortho)} is not a georeferenced GeoTIFF")
+            dsm = DG.open_dsm(dsm_fp, (cfg or {}).get("dsm_surface_offset") or 0.0)
+        except Exception as e:
+            logging.info("[canopy_finder] overlay failed", exc_info=True)
+            self.failed.emit(str(e) or e.__class__.__name__)
+            return
+        errors = []
+        for k, (frame, frame_ax, polys) in enumerate(frames):
+            if self._cancel:
+                return
+            self.progress.emit(f"orthorectifying {os.path.basename(frame)} on the DSM "
+                               f"({k + 1} of {len(frames)})…")
+            try:
+                fcfg, fnote = DG.frame_shift_cfg(dict(cfg or {}, dsm=dsm_fp), frame, ortho)
+                if fnote:
+                    self.progress.emit(f"{os.path.basename(frame)}: {fnote}")
+                rgba, xy, step = DG.overlay_on(geo, frame, dsm, fcfg)
+                base = self._base(ortho, rgba, xy, step)
+                fg = CF.frame_for(frame, ax=frame_ax or {})
+                projected = []
+                for label, pts in polys or []:
+                    try:
+                        la, lo, z, ok, _n = DG.px_to_ground(fg, pts, dsm, fcfg)
+                        q, ok2, _n2 = DG.ground_to_px(geo, la, lo, z, dsm, fcfg)
+                        good = ok & ok2 & np.isfinite(q).all(axis=1)
+                        if good.sum() >= 3:
+                            projected.append((label, q[good]))
+                    except Exception:
+                        logging.info("[canopy_finder] polygon %s not projected", label, exc_info=True)
+                # each crown again at the frame's own resolution (the whole frame at
+                # native detail would be ~13,000 px across: 500 MB)
+                detail, detail_labels = [], []
+                for label, q in projected:
+                    try:
+                        bx0, by0 = q.min(axis=0)
+                        bx1, by1 = q.max(axis=0)
+                        pad = 0.15 * max(bx1 - bx0, by1 - by0)
+                        win = (bx0 - pad, by0 - pad, bx1 + pad, by1 + pad)
+                        cam, _why = DG.camera_for(fg, dsm, fcfg)
+                        zc = DG.crown_height(geo, q, dsm, fcfg)
+                        ogsd = float(min(CF.gsd_m(geo, (bx0 + bx1) / 2.0, (by0 + by1) / 2.0)))
+                        native = ((cam.z - zc) / cam.f) / ogsd if (cam is not None and zc is not None) else 1.0
+                        # up to DETAIL_MAX_PX across: a 35 m crown keeps the frame's 6 mm
+                        # (at 6,000 px and a wider margin tree9's detail was 1.06 cm)
+                        dstep = max(native, (win[2] - win[0]) / DETAIL_MAX_PX, (win[3] - win[1]) / DETAIL_MAX_PX,
+                                    float((cfg or {}).get("detail_res_m") or 0.0) / ogsd)
+                        if dstep < 0.8 * step:
+                            r2 = DG.overlay_on(geo, frame, dsm, fcfg, step=dstep, window=win)
+                            if r2 is not None:
+                                detail.append(r2)
+                                detail_labels.append(label)
+                    except Exception:
+                        logging.info("[canopy_finder] native detail of %s not made", label, exc_info=True)
+                self.done.emit({"ortho": ortho, "frame": frame, "geo": geo, "rgba": rgba, "xy": xy,
+                                "step": step, "base": base, "dsm_polys": projected, "frame_align": fnote,
+                                "detail": detail, "detail_labels": detail_labels})
+            except Exception as e:
+                logging.info("[canopy_finder] overlay of %s failed", frame, exc_info=True)
+                errors.append(f"{os.path.basename(frame)}: {e}")
+        if errors:
+            self.failed.emit("\n".join(errors))
+
+    @staticmethod
+    def _base(ortho, rgba, xy, step):
+        """The orthomosaic under the overlay, on its grid (for the preview)."""
+        try:
+            h, w = rgba.shape[:2]
+            x0, y0 = xy
+            nb = CF.file_band_count(ortho)
+            r = CF.read_raw_window(ortho, x0, y0, x0 + w * step, y0 + h * step, bands=list(range(min(3, nb))),
+                                   factor=step if step > 1.5 else 1.0)
+            arr, real = r[0], r[1]
+            arr = cv2.resize(np.ascontiguousarray(arr), (w, h), interpolation=cv2.INTER_AREA)
+            real = cv2.resize(real.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+            if arr.ndim == 2:
+                arr = arr[:, :, None]
+            base = arr if arr.dtype == np.uint8 else CF.to_uint8(arr, real)
+            if base.shape[2] < 3:
+                base = np.repeat(base[:, :, :1], 3, axis=2)
+            return base
+        except Exception:
+            logging.info("[canopy_finder] the orthomosaic under the overlay was not read", exc_info=True)
+            return None
+
+
+class StitchWorker(QtCore.QThread):
+    """Big crowns stitched from their raw frames (dsm_geometry.stitch_crown),
+    one after another, off the GUI thread. Each frame is placed by its matched
+    crown (or its alignment on the mosaic); a frame only the GPS places (15-30 m
+    off on a Phase One flight) is left out. One `done` per crown: a dict with
+    the stitch, the GeoTIFF written and the orthomosaic under it."""
+    done = QtCore.pyqtSignal(object)
+    failed = QtCore.pyqtSignal(str)
+    progress = QtCore.pyqtSignal(str)
+
+    def __init__(self, ortho_fp, jobs, dsm_fp, cfg, out_dir, parent=None, res_m=None, write=True,
+                 write_frames=False):
+        super().__init__(parent)
+        self.args = (ortho_fp, list(jobs), dsm_fp, dict(cfg or {}), out_dir)
+        self.res_m = res_m                  # None: the frames' own pixel
+        self.write = write                  # False: kept in memory only (the Annotator; a full disk)
+        self.write_frames = write_frames    # also each frame's own crown, <crown>_<frame>.tif
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        import re
+        from . import dsm_geometry as DG
+        ortho, jobs, dsm_fp, cfg, out_dir = self.args
+        try:
+            geo = CF.frame_for(ortho, ax={})
+            if geo is None or not geo.located or geo.kind != "geotiff":
+                raise ValueError(f"{os.path.basename(ortho)} is not a georeferenced GeoTIFF")
+            dsm = DG.open_dsm(dsm_fp, cfg.get("dsm_surface_offset") or 0.0)
+        except Exception as e:
+            logging.info("[canopy_finder] stitching failed", exc_info=True)
+            self.failed.emit(str(e) or e.__class__.__name__)
+            return
+        errors = []
+        for job in jobs:
+            if self._cancel:
+                return
+            g = job["group"]
+            try:
+                src_geo, src_pts = job["src_geo"], np.asarray(job["src_pts"], np.float64)
+                crown_px = DG.crown_on_mosaic(geo, src_geo, src_pts)
+                got = DG.place_frames(job["frames"], ortho, src_geo, src_pts, dsm, dsm_fp, cfg,
+                                      cancel=lambda: self._cancel,
+                                      progress=lambda m, g=g: self.progress.emit(f"{g}: {m}…"))
+                if got is None:
+                    return
+                frames, left_out = got
+                if not frames:
+                    errors.append(f"{g}: no frame could be placed on the mosaic")
+                    continue
+                name = re.sub(r"[^\w.-]+", "_", str(g)) + (f"_{job['tag']}" if job.get("tag") else "")
+                on_frame = None
+                if self.write and self.write_frames:
+                    os.makedirs(out_dir, exist_ok=True)
+
+                    def on_frame(fp, rgba, xy, step, name=name):
+                        DG.write_stitched(ortho, geo, {"rgba": rgba, "xy": xy, "step": step}, os.path.join(
+                            out_dir, f"{name}_{os.path.splitext(os.path.basename(str(fp)))[0]}.tif"))
+                res = DG.stitch_crown(geo, crown_px, frames, dsm, res_m=self.res_m, cancel=lambda: self._cancel,
+                                      progress=lambda m, g=g: self.progress.emit(f"{g}: {m}…"), on_frame=on_frame,
+                                      order="given")
+                if res is None:
+                    return
+                if not res["used"]:
+                    errors.append(f"{g}: " + "; ".join(f"{os.path.basename(str(fp))} {why}"
+                                                       for fp, why in res["skipped"]))
+                    continue
+                res["skipped"] = left_out + res["skipped"]
+                out_fp = os.path.join(out_dir or "", f"{name}_stitched.tif")
+                if self.write:
+                    os.makedirs(out_dir, exist_ok=True)
+                    DG.write_stitched(ortho, geo, res, out_fp)
+                base = OverlayWorker._base(ortho, res["rgba"], res["xy"], res["step"])
+                self.done.emit({"group": g, "ortho": ortho, "geo": geo, "out_fp": out_fp, "res": res,
+                                "base": base, "best": job.get("best"), "written": bool(self.write),
+                                "cache_key": job.get("cache_key")})
+            except Exception as e:
+                logging.info("[canopy_finder] stitching %s failed", g, exc_info=True)
+                errors.append(f"{g}: {e}")
+        if errors:
+            self.failed.emit("\n".join(errors))
+
+
+#: outline colours in the preview, by what the outline is
+OUTLINE_STYLE = {
+    "dsm": ("#ffd600", QtCore.Qt.DashLine, "the frame's polygon projected through the DSM"),
+    "found": ("#00e676", QtCore.Qt.SolidLine, "found by registration"),
+    "anchored": ("#e040fb", QtCore.Qt.SolidLine, "anchored on a found crown of the same frame"),
+    "geo": ("#40c4ff", QtCore.Qt.SolidLine, "DSM projection kept (low score) / geo only"),
+    "low_score": ("#ff9100", QtCore.Qt.SolidLine, "low score"),
+}
+
+
+class OverlayPreview(QtWidgets.QDialog):
+    """Raw frames on the DSM over the orthomosaic under them, in the
+    orthomosaic's pixel coordinates: one layer per frame (tick to show), the
+    frames' polygons projected through the DSM (dashed) and the outlines Find
+    canopy put on the orthomosaic (solid), an opacity slider, and more frames
+    one click away. For an orthomosaic not open in this project."""
+
+    def __init__(self, ortho, opacity=70, parent=None, add_frames=None):
+        super().__init__(parent)
+        self.ortho = ortho
+        self.setWindowTitle(f"Frames on {os.path.basename(ortho)}")
+        self.setWindowFlags(self.windowFlags() & ~QtCore.Qt.WindowContextHelpButtonHint)
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self.resize(1100, 820)
+        self.layers = {}            # normcase frame -> {"items": [...], "outlines": [...], "out_fp", "list_item"}
+        self.out_fp = None
+        lay = QtWidgets.QVBoxLayout(self)
+        split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.scene = QtWidgets.QGraphicsScene(self)
+        self.scene.setBackgroundBrush(QtGui.QColor(30, 30, 30))
+        self.view = QtWidgets.QGraphicsView(self.scene)
+        self.view.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        self.view.setRenderHint(QtGui.QPainter.Antialiasing)
+        self.view.setDragMode(QtWidgets.QGraphicsView.ScrollHandDrag)
+        self.view.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorUnderMouse)
+        self.view.wheelEvent = self._wheel
+        split.addWidget(self.view)
+        side = QtWidgets.QWidget()
+        sl = QtWidgets.QVBoxLayout(side)
+        sl.setContentsMargins(4, 0, 0, 0)
+        sl.addWidget(QtWidgets.QLabel("<b>Frames</b> (tick to show)"))
+        self.layer_list = QtWidgets.QListWidget()
+        self.layer_list.itemChanged.connect(self._layer_toggled)
+        self.layer_list.itemDoubleClicked.connect(self._zoom_layer)
+        self.layer_list.setToolTip("Double-click: zoom to that frame")
+        sl.addWidget(self.layer_list, 1)
+        self.cb_outlines = QtWidgets.QCheckBox("Polygon outlines")
+        self.cb_outlines.setChecked(True)
+        self.cb_outlines.toggled.connect(self._outlines_toggled)
+        sl.addWidget(self.cb_outlines)
+        legend = "<br>".join(f"<span style='color:{c}'>{'┄┄' if st == QtCore.Qt.DashLine else '━━'}</span> {txt}"
+                             for c, st, txt in OUTLINE_STYLE.values())
+        lg = QtWidgets.QLabel(f"<span style='font-size:8pt'>{legend}</span>")
+        lg.setWordWrap(True)
+        sl.addWidget(lg)
+        self.btn_add = QtWidgets.QPushButton("Add frames…")
+        self.btn_add.setToolTip("Lay more raw frames over this orthomosaic (their EXIF GPS + the DSM)")
+        self.btn_add.setEnabled(add_frames is not None)
+        if add_frames is not None:
+            self.btn_add.clicked.connect(lambda: add_frames(self))
+        sl.addWidget(self.btn_add)
+        split.addWidget(side)
+        split.setStretchFactor(0, 1)
+        split.setSizes([860, 240])
+        lay.addWidget(split, 1)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Frame opacity"))
+        self.slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.slider.setRange(0, 100)
+        self.slider.setValue(int(opacity))
+        self.slider.valueChanged.connect(self._set_opacity)
+        row.addWidget(self.slider, 1)
+        row.addWidget(QtWidgets.QLabel("<span style='color:gray'>wheel: zoom · drag: pan</span>"))
+        self.b_dir = QtWidgets.QPushButton("Open folder")
+        self.b_dir.setEnabled(False)
+        self.b_dir.clicked.connect(lambda: self.out_fp and QtGui.QDesktopServices.openUrl(
+            QtCore.QUrl.fromLocalFile(os.path.dirname(self.out_fp))))
+        b_close = QtWidgets.QPushButton("Close")
+        b_close.clicked.connect(self.close)
+        row.addWidget(self.b_dir)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+        self.info = QtWidgets.QLabel()
+        self.info.setStyleSheet("color: gray")
+        self.info.setWordWrap(True)
+        lay.addWidget(self.info)
+
+    # the overlay of the first frame (tests / callers that know one frame)
+    @property
+    def item(self):
+        for L in self.layers.values():
+            return L["overlay"]
+        return None
+
+    @staticmethod
+    def _pix(a, fmt, ch):
+        a = np.ascontiguousarray(a)
+        return QtGui.QPixmap.fromImage(QtGui.QImage(a.data, a.shape[1], a.shape[0], ch * a.shape[1], fmt).copy())
+
+    def add_layer(self, d, outlines=(), out_fp=None):
+        """d: an OverlayWorker result; outlines: [(label, (N, 2) ortho px,
+        kind)] -- kind a key of OUTLINE_STYLE. The same frame again replaces
+        its layer."""
+        key = os.path.normcase(os.path.abspath(d["frame"]))
+        if key in self.layers:
+            self._drop_layer(key)
+        x0, y0 = d["xy"]
+        step = float(d["step"])
+        items = []
+        tr = QtGui.QTransform.fromScale(step, step)
+        if d.get("base") is not None:
+            b = self.scene.addPixmap(self._pix(d["base"][:, :, :3], QtGui.QImage.Format_RGB888, 3))
+            b.setPos(x0, y0); b.setTransform(tr); b.setZValue(0)
+            b.setTransformationMode(QtCore.Qt.SmoothTransformation)
+            items.append(b)
+        ov = self.scene.addPixmap(self._pix(d["rgba"], QtGui.QImage.Format_RGBA8888, 4))
+        ov.setPos(x0, y0); ov.setTransform(tr); ov.setZValue(1)
+        ov.setTransformationMode(QtCore.Qt.SmoothTransformation)
+        ov.setOpacity(self.slider.value() / 100.0)
+        ov.setToolTip(os.path.basename(d["frame"]))
+        outl = []
+        allo = [(lab, pts, "dsm") for lab, pts in d.get("dsm_polys") or []] + list(outlines or [])
+        for lab, pts, kind in allo:
+            col, style, _t = OUTLINE_STYLE.get(kind, OUTLINE_STYLE["found"])
+            pts = np.asarray(pts, np.float64).reshape(-1, 2)
+            if len(pts) < 3:
+                continue
+            pen = QtGui.QPen(QtGui.QColor(col), 2.0 if kind == "dsm" else 2.5, style)
+            pen.setCosmetic(True)
+            poly = self.scene.addPolygon(QtGui.QPolygonF([QtCore.QPointF(float(x), float(y)) for x, y in pts]), pen)
+            poly.setZValue(3 if kind == "dsm" else 4)
+            poly.setToolTip(f"{lab}: {OUTLINE_STYLE.get(kind, ('', '', kind))[2]}")
+            outl.append(poly)
+            if kind != "dsm":
+                txt = self.scene.addSimpleText(str(lab))
+                txt.setBrush(QtGui.QBrush(QtGui.QColor(col)))
+                txt.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations)
+                txt.setPos(float(pts[:, 0].min()), float(pts[:, 1].min()))
+                txt.setZValue(5)
+                outl.append(txt)
+        for it in outl:
+            it.setVisible(self.cb_outlines.isChecked())
+        h, w = d["rgba"].shape[:2]
+        try:
+            px_m = step * min(CF.gsd_m(d["geo"], x0, y0))
+        except Exception:
+            px_m = 0.0
+        li = QtWidgets.QListWidgetItem(f"{os.path.basename(d['frame'])}"
+                                       + (f"  ({w * px_m:.0f} × {h * px_m:.0f} m)" if px_m else ""))
+        li.setFlags(li.flags() | QtCore.Qt.ItemIsUserCheckable)
+        li.setCheckState(QtCore.Qt.Checked)
+        li.setData(QtCore.Qt.UserRole, key)
+        li.setToolTip("\n".join(x for x in (out_fp or d["frame"], d.get("frame_align") or "") if x))
+        if d.get("frame_align"):
+            li.setText(li.text() + ("  ✔ aligned" if str(d["frame_align"]).startswith("frame aligned")
+                                    else "  ✘ not aligned"))
+        self.layer_list.blockSignals(True)
+        self.layer_list.addItem(li)
+        self.layer_list.blockSignals(False)
+        self.layers[key] = {"items": items, "overlay": ov, "outlines": outl, "out_fp": out_fp, "list_item": li,
+                            "rect": QtCore.QRectF(x0, y0, w * step, h * step)}
+        if out_fp:
+            self.out_fp = out_fp
+            self.b_dir.setEnabled(True)
+            self.info.setText(f"GeoTIFFs (RGB + transparency, the orthomosaic's coordinates) in "
+                              f"{os.path.dirname(out_fp)}")
+        QtCore.QTimer.singleShot(0, self.fit_all)
+        return self.layers[key]
+
+    def _drop_layer(self, key):
+        L = self.layers.pop(key, None)
+        if not L:
+            return
+        for it in L["items"] + [L["overlay"]] + L["outlines"]:
+            self.scene.removeItem(it)
+        row = self.layer_list.row(L["list_item"])
+        if row >= 0:
+            self.layer_list.takeItem(row)
+
+    def fit_all(self):
+        r = QtCore.QRectF()
+        for L in self.layers.values():
+            r = r.united(L["rect"])
+        if not r.isEmpty():
+            self.view.fitInView(r.adjusted(-r.width() * 0.03, -r.height() * 0.03, r.width() * 0.03,
+                                           r.height() * 0.03), QtCore.Qt.KeepAspectRatio)
+
+    def _zoom_layer(self, li):
+        L = self.layers.get(li.data(QtCore.Qt.UserRole))
+        if L:
+            self.view.fitInView(L["rect"], QtCore.Qt.KeepAspectRatio)
+
+    def _layer_toggled(self, li):
+        L = self.layers.get(li.data(QtCore.Qt.UserRole))
+        if not L:
+            return
+        on = li.checkState() == QtCore.Qt.Checked
+        L["overlay"].setVisible(on)
+        for it in L["outlines"]:
+            it.setVisible(on and self.cb_outlines.isChecked())
+
+    def _outlines_toggled(self, on):
+        for L in self.layers.values():
+            vis = L["list_item"].checkState() == QtCore.Qt.Checked
+            for it in L["outlines"]:
+                it.setVisible(on and vis)
+
+    def _set_opacity(self, v):
+        for L in self.layers.values():
+            L["overlay"].setOpacity(v / 100.0)
+
+    def _wheel(self, ev):
+        f = 1.25 if ev.angleDelta().y() > 0 else 0.8
+        self.view.scale(f, f)
+
+
 class TempOutline(QtWidgets.QGraphicsPolygonItem):
     """A found crown not saved yet, drawn dashed in a grid viewer. Drag it to
     move it; right-click to save it."""
@@ -765,7 +1255,17 @@ class Section(QtWidgets.QGroupBox):
 
 
 class CanopyFinderDialog(QtWidgets.QDialog):
-    """Non-modal; one per ProjectTab (ProjectTab.open_canopy_finder)."""
+    """Non-modal; one per ProjectTab (ProjectTab.open_canopy_finder). Also
+    driven from code, hidden, by the Annotator's raw frames (raw_frames.py):
+    configure(), run_when_ready(), placements() / load_placements()."""
+
+    #: quiet mode: what a message box would have said
+    problem = QtCore.pyqtSignal(str)
+    #: a crown's results changed (search ended, placements loaded, crown moved): its group
+    placements_changed = QtCore.pyqtSignal(str)
+    #: what is being done now, for a progress bar elsewhere: (step, of steps -- 0, 0 when
+    #: not counted --, what)
+    activity = QtCore.pyqtSignal(int, int, str)
 
     COLS = ("Polygon", "Image", "Root / source", "Status", "Score", "Offset (m)", "Rotation (°)", "Saved",
             "Time (s)")
@@ -837,8 +1337,8 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.rb_ext = QtWidgets.QRadioButton("Other folders / projects:")
         self.rb_root.setChecked(True)
         self.ext_btn = QtWidgets.QPushButton("Add folders…")
-        self.ext_btn.setToolTip("One or several folders of images (or project folders); each folder is one "
-                                "flight: its nearest frames are searched")
+        self.ext_btn.setToolTip("Adds a folder of images (or a project folder) to the list; click again to add "
+                                "more. Each folder is one flight: its nearest frames are searched")
         self.ext_sub_btn = QtWidgets.QPushButton("Add subfolders of…")
         self.ext_sub_btn.setToolTip("Every folder holding images under a parent folder (e.g. one per flight)")
         self.ext_rm_btn = QtWidgets.QPushButton("Remove")
@@ -868,6 +1368,103 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         sel.addWidget(b_all); sel.addWidget(b_none); sel.addStretch(1)
         tl.addLayout(sel)
         lay.addWidget(tgt_box)
+
+        # A digital surface model makes every raw frame a camera over the canopy
+        # surface (canopie/dsm_geometry.py): the search starts where a crown
+        # really appears in the frame, and a frame can be laid over the mosaic.
+        dsm_box = self.sec_dsm = Section("Surface model (DSM)")
+        dg = QtWidgets.QGridLayout(dsm_box.body)
+        self.dsm_path = QtWidgets.QLineEdit()
+        self.dsm_path.setPlaceholderText("none: raw frames are flat footprints")
+        self.dsm_path.setToolTip("A DSM GeoTIFF (canopy surface elevations) covering the raw frames. Raw "
+                                 "frames are then projected onto it as cameras: tall crowns away from the "
+                                 "frame centre and tilted gimbals land where they really are.")
+        b_dsm = QtWidgets.QPushButton("…"); b_dsm.setFixedWidth(28)
+        b_dsm.clicked.connect(lambda: self._browse_tif(self.dsm_path, "Digital surface model (GeoTIFF)"))
+        self.dsm_offset = QtWidgets.QDoubleSpinBox()
+        self.dsm_offset.setRange(-500, 500); self.dsm_offset.setDecimals(1); self.dsm_offset.setSuffix(" m")
+        self.dsm_offset.setMaximumWidth(90)
+        self.dsm_offset.setToolTip("Added to the frames' GPS altitude to reach the DSM's vertical datum "
+                                   "(e.g. ellipsoid vs. geoid). When the result is not a plausible height "
+                                   "over the DSM, the height above take-off (or a typed flying height) is "
+                                   "used over the DSM's lowest ground near the frame instead.")
+        self.dsm_canopy = QtWidgets.QDoubleSpinBox()
+        self.dsm_canopy.setRange(0, 100); self.dsm_canopy.setDecimals(1); self.dsm_canopy.setSuffix(" m")
+        self.dsm_canopy.setMaximumWidth(90)
+        self.dsm_canopy.setToolTip("Added to every elevation of the model. 0 for a surface model (DSM); the "
+                                   "canopy height when the model is bare ground (a LiDAR DTM): the crowns "
+                                   "are that high above it, and rays stop there.")
+        self.cb_frame_align = QtWidgets.QCheckBox("Align each frame on the orthomosaic first")
+        self.cb_frame_align.setChecked(True)
+        self.cb_frame_align.setToolTip(
+            "Register each WHOLE raw frame, orthorectified on the DSM, on the orthomosaic (StackReg and the "
+            "exhaustive search; used when both agree within 5 m) and correct its camera position by the "
+            "shift found -- its GPS error. One crown is too little to match a frame of another year; a whole "
+            "frame is not. Every polygon of that frame then starts in the right place.")
+        self.ortho_path = QtWidgets.QLineEdit()
+        self.ortho_path.setPlaceholderText("the source, when it is a GeoTIFF")
+        self.ortho_path.setToolTip("The orthomosaic raw frames are laid over (Overlay frame). Shown on its "
+                                   "viewer when it is open in this project, else written as a GeoTIFF.")
+        b_ortho = QtWidgets.QPushButton("…"); b_ortho.setFixedWidth(28)
+        b_ortho.clicked.connect(lambda: self._browse_tif(self.ortho_path, "Orthomosaic (GeoTIFF)"))
+        self.btn_overlay = QtWidgets.QPushButton("Overlay frame")
+        self.btn_overlay.setToolTip("Orthorectify the raw frames of the selected results (Ctrl/Shift-click "
+                                    "for several; none selected: the source frame) on the DSM and lay them "
+                                    "over the orthomosaic, with their polygons; ground hidden from the camera "
+                                    "stays transparent")
+        self.btn_overlay.clicked.connect(self.overlay_selected)
+        self.overlay_opacity = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.overlay_opacity.setRange(0, 100); self.overlay_opacity.setValue(70)
+        self.overlay_opacity.setMaximumWidth(120)
+        self.overlay_opacity.setToolTip("Opacity of the frames laid over the orthomosaic")
+        self.overlay_opacity.valueChanged.connect(self._set_overlay_opacity)
+        self.btn_overlay_clear = QtWidgets.QPushButton("Clear")
+        self.btn_overlay_clear.setToolTip("Remove the frames laid over the orthomosaic")
+        self.btn_overlay_clear.clicked.connect(self.clear_overlays)
+        dg.addWidget(QtWidgets.QLabel("DSM:"), 0, 0); dg.addWidget(self.dsm_path, 0, 1); dg.addWidget(b_dsm, 0, 2)
+        dg.addWidget(QtWidgets.QLabel("GPS altitude offset:"), 0, 3); dg.addWidget(self.dsm_offset, 0, 4)
+        dg.addWidget(QtWidgets.QLabel("Canopy over the model:"), 0, 5); dg.addWidget(self.dsm_canopy, 0, 6)
+        dg.addWidget(QtWidgets.QLabel("Orthomosaic:"), 1, 0); dg.addWidget(self.ortho_path, 1, 1)
+        dg.addWidget(b_ortho, 1, 2)
+        ov = QtWidgets.QHBoxLayout()
+        ov.addWidget(self.btn_overlay); ov.addWidget(QtWidgets.QLabel("opacity")); ov.addWidget(self.overlay_opacity)
+        ov.addWidget(self.btn_overlay_clear)
+        dg.addLayout(ov, 1, 3, 1, 4)
+        dg.addWidget(self.cb_frame_align, 2, 1, 1, 6)
+        credit = QtWidgets.QLabel('<span style="color:gray"><i>Projection after '
+                                  '<a href="https://github.com/pauzca/Overlay_drone_image">Overlay_drone_image</a> '
+                                  '(Uzcátegui León &amp; Gonçalves, MIT)</i></span>')
+        credit.setOpenExternalLinks(True)
+        self.dsm_status = QtWidgets.QLabel()
+        self.dsm_status.setWordWrap(True)
+        self.dsm_status.setTextFormat(QtCore.Qt.RichText)
+        dg.addWidget(self.dsm_status, 3, 0, 1, 7)
+        dg.addWidget(credit, 4, 0, 1, 7)
+        dg.setColumnStretch(1, 1)
+        self._overlays = []          # (viewer, QGraphicsPixmapItem)
+        self._user_shift = {}        # raw frame -> (dE, dN) m: where a crown the user moved puts its camera
+        self._overlaid_frames = []   # the frames of the last overlay (redone when a crown is moved)
+        self._overlay_redo = False
+        self.overlay_worker = None
+        self.stitch_worker = None
+        self.quiet = False            # problems -> the `problem` signal, no message box
+        self.annotator_mode = False   # every crown stitched (not only those no frame holds whole)
+        self.render_only = False      # stitches made for the RenderCache only (crowns prepared ahead)
+        self._stitch_waiting = False  # a stitch waits for the previous one
+        self._stitch_gen = 0          # +1 when a crown is left: its waiting stitch is dropped
+        self.detail_res_m = None      # the crown detail's pixel over the mosaic (None: the frame's own)
+        self._start_after_scan = False
+        self._skip_post = False
+        self._overlay_keys = {}       # frame being laid over -> its RenderCache key
+        self._stitched = {}          # (crown, folder) -> the last stitch's summary
+        self._load_dsm_settings()
+        self.dsm_path.editingFinished.connect(lambda: self._fields_changed(self.dsm_path))
+        self.ortho_path.editingFinished.connect(lambda: self._fields_changed(self.ortho_path))
+        QtCore.QTimer.singleShot(0, self._update_dsm_status)
+        self.dsm_offset.valueChanged.connect(lambda _v: self._save_dsm_settings())
+        self.dsm_canopy.valueChanged.connect(lambda _v: self._save_dsm_settings())
+        self.cb_frame_align.toggled.connect(lambda _on: self._save_dsm_settings())
+        lay.addWidget(dsm_box)
 
         opt = QtWidgets.QHBoxLayout()
         set_box = self.sec_reg = Section("Registration")
@@ -910,8 +1507,28 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         grid.addWidget(self.radius_pct, 3, 1); grid.addWidget(self.angle_pixel, 3, 2)
         self.step = _dspin(0.1, 30, D["angle_step"], suffix="°")
         self.min_score = _dspin(-1, 1, D["min_ncc"], dec=2, step=0.05)
-        self.k_near = QtWidgets.QSpinBox(); self.k_near.setRange(1, 50); self.k_near.setValue(5)
+        # 10: the GPS of a Phase One flight ran ~15 m (about one exposure) ahead of its
+        # frames, so the frame really over a crown was often the 6th-10th nearest by GPS
+        self.k_near = QtWidgets.QSpinBox(); self.k_near.setRange(1, 50); self.k_near.setValue(10)
         kn = QtWidgets.QHBoxLayout(); kn.addWidget(self.k_near); kn.addWidget(QtWidgets.QLabel("per folder"))
+        self.cb_best_frame = QtWidgets.QCheckBox("keep the best")
+        self.cb_best_frame.setChecked(True)
+        self.cb_best_frame.setToolTip(
+            "A crown searched in several raw frames of one folder (the k nearest): keep the best one -- a frame "
+            "aligned on the mosaic first, then the share of the crown inside the frame, then found (or the DSM "
+            "projection of an aligned frame) over a low score, then the most vertical view of the crown, then "
+            "the higher score. The others are marked "
+            "'alternative' (left out of Save all and the export; right-click to restore).")
+        kn.addWidget(self.cb_best_frame)
+        self.cb_review = QtWidgets.QCheckBox("let me check first")
+        self.cb_review.setChecked(True)
+        self.cb_review.setToolTip(
+            "Nothing is chosen or saved after the search: every frame matched stays, ranked, the best one "
+            "suggested, and the canopy browser opens on them. Pick one with \"Use this frame\" (browser or "
+            "right-click in the table): it is kept (and saved), the others are set aside. Untick to choose "
+            "the best automatically.")
+        self.cb_best_frame.toggled.connect(self.cb_review.setEnabled)
+        kn.addWidget(self.cb_review)
         kn.addStretch(1)
         self.workers = QtWidgets.QSpinBox(); self.workers.setRange(1, max(1, os.cpu_count() or 1))
         self.workers.setValue(search_workers())
@@ -930,7 +1547,9 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         g2.addWidget(QtWidgets.QLabel("Rotation step:"), 0, 0); g2.addWidget(self.step, 0, 1)
         g2.addWidget(QtWidgets.QLabel("Min score (NCC):"), 0, 2); g2.addWidget(self.min_score, 0, 3)
         lk = QtWidgets.QLabel("Nearest raw frames:")
-        lk.setToolTip("KD-tree on the GPS of the frames: the k nearest the crown in each folder")
+        lk.setToolTip("KD-tree on the GPS of the frames: the k nearest the crown in each folder. Only their "
+                      "headers are read to find them; each of the k frames is then read whole (a Phase One "
+                      "P5 frame is ~55 MB -- from Google Drive it lands in Drive's local cache)")
         g2.addWidget(lk, 1, 0); g2.addLayout(kn, 1, 1)
         g2.addWidget(QtWidgets.QLabel("Parallel searches:"), 1, 2); g2.addWidget(self.workers, 1, 3)
         # Source resolution: a huge source (a Phase One P5 crown square was
@@ -953,6 +1572,18 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                                 "(a dry-season Phase One frame against a wet-season orthomosaic). "
                                 "The result is still scored on the source as it is.")
         g2.addWidget(self.cb_hist, 2, 2, 1, 2)
+        # Coarse to fine: the search is made on a low-resolution grid (crown
+        # ~64 px across), then refined around that answer at high resolution
+        # (crown up to 1,024 px): the outline kept is the refined one
+        self.cb_fast = QtWidgets.QCheckBox("Fast: find at low resolution, refine at high")
+        self.cb_fast.setChecked(True)
+        self.cb_fast.setToolTip(
+            "Search the crown on a coarse grid first (all scales, rotations and the whole search radius, the "
+            "crown ~64 px across: several times faster on large frames such as Phase One), then refine that "
+            "answer at high resolution (±2 m, ±2°, ±3 % scale, the crown up to 1,024 px across). The outline "
+            "saved is the high-resolution one; if the refinement is not confident the coarse match is kept "
+            "and the result says so. Untick for the single full-resolution search.")
+        g2.addWidget(self.cb_fast, 3, 0, 1, 4)
         g2.setColumnStretch(4, 1)
         f.addRow(g2)
         self.method.currentIndexChanged.connect(self._method_changed)
@@ -966,8 +1597,56 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.cb_zoom = QtWidgets.QCheckBox("Zoom the viewers to the crown")
         self.cb_browser = QtWidgets.QCheckBox("Open the canopy browser")
         self.cb_save.setChecked(True); self.cb_zoom.setChecked(True); self.cb_browser.setChecked(True)
-        for w in (self.cb_save, self.cb_replace, self.cb_zoom, self.cb_browser):
+        self.cb_overlay_after = QtWidgets.QCheckBox("Overlay the matched frames on the orthomosaic (DSM)")
+        self.cb_overlay_after.setChecked(False)
+        self.cb_overlay_after.setToolTip(
+            "When the search ends, lay every matched raw frame over the orthomosaic through the DSM (the same "
+            "as Overlay frame on all of them): on its viewer when it is open here, else in the preview window. "
+            "Needs the DSM and the orthomosaic of the Surface model section. Off by default: it reads each "
+            "frame again (a Phase One frame is ~55 MB).")
+        try:
+            self.cb_overlay_after.setChecked(
+                str(QtCore.QSettings(*SETTINGS_ID).value("canopy_finder/overlay_after", "false")).lower() == "true")
+        except Exception:
+            pass
+        self.cb_overlay_after.toggled.connect(self._save_overlay_after)
+        self.cb_stitch = QtWidgets.QCheckBox("Stitch a big crown no single frame holds whole (GeoTIFF)")
+        self.cb_stitch.setChecked(True)
+        self.cb_stitch.setToolTip(
+            "When the search ends, a crown that no raw frame shows whole is stitched from the frames it was "
+            "found in: each frame orthorectified on the DSM over the crown only, placed by its matched crown, "
+            "moved by one StackReg against the frames already laid and its colours matched to them, the most "
+            "vertical on top. Written as <crown>_stitched.tif (RGB + transparency, on the orthomosaic's grid "
+            "and in its CRS, at the pixel chosen beside: the frames' own ~6 mm, or coarser) in the export "
+            "folder, and laid over the orthomosaic's viewer (or the preview). Runs while the frames are still "
+            "cached: a 35 m crown from five frames ~20 s at 2 cm, ~50 s at its native 6 mm. Needs the DSM and "
+            "the orthomosaic of the Surface model section.")
+        try:
+            self.cb_stitch.setChecked(
+                str(QtCore.QSettings(*SETTINGS_ID).value("canopy_finder/stitch_after", "true")).lower() == "true")
+        except Exception:
+            pass
+        self.cb_stitch.toggled.connect(self._save_stitch_after)
+        self.stitch_res = QtWidgets.QComboBox()
+        for txt, val in (("frames' own pixel", None), ("1 cm", 0.01), ("2 cm", 0.02)):
+            self.stitch_res.addItem(txt, val)
+        self.stitch_res.setToolTip("The stitched crown's pixel. The frames' own (~6 mm on a Phase One frame at "
+                                   "BCI) keeps every leaf: ~190 MB and ~50 s for a 35 m crown; 2 cm: ~20 MB, "
+                                   "~20 s. A stitch is at most 8,000 px across.")
+        try:
+            self.stitch_res.setCurrentIndex(int(QtCore.QSettings(*SETTINGS_ID).value("canopy_finder/stitch_res", 0)))
+        except Exception:
+            pass
+        self.stitch_res.currentIndexChanged.connect(
+            lambda i: QtCore.QSettings(*SETTINGS_ID).setValue("canopy_finder/stitch_res", int(i)))
+        stitch_row = QtWidgets.QHBoxLayout()
+        stitch_row.setContentsMargins(0, 0, 0, 0)
+        stitch_row.addWidget(self.cb_stitch)
+        stitch_row.addWidget(self.stitch_res)
+        stitch_row.addStretch(1)
+        for w in (self.cb_save, self.cb_replace, self.cb_zoom, self.cb_browser, self.cb_overlay_after):
             al.addWidget(w)
+        al.addLayout(stitch_row)
         al.addWidget(QtWidgets.QLabel("<i>Images of another project / folder are never written to.</i>"))
         al.addStretch(1)
         opt.addWidget(act_box, 1)
@@ -1040,7 +1719,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         bottom.addStretch(1)
         bottom.addWidget(self.btn_save_all); bottom.addWidget(self.btn_browser); bottom.addWidget(close)
         lay.addLayout(bottom)
-        for sec in (self.sec_crowns, self.sec_targets, self.sec_reg, self.sec_found):
+        for sec in (self.sec_crowns, self.sec_targets, self.sec_dsm, self.sec_reg, self.sec_found):
             bl = sec.body.layout()
             bl.setContentsMargins(4, 2, 4, 2)
             if isinstance(bl, QtWidgets.QFormLayout):
@@ -1072,6 +1751,537 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         if d:
             self.ex_dir.setText(os.path.normpath(d))
 
+    # ---------------- DSM / overlay ----------------
+    def _browse_tif(self, edit, title):
+        start = edit.text().strip() or getattr(self.pt, "project_folder", "") or ""
+        fp, _f = QtWidgets.QFileDialog.getOpenFileName(self, title, start,
+                                                       "GeoTIFF (*.tif *.tiff *.cogref);;All files (*)")
+        if fp:
+            edit.setText(os.path.normpath(fp))
+            self._fields_changed(edit)
+
+    def _fields_changed(self, edit=None):
+        """A file was chosen / typed: an orthomosaic put in the DSM field (or the
+        reverse) moves to its own field, and the other field is filled with the
+        file next to it playing the other role (..._dsm.tif next to
+        ..._orthomosaic.tif) when it is empty or holds the wrong kind of file."""
+        from . import dsm_geometry as DG
+        moved = ""
+        try:
+            if edit is not None:
+                fp = edit.text().strip()
+                role = DG.raster_role(fp)[0] if fp and os.path.exists(fp) else None
+                if edit is self.dsm_path and role == "image":
+                    self.ortho_path.setText(fp)
+                    self.dsm_path.setText("")
+                    moved = f"{os.path.basename(fp)} is an image: put in Orthomosaic."
+                elif edit is self.ortho_path and role == "elevation":
+                    self.dsm_path.setText(fp)
+                    self.ortho_path.setText("")
+                    moved = f"{os.path.basename(fp)} holds elevations: put in DSM."
+            for have, other, want in ((self.ortho_path, self.dsm_path, "elevation"),
+                                      (self.dsm_path, self.ortho_path, "image")):
+                fp = have.text().strip()
+                cur = other.text().strip()
+                cur_ok = bool(cur) and os.path.exists(cur) and DG.raster_role(cur)[0] == want
+                if fp and os.path.exists(fp) and not cur_ok:
+                    mate = DG.partner(fp, want)
+                    if mate:
+                        other.setText(os.path.normpath(mate))
+                        moved = (moved + " " if moved else "") + \
+                            f"{os.path.basename(mate)} found next to it."
+        except Exception:
+            logging.debug("[canopy_finder] DSM field check failed", exc_info=True)
+        self._save_dsm_settings()
+        self._update_dsm_status(moved)
+
+    def dsm_problem(self):
+        """Why the DSM field can't be used ("" when it is empty or fine)."""
+        from . import dsm_geometry as DG
+        p = self.dsm_path.text().strip()
+        if not p:
+            return ""
+        if not os.path.exists(p):
+            return f"{os.path.basename(p)} does not exist"
+        role, info = DG.raster_role(p)
+        return "" if role == "elevation" else (info.get("why") or "not an elevation model")
+
+    def _update_dsm_status(self, note=""):
+        """One line saying what each field holds -- the DSM / orthomosaic mix-up
+        that gave a torn overlay was invisible before."""
+        from . import dsm_geometry as DG
+        parts = []
+        try:
+            p = self.dsm_path.text().strip()
+            if p:
+                role, info = DG.raster_role(p) if os.path.exists(p) else (None, {"why": "file not found"})
+                if role == "elevation":
+                    g = info.get("gsd_m")
+                    parts.append(f"<span style='color:#2e7d32'>✔ DSM</span>: {info['dtype']}, 1 band"
+                                 + (f", {g * 100:.0f} cm" if g else ""))
+                else:
+                    parts.append(f"<span style='color:#c62828'>✘ DSM</span>: {info.get('why')}")
+            else:
+                parts.append("<span style='color:gray'>no DSM: raw frames are flat footprints</span>")
+            o = self.ortho_file()
+            if o:
+                role, info = DG.raster_role(o)
+                if role == "image":
+                    live = live_viewer_for(self.pt, o) is not None
+                    parts.append(f"<span style='color:#2e7d32'>✔ Orthomosaic</span>: {info.get('bands')} bands"
+                                 + (" — open here: Overlay frame draws on its viewer" if live
+                                    else " — not open in this project: Overlay frame opens a preview window "
+                                         "and writes a GeoTIFF"))
+                else:
+                    parts.append(f"<span style='color:#c62828'>✘ Orthomosaic</span>: "
+                                 f"{os.path.basename(o)} holds elevations, not an image")
+        except Exception:
+            logging.debug("[canopy_finder] DSM status failed", exc_info=True)
+        self.dsm_status.setText(" · ".join(parts) + (f"<br><i>{note}</i>" if note else ""))
+
+    def _dsm_key(self):
+        pf = getattr(self.pt, "project_folder", None) or "_no_project"
+        return "canopy_finder/dsm/" + os.path.normcase(os.path.abspath(pf)).replace("\\", "/")
+
+    def _load_dsm_settings(self):
+        try:
+            s = QtCore.QSettings(*SETTINGS_ID)
+            k = self._dsm_key()
+            self.dsm_path.setText(str(s.value(k + "/path", "") or ""))
+            self.ortho_path.setText(str(s.value(k + "/ortho", "") or ""))
+            self.dsm_offset.setValue(float(s.value(k + "/z_offset", 0.0) or 0.0))
+            self.dsm_canopy.setValue(float(s.value(k + "/canopy", 0.0) or 0.0))
+            self.cb_frame_align.setChecked(str(s.value(k + "/frame_align", "true")).lower() != "false")
+        except Exception:
+            logging.debug("[canopy_finder] DSM settings not read", exc_info=True)
+        self._apply_dsm_hint()
+
+    def _save_dsm_settings(self):
+        try:
+            s = QtCore.QSettings(*SETTINGS_ID)
+            k = self._dsm_key()
+            s.setValue(k + "/path", self.dsm_path.text().strip())
+            s.setValue(k + "/ortho", self.ortho_path.text().strip())
+            s.setValue(k + "/z_offset", float(self.dsm_offset.value()))
+            s.setValue(k + "/canopy", float(self.dsm_canopy.value()))
+            s.setValue(k + "/frame_align", "true" if self.cb_frame_align.isChecked() else "false")
+        except Exception:
+            logging.debug("[canopy_finder] DSM settings not saved", exc_info=True)
+        self._apply_dsm_hint()
+
+    def _apply_dsm_hint(self):
+        """Raw frames with a GPS altitude but no height above ground take it from
+        the DSM (canopy_finder.set_dsm_hint) instead of measuring it from
+        overlapping frames -- which downloads neighbouring ~55 MB Phase One
+        frames from Google Drive."""
+        try:
+            CF.set_dsm_hint({"dsm": self.dsm_file() if not self.dsm_problem() else None,
+                             "dsm_z_offset": self.dsm_offset.value(), "dsm_surface_offset": self.dsm_canopy.value()})
+        except Exception:
+            logging.debug("[canopy_finder] DSM hint not set", exc_info=True)
+
+    def dsm_file(self):
+        p = self.dsm_path.text().strip()
+        return p if p and os.path.isfile(p) else None
+
+    def ortho_file(self):
+        p = self.ortho_path.text().strip()
+        if p and os.path.isfile(p):
+            return p
+        sfp = self.source_fp()
+        return sfp if sfp and CF.georef(sfp) is not None else None
+
+    def _frame_polygons(self, frame, max_n=200):
+        """[(label, (N, 2) frame px)] of every polygon of this project on a
+        raw frame (its own pixels, through its .ax)."""
+        out = []
+        try:
+            fax = ax_for(self.pt, frame)
+            g = CF.frame_for(frame, ax=fax, fetch_missing=False)
+            if g is None:
+                return []
+            for grp in list((getattr(self.pt, "all_polygons", None) or {}).keys()):
+                _k, rec = existing_record(self.pt, grp, frame)
+                if rec is None:
+                    continue
+                if str(rec.get("type", "polygon") or "polygon").lower() == "point":
+                    continue
+                try:
+                    pts = g.from_record(rec)
+                except Exception:
+                    continue
+                if len(pts) >= 3:
+                    out.append((str(grp), pts))
+                if len(out) >= max_n:
+                    break
+        except Exception:
+            logging.debug("[canopy_finder] frame polygons not read", exc_info=True)
+        return out
+
+    def _result_outlines(self, frame, ortho):
+        """[(label, (N, 2) ortho px, kind)]: what Find canopy put on this
+        orthomosaic for crowns drawn on this frame."""
+        out = []
+        for i, (r, t, _s) in enumerate(self.results):
+            if t.get("rejected") or r.raw_pts is None or not r.has_polygon:
+                continue
+            if _norm(r.target_fp) != _norm(ortho) or _norm(getattr(self.ctx_of(i), "fp", "") or "") != _norm(frame):
+                continue
+            kind = ("anchored" if r.extra.get("anchored") else
+                    "geo" if r.status == "geo" else r.status)
+            out.append((str(self.group_of(i)), np.asarray(r.raw_pts), kind))
+        return out
+
+    def _matched_on(self, frame):
+        """[(label, (N, 2) frame px)]: the crowns Find canopy matched in this
+        raw frame, as the results (and the canopy browser) hold them now."""
+        out, seen = [], set()
+        for i, (r, t, _s) in enumerate(self.results):
+            if t.get("rejected") or r.raw_pts is None or not r.has_polygon:
+                continue
+            lab = str(self.group_of(i))
+            if _norm(r.target_fp) != _norm(frame) or lab in seen:
+                continue
+            seen.add(lab)
+            out.append((lab, np.asarray(r.raw_pts, np.float64)))
+        return out
+
+    def _overlay_polygons(self, frame):
+        """The crowns laid over the orthomosaic with a raw frame: the current
+        results first, then polygons saved on the frame for crowns with no
+        result here. A saved polygon used to win over the result, so a bad
+        registration saved by an earlier run was drawn while the browser
+        showed the good match (tree18, 2026-11-27)."""
+        matched = self._matched_on(frame)
+        have = {lab for lab, _p in matched}
+        return matched + [(lab, p) for lab, p in self._frame_polygons(frame) if lab not in have]
+
+    def _frames_for_rows(self, rows):
+        """The raw frames to lay over for these table rows: each row's target
+        when it is a raw frame, else its source frame; none -> the source."""
+        frames = []
+        for row in rows:
+            if not (0 <= row < len(self.results)):
+                continue
+            for fp in (self.results[row][0].target_fp, getattr(self.ctx_of(row), "fp", None)):
+                g = CF.frame_for(fp, fetch_missing=False) if fp else None
+                if g is not None and g.kind == "exif":
+                    if _norm(fp) not in [_norm(f) for f in frames]:
+                        frames.append(fp)
+                    break
+        if not frames:
+            sfp = self.source_fp()
+            sg = CF.frame_for(sfp, fetch_missing=False) if sfp else None
+            if sg is not None and sg.kind == "exif":
+                frames.append(sfp)
+        return frames
+
+    def overlay_selected(self):
+        rows = sorted({ix.row() for ix in self.table.selectionModel().selectedRows()}) if self.results else []
+        if not rows and self.table.currentRow() >= 0:
+            rows = [self.table.currentRow()]
+        self.overlay_frames(self._frames_for_rows(rows))
+
+    def overlay_row(self, row):
+        """Lay the raw frame of a result (row < 0: the source frame) over the
+        orthomosaic, on the DSM."""
+        self.overlay_frames(self._frames_for_rows([row] if row is not None and row >= 0 else []))
+
+    def overlay_frames(self, frames, preview=None):
+        """Lay raw frames over the orthomosaic, on the DSM: on its viewer when
+        it is open in this project, else in a preview window (one per
+        orthomosaic; more frames are added to it) + a GeoTIFF each."""
+        dsm, ortho = self.dsm_file(), self.ortho_file()
+        bad = self.dsm_problem()
+        if bad:
+            self._say("Overlay frame", f"The DSM can't be used: {bad}.\n\nChoose the elevation file (…_dsm.tif).",
+                      warn=True)
+            return
+        if not dsm or not ortho:
+            self._say("Overlay frame", "Choose a DSM and an orthomosaic first.")
+            return
+        if not frames:
+            self._say("Overlay frame", "Select results whose image is a raw frame located by its EXIF "
+                                       "GPS (or use a raw frame as the source).")
+            return
+        if self.overlay_worker is not None and self.overlay_worker.isRunning():
+            if self.quiet:
+                QtCore.QTimer.singleShot(400, lambda: self.overlay_frames(frames, preview=preview))
+            else:
+                QtWidgets.QMessageBox.information(self, "Overlay frame", "Still laying the previous frames over.")
+            return
+        ortho_ax = ax_for(self.pt, ortho) if live_viewer_for(self.pt, ortho) is not None else {}
+        self._overlay_target = preview
+        self._overlaid_frames = list(frames)
+        if self.annotator_mode:
+            # a crown seen before: its frames as they were laid then (RenderCache)
+            todo = []
+            for f in frames:
+                key = self._render_key("frame", f)
+                d = RENDER_CACHE.get(key)
+                if d is not None:
+                    QtCore.QTimer.singleShot(0, lambda d=d: self._on_overlay(d))
+                else:
+                    self._overlay_keys[_norm(f)] = key
+                    todo.append(f)
+            frames = todo
+            if not frames:
+                return
+        jobs = [(f, ax_for(self.pt, f), self._overlay_polygons(f)) for f in frames]
+        self.overlay_worker = OverlayWorker(ortho, ortho_ax, jobs, dsm,
+                                            {"dsm_z_offset": self.dsm_offset.value(),
+                                             "dsm_surface_offset": self.dsm_canopy.value(),
+                                             "frame_align": self.cb_frame_align.isChecked(),
+                                             "camera_shift_user": dict(self._user_shift),
+                                             "camera_shift_result": self._result_shifts(frames),
+                                             "detail_res_m": self.detail_res_m}, self)
+        self.overlay_worker.finished.connect(self._overlay_again)
+        self.overlay_worker.done.connect(self._on_overlay)
+        self.overlay_worker.progress.connect(self.progress.setFormat)
+        self.overlay_worker.progress.connect(self._activity)
+        self.overlay_worker.failed.connect(lambda msg: self._say("Overlay frame", msg, warn=True))
+        self.overlay_worker.finished.connect(lambda: self.btn_overlay.setEnabled(True))
+        self.btn_overlay.setEnabled(False)
+        self.overlay_worker.start()
+
+    def _add_frames_to(self, preview):
+        """The preview's "Add frames…": raw frames chosen on disk."""
+        start = os.path.dirname(self.source_fp() or "") or getattr(self.pt, "project_folder", "") or ""
+        fps, _f = QtWidgets.QFileDialog.getOpenFileNames(self, "Raw frames to lay over", start,
+                                                         "Images (*.jpg *.jpeg *.tif *.tiff);;All files (*)")
+        frames = []
+        for fp in fps:
+            g = CF.frame_for(fp)
+            if g is not None and g.kind == "exif":
+                frames.append(fp)
+        if fps and not frames:
+            QtWidgets.QMessageBox.information(self, "Add frames",
+                                              "None of these is a raw frame located by its EXIF GPS.")
+            return
+        if frames:
+            self.overlay_frames(frames, preview=preview)
+
+    def _preview_for(self, ortho):
+        target = getattr(self, "_overlay_target", None)
+        for w in self._live_previews():
+            if w is target or _norm(w.ortho) == _norm(ortho):
+                return w
+        prev = OverlayPreview(ortho, self.overlay_opacity.value(), self, add_frames=self._add_frames_to)
+        self._previews = self._live_previews() + [prev]
+        prev.show()
+        return prev
+
+    def _on_overlay(self, d):
+        ortho, frame, geo, rgba = d["ortho"], d["frame"], d["geo"], d["rgba"]
+        key = self._overlay_keys.pop(_norm(frame), None)
+        if key is not None:
+            RENDER_CACHE.put(key, d)
+        (x0, y0), step = d["xy"], d["step"]
+        self.progress.setFormat(f"{os.path.basename(frame)} laid over {os.path.basename(ortho)}")
+        v = live_viewer_for(self.pt, ortho)
+        pix = getattr(v, "_image", None) if v is not None else None
+        if pix is not None:
+            pm = pix.pixmap()
+            pw, ph = (pm.width(), pm.height()) if pm is not None and not pm.isNull() else (0, 0)
+            if pw and ph:
+                h, w = rgba.shape[:2]
+                buf = np.ascontiguousarray(rgba)
+                img = QtGui.QImage(buf.data, w, h, 4 * w, QtGui.QImage.Format_RGBA8888).copy()
+                # A scene item of its own, above the viewer's sharpened viewport
+                # tile (image_viewer.HIGHRES_TILE_Z = 0.5, a top-level item drawn
+                # over the image and all its children when zooming in: as a child
+                # of the image the overlay vanished under it) and below the
+                # annotations (POLYGON_Z = 1.0)
+                item = QtWidgets.QGraphicsPixmapItem(QtGui.QPixmap.fromImage(img))
+                kx, ky = pw / float(geo.raw_w), ph / float(geo.raw_h)
+                to_scene = pix.sceneTransform()
+                item.setTransform(QtGui.QTransform().translate(x0 * kx, y0 * ky).scale(step * kx, step * ky) * to_scene)
+                item.setTransformationMode(QtCore.Qt.SmoothTransformation)
+                item.setOpacity(self.overlay_opacity.value() / 100.0)
+                item.setZValue(0.75)
+                item.setAcceptedMouseButtons(QtCore.Qt.NoButton)      # drawing / selecting goes through it
+                item.setToolTip(f"{os.path.basename(frame)} on the DSM"
+                                + (f" ({d['frame_align']})" if d.get("frame_align") else ""))
+                item.setData(0, frame)
+                pix.scene().addItem(item)
+                self._overlays.append((v, item))
+                for rgba2, (dx0, dy0), dstep in d.get("detail") or []:      # the crown at native resolution
+                    h2, w2 = rgba2.shape[:2]
+                    buf2 = np.ascontiguousarray(rgba2)
+                    img2 = QtGui.QImage(buf2.data, w2, h2, 4 * w2, QtGui.QImage.Format_RGBA8888).copy()
+                    it2 = QtWidgets.QGraphicsPixmapItem(QtGui.QPixmap.fromImage(img2))
+                    it2.setTransform(QtGui.QTransform().translate(dx0 * kx, dy0 * ky).scale(dstep * kx, dstep * ky)
+                                     * to_scene)
+                    it2.setTransformationMode(QtCore.Qt.SmoothTransformation)
+                    it2.setOpacity(self.overlay_opacity.value() / 100.0)
+                    it2.setZValue(0.76)
+                    it2.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+                    it2.setToolTip(f"{os.path.basename(frame)}: the crown at the frame's own resolution")
+                    it2.setData(0, frame)
+                    pix.scene().addItem(it2)
+                    self._overlays.append((v, it2))
+                # the crowns of that frame (matched or saved), projected through the DSM
+                for lab, pts in d.get("dsm_polys") or []:
+                    pts = np.asarray(pts, np.float64).reshape(-1, 2)
+                    if len(pts) < 3:
+                        continue
+                    pen = QtGui.QPen(QtGui.QColor(OUTLINE_STYLE["found"][0]), 2.5)
+                    pen.setCosmetic(True)
+                    poly = QtWidgets.QGraphicsPolygonItem(
+                        QtGui.QPolygonF([QtCore.QPointF(float(x) * kx, float(y) * ky) for x, y in pts]))
+                    poly.setPen(pen)
+                    poly.setTransform(to_scene)
+                    poly.setZValue(0.8)
+                    poly.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+                    poly.setToolTip(f"{lab}: matched in {os.path.basename(frame)}, projected through the DSM")
+                    poly.setData(0, frame)
+                    pix.scene().addItem(poly)
+                    self._overlays.append((v, poly))
+                self._overlay_ticks(v)
+                return
+        # the orthomosaic is not open here: a GeoTIFF + the preview window
+        import dataclasses
+        t = geo.transform
+        gt = (t[0] + x0 * t[1] + y0 * t[2], t[1] * step, t[2] * step,
+              t[3] + x0 * t[4] + y0 * t[5], t[4] * step, t[5] * step)
+        og = dataclasses.replace(geo, transform=gt, raw_w=rgba.shape[1], raw_h=rgba.shape[0], base=None)
+        folder = os.path.join(self.ex_dir.text().strip() or self.default_export_dir() or
+                              os.path.dirname(ortho), "overlays")
+        out_fp = None
+        try:
+            os.makedirs(folder, exist_ok=True)
+            out_fp = os.path.join(folder, f"{os.path.splitext(os.path.basename(frame))[0]}_on_"
+                                          f"{os.path.splitext(os.path.basename(ortho))[0]}.tif")
+            CF.write_geotiff_crop(ortho, rgba, 0, 0, out_fp, geo=og, alpha=True)
+            # the whole frame is written at the orthomosaic's pixel; each crown
+            # again at the frame's own (~6 mm on a Phase One frame)
+            labels = d.get("detail_labels") or []
+            for i, (rgba2, (dx0, dy0), dstep) in enumerate(d.get("detail") or []):
+                lab = labels[i] if i < len(labels) else f"crown{i + 1}"
+                gt2 = (t[0] + dx0 * t[1] + dy0 * t[2], t[1] * dstep, t[2] * dstep,
+                       t[3] + dx0 * t[4] + dy0 * t[5], t[4] * dstep, t[5] * dstep)
+                og2 = dataclasses.replace(geo, transform=gt2, raw_w=rgba2.shape[1], raw_h=rgba2.shape[0], base=None)
+                safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in str(lab))
+                CF.write_geotiff_crop(ortho, rgba2, 0, 0, out_fp[:-4] + f"_{safe}_native.tif", geo=og2, alpha=True)
+        except Exception as e:
+            logging.warning("[canopy_finder] overlay GeoTIFF not written: %s", e)
+            out_fp = None
+        prev = self._preview_for(ortho)
+        prev.add_layer(d, self._result_outlines(frame, ortho), out_fp)
+        prev.raise_()
+
+    def _live_previews(self):
+        """Preview windows still open (a closed one deletes itself: asking it
+        anything raised "wrapped C/C++ object has been deleted", 2026-11-24)."""
+        import sip
+        keep = []
+        for w in getattr(self, "_previews", []):
+            try:
+                if not sip.isdeleted(w) and w.isVisible():
+                    keep.append(w)
+            except RuntimeError:
+                pass
+        return keep
+
+    def _live_overlays(self):
+        import sip
+        keep = []
+        for v, it in self._overlays:
+            try:
+                if not sip.isdeleted(it) and it.scene() is not None:
+                    keep.append((v, it))
+            except RuntimeError:
+                pass
+        self._overlays = keep
+        return keep
+
+    def _overlay_ticks(self, v):
+        """Ticks at the top of the viewer while it has overlays: one per raw
+        frame laid over it (each frame and its crowns on / off) and one for
+        the matched crowns of all of them."""
+        import sip
+        box = getattr(v, "_cf_overlay_box", None)
+        if box is None or sip.isdeleted(box):
+            box = QtWidgets.QFrame(v)
+            box.setStyleSheet("QFrame { background: rgba(255,255,255,215); border: 1px solid #9e9e9e; "
+                              "border-radius: 3px; } QCheckBox { font-size: 11px; padding: 1px 4px; border: none; }")
+            lay = QtWidgets.QHBoxLayout(box)
+            lay.setContentsMargins(4, 2, 4, 2)
+            lay.setSpacing(6)
+            box.cb_crown = QtWidgets.QCheckBox("Matched crowns")
+            box.cb_crown.setChecked(True)
+            box.cb_crown.setToolTip("Show / hide the crowns matched in these frames, projected through the DSM")
+            box.cb_crown.toggled.connect(lambda _on, v=v: self._apply_overlay_visibility(v))
+            lay.addWidget(box.cb_crown)
+            box.frame_cbs = {}
+            box.move(8, 8)
+            v._cf_overlay_box = box
+        frames = []
+        for vv, it in self._live_overlays():
+            f = it.data(0)
+            if vv is v and f and f not in frames:
+                frames.append(f)
+        for f, cb in list(box.frame_cbs.items()):          # frames cleared since
+            if f not in frames:
+                box.layout().removeWidget(cb)
+                cb.deleteLater()
+                del box.frame_cbs[f]
+        for f in frames:
+            if f not in box.frame_cbs:
+                cb = QtWidgets.QCheckBox(os.path.splitext(os.path.basename(str(f)))[0])
+                cb.setChecked(True)
+                cb.setToolTip(f"Show / hide {os.path.basename(str(f))} and its crowns")
+                cb.toggled.connect(lambda _on, v=v: self._apply_overlay_visibility(v))
+                box.layout().addWidget(cb)
+                box.frame_cbs[f] = cb
+        box.cb_crown.setVisible(any(vv is v and isinstance(it, QtWidgets.QGraphicsPolygonItem)
+                                    for vv, it in self._live_overlays()))
+        self._apply_overlay_visibility(v)                      # a new layer follows its ticks
+        box.adjustSize()
+        box.show()
+        box.raise_()
+        return box
+
+    def _apply_overlay_visibility(self, v):
+        box = getattr(v, "_cf_overlay_box", None)
+        if box is None:
+            return
+        crowns_on = box.cb_crown.isChecked()
+        for vv, it in self._live_overlays():
+            if vv is not v:
+                continue
+            cb = box.frame_cbs.get(it.data(0))
+            on = cb.isChecked() if cb is not None else True
+            if isinstance(it, QtWidgets.QGraphicsPolygonItem):
+                on = on and crowns_on
+            it.setVisible(bool(on))
+
+    def _show_overlay_kind(self, v, kind, on):
+        for vv, it in self._live_overlays():
+            if vv is v and isinstance(it, kind):
+                it.setVisible(bool(on))
+
+    def _set_overlay_opacity(self, value):
+        for _v, it in self._live_overlays():
+            if isinstance(it, QtWidgets.QGraphicsPixmapItem):         # the outlines stay solid
+                it.setOpacity(value / 100.0)
+
+    def clear_overlays(self):
+        for _v, it in self._live_overlays():
+            try:
+                it.scene().removeItem(it)
+            except Exception:
+                pass
+        import sip
+        for v in {v for v, _it in self._overlays}:
+            box = getattr(v, "_cf_overlay_box", None)
+            try:
+                if box is not None and not sip.isdeleted(box):
+                    box.hide()
+            except RuntimeError:
+                pass
+        self._overlays = []
+
     # ---------------- reject ----------------
     def is_rejected(self, row):
         return bool(self.results[row][1].get("rejected"))
@@ -1085,6 +2295,38 @@ class CanopyFinderDialog(QtWidgets.QDialog):
             self._drop_temp_outline(row)
         if self.browser is not None and self.browser.isVisible():
             self.browser.result_changed(row)
+        self.frames_changed(row)
+
+    def frames_changed(self, row):
+        """A frame rejected, restored or chosen (table / canopy browser): its
+        overlay leaves or comes back, the crown is stitched again without /
+        with it, and (Annotator) the placements keep the choice. After a
+        pre-processed crown a rejected frame stayed laid over (2026-11-27)."""
+        try:
+            r, t, _s = self.results[row]
+            g = str(self.group_of(row))
+            fp = r.target_fp
+            if t.get("rejected"):
+                self._drop_overlays_of(fp)
+                self._overlaid_frames = [f for f in self._overlaid_frames if _norm(f) != _norm(fp)]
+            elif (self.cb_overlay_after.isChecked() and r.has_polygon and self._is_raw_frame_result(r)
+                  and not any(_norm(f) == _norm(fp) for f in self._overlaid_frames)
+                  and (self._live_overlays() or self.annotator_mode)):
+                self._overlay_add(fp)
+            if self.annotator_mode and self.cb_stitch.isChecked():
+                QtCore.QTimer.singleShot(0, lambda g=g: self._stitch_again(g))
+            self.placements_changed.emit(g)
+        except Exception:
+            logging.exception("[canopy_finder] the overlays did not follow the frame's change")
+
+    def _overlay_add(self, fp):
+        """Lay one more frame over the mosaic, keeping the ones laid already."""
+        if self.overlay_worker is not None and self.overlay_worker.isRunning():
+            QtCore.QTimer.singleShot(400, lambda: self._overlay_add(fp))
+            return
+        keep = list(self._overlaid_frames)
+        self.overlay_frames([fp])
+        self._overlaid_frames = keep + [fp]
 
     def _drop_temp_outline(self, row):
         keep = []
@@ -1230,17 +2472,14 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self._refresh_targets()
 
     def _browse_external(self):
-        """Pick one or several folders (Ctrl / Shift click in the folder list)."""
-        dlg = QtWidgets.QFileDialog(self, "Folders of images (GeoTIFFs, raw frames, phenocam) or project folders")
-        dlg.setFileMode(QtWidgets.QFileDialog.Directory)
-        dlg.setOption(QtWidgets.QFileDialog.ShowDirsOnly, True)
-        dlg.setOption(QtWidgets.QFileDialog.DontUseNativeDialog, True)     # the native one picks one folder
-        if self._ext_paths:
-            dlg.setDirectory(os.path.dirname(self._ext_paths[-1]))
-        for view in dlg.findChildren((QtWidgets.QListView, QtWidgets.QTreeView)):
-            view.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
-        if dlg.exec_():
-            self.add_folders(dlg.selectedFiles())
+        """Add a folder with the normal Windows folder picker (the Qt-drawn one
+        allowed several at once but looked like an old Windows dialog). Each
+        click adds one folder to the list; "Add subfolders of…" adds many."""
+        start = os.path.dirname(self._ext_paths[-1]) if self._ext_paths else ""
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Folder of images (GeoTIFFs, raw frames, phenocam) or a project folder", start)
+        if d:
+            self.add_folders([os.path.normpath(d)])
 
     def _browse_subfolders(self):
         d = QtWidgets.QFileDialog.getExistingDirectory(self, "Parent folder (its image folders are added)",
@@ -1331,6 +2570,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         w = TargetScanWorker(sfp, rec, ax_for(self.pt, sfp), self._candidate_targets(), self._scan_opts(),
                              getattr(self.pt, "project_folder", None),
                              getattr(self.pt, "_gps_exif_cache", None), self)
+        w.progress.connect(lambda i, n, msg: self.activity.emit(int(i), int(n), f"finding the nearest frames: {msg}"))
         w.progress.connect(lambda i, n, msg: (self.progress.setRange(0, max(1, n)), self.progress.setValue(i),
                                               self.progress.setFormat(f"{msg} {i} / {n}")))
         w.done.connect(lambda items, summary, src_kind, k=key, ww=w: self._on_scan_done(k, ww, items, summary,
@@ -1369,6 +2609,13 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.target_list.setUpdatesEnabled(True)
         self.src_kind = src_kind
         self.btn_find.setEnabled(src_kind is not None and bool(self.selected_groups() or [self.group]))
+        if self._start_after_scan:
+            self._start_after_scan = False
+            if self.btn_find.isEnabled():
+                self._start_pending = True        # busy() until it starts
+                QtCore.QTimer.singleShot(0, self.start)
+            else:
+                self._say("Find canopy", "the crown's image cannot be read or located")
         self.progress.setRange(0, 1); self.progress.setValue(0)
         self.progress.setFormat({"geotiff": "source: GeoTIFF", "exif": "source: raw frame located by EXIF",
                                  "pixel": "source: not located (matched in image coordinates) -- "
@@ -1481,16 +2728,31 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                 "angle_range_pixel": self.angle_pixel.value(),
                 "refine_step": min(CF.DEFAULTS["refine_step"], self.step.value()),
                 "min_ncc": self.min_score.value(), "frames": self.frames, "workers": self.workers.value(),
-                "source_factor": self.src_res.currentData(), "hist_match_source": self.cb_hist.isChecked()}
+                "source_factor": self.src_res.currentData(), "hist_match_source": self.cb_hist.isChecked(),
+                "coarse_to_fine": self.cb_fast.isChecked(),
+                "dsm": self.dsm_file(), "dsm_z_offset": self.dsm_offset.value(),
+                "dsm_surface_offset": self.dsm_canopy.value(), "frame_align": self.cb_frame_align.isChecked(),
+                # a frame that will not align on the image the crown was drawn on is
+                # aligned on the DSM's own orthomosaic, moved by the two mosaics' offset
+                "frame_align_ortho2": self.ortho_file() if self.dsm_file() else None}
 
     # ---------------- run ----------------
     def start(self):
+        self._start_pending = False
         if self.worker is not None and self.worker.isRunning():
+            if self.quiet and getattr(self, "_skip_post", False):
+                self._start_pending = True
+                QtCore.QTimer.singleShot(250, self.start)   # the abandoned search is still stopping
+            return
+        bad = self.dsm_problem()
+        if bad:
+            self._say("Find canopy", f"The DSM can't be used: {bad}.\n\n"
+                                     "Choose the elevation file (…_dsm.tif) or clear the DSM field.", warn=True)
             return
         sfp = self.source_fp()
         _k, src_rec = existing_record(self.pt, self.group, sfp)
         if src_rec is None:
-            QtWidgets.QMessageBox.warning(self, "Find canopy", "The source polygon was not found.")
+            self._say("Find canopy", "The source polygon was not found.", warn=True)
             return
         targets = []
         for i in range(self.target_list.count()):
@@ -1500,10 +2762,12 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                 t["ax"] = ax_for(self.pt, t["fp"], t.get("project"))
                 targets.append(t)
         if not targets:
-            QtWidgets.QMessageBox.information(self, "Find canopy", "Tick at least one image to search.")
+            self._say("Find canopy", "No image to search: no raw frame of the folder is near this crown."
+                      if self.quiet else "Tick at least one image to search.")
             return
         src_ax = ax_for(self.pt, sfp)
         cfg = self.cfg()
+        CF.set_dsm_hint(cfg)          # raw frames' height from the DSM: no neighbour frames downloaded
         cfg["bands"] = match_bands(src_ax, CF.file_band_count(sfp))
 
         def _plain(rec):            # a lazy record pages its points in on .get
@@ -1559,7 +2823,16 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         if self.worker is not None:
             self.worker.cancel()
 
+    def _activity(self, text):
+        """A worker's progress text -> `activity`, its "(k of n)" as the count."""
+        m = re.search(r"\((\d+) of (\d+)\)", str(text))
+        if m:
+            self.activity.emit(int(m.group(1)) - 1, int(m.group(2)), str(text))
+        else:
+            self.activity.emit(0, 0, str(text))
+
     def _on_progress(self, i, n, name):
+        self.activity.emit(int(i), int(n), f"searching the frames: {name}" if name else "searching the frames")
         self.progress.setRange(0, max(1, n))
         self.progress.setValue(i)
         self.progress.setFormat(f"{i} / {n}  {name}" if name else f"{i} / {n}")
@@ -1576,13 +2849,25 @@ class CanopyFinderDialog(QtWidgets.QDialog):
     def group_of(self, row):
         return self.results[row][1].get("group", self.group)
 
+    def _say(self, title, msg, warn=False):
+        """A message box, or in quiet mode the `problem` signal."""
+        if self.quiet:
+            logging.info("[canopy_finder] %s: %s", title, msg)
+            self.problem.emit(f"{title}: {msg}")
+        elif warn:
+            QtWidgets.QMessageBox.warning(self, title, msg)
+        else:
+            QtWidgets.QMessageBox.information(self, title, msg)
+
     def _on_failed(self, msg):
-        QtWidgets.QMessageBox.warning(self, "Find canopy", msg)
+        self._say("Find canopy", msg, warn=True)
 
     def _on_result(self, r, t):
         saved = ""
         g = t.get("group", self.group)
-        if r.has_polygon and not t.get("external") and self.cb_save.isChecked() and r.status in SAVABLE:
+        defer = self._is_raw_frame_result(r) and self.cb_best_frame.isChecked()
+        if (r.has_polygon and not t.get("external") and self.cb_save.isChecked() and r.status in SAVABLE
+                and not defer):
             saved = save_found_record(self.pt, g, t["fp"], r.record_points, r.image_ref_size,
                                       getattr(self.ctxs.get(g, self.ctx), "shape_type", "polygon"),
                                       self.cb_replace.isChecked())
@@ -1599,7 +2884,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         row = self.table.rowCount()
         self.table.insertRow(row)
         vals = (str(t.get("group", self.group)), os.path.basename(r.target_fp), t.get("root", ""),
-                STATUS_TEXT.get(r.status, r.status)
+                self._status_text(r)
                 + (f" — {r.message}" if r.message and r.status == "error" else ""),
                 "" if r.score is None else f"{r.score:.3f}",
                 f"{r.offset_m:.2f}" if r.has_polygon else "", f"{r.angle:+.1f}" if r.has_polygon else "",
@@ -1610,6 +2895,403 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                 col = {"found": "#2e7d32", "geo": "#1565c0", "low_score": "#ef6c00"}.get(r.status, "#c62828")
                 it.setForeground(QtGui.QBrush(QtGui.QColor(col)))
             self.table.setItem(row, c, it)
+
+    @staticmethod
+    def _is_raw_frame_result(r):
+        tg = r.extra.get("frame")
+        return tg is not None and getattr(getattr(tg, "base", None) or tg, "kind", "") == "exif"
+
+    @staticmethod
+    def _frame_rank(r):
+        """The order of "the best frame" for one crown: (frame aligned on the
+        mosaic -- one whose alignment failed keeps its GPS error, 12-26 m on a
+        Phase One flight, and its outline can sit whole in the frame and still
+        be on another tree --, share of the crown inside the frame in 5 % steps
+        -- a crown between two flight lines is cut by the edge of every nearest
+        frame, and the frame showing it whole is the one people want --, kind
+        of result, the most vertical view (the camera's view angle of the crown,
+        tilt and roll included: a banked frame sees a crown near its centre
+        obliquely), score, crown near the frame centre)."""
+        kind = (3 if r.status == "found" or r.extra.get("aligned_projection") else
+                2 if r.status == "geo" and (r.extra.get("dsm") or r.extra.get("anchored")) else
+                1 if r.status in ("geo", "low_score") else 0)
+        # "frame not aligned on the mosaic (...)" contains "aligned on the mosaic (" too
+        aligned = 1 if str(r.extra.get("frame_align") or "").startswith("frame aligned") else 0
+        score = float(r.score) if r.score is not None else -1.0
+        centre, inside = 0.0, CanopyFinderDialog._crown_inside(r)
+        tg = r.extra.get("frame")
+        if tg is not None and r.raw_pts is not None:
+            c = np.asarray(r.raw_pts).mean(axis=0)
+            centre = -float(np.hypot((c[0] - tg.raw_w / 2.0) / max(1.0, tg.raw_w),
+                                     (c[1] - tg.raw_h / 2.0) / max(1.0, tg.raw_h)))
+        view = r.extra.get("view_deg")
+        vertical = -float(round(view)) if view is not None else 0.0       # whole degrees: the score breaks ties
+        return (aligned, round(inside * 20.0) / 20.0, kind, vertical, round(score, 3), centre)
+
+    @staticmethod
+    def _crown_inside(r):
+        """Share (0-1) of the crown outline's area inside its frame."""
+        tg = r.extra.get("frame")
+        if tg is None or r.raw_pts is None:
+            return 0.0
+        P = np.asarray(r.raw_pts, np.float64).reshape(-1, 2)
+        if len(P) < 3:
+            return 0.0
+        x0, y0 = P.min(axis=0)
+        x1, y1 = P.max(axis=0)
+        k = max(x1 - x0, y1 - y0) / 256.0 or 1.0            # rasterised on a ~256 px grid
+        w, h = int(np.ceil((x1 - x0) / k)) + 2, int(np.ceil((y1 - y0) / k)) + 2
+        m = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(m, [np.round((P - (x0, y0)) / k).astype(np.int32)], 1)
+        yy, xx = np.nonzero(m)
+        if not len(xx):
+            return 0.0
+        X, Y = x0 + xx * k, y0 + yy * k
+        inn = (X >= 0) & (X <= tg.raw_w) & (Y >= 0) & (Y <= tg.raw_h)
+        return float(inn.mean())
+
+    def _frame_groups(self, only=None):
+        """{(crown, folder): [rows]} of raw-frame results with an outline (the k
+        nearest frames of one folder a crown was searched in)."""
+        by = {}
+        for i, (r, t, _s) in enumerate(self.results):
+            if not r.has_polygon or not self._is_raw_frame_result(r):
+                continue
+            key = (str(self.group_of(i)), os.path.normcase(os.path.dirname(os.path.abspath(r.target_fp))))
+            by.setdefault(key, []).append(i)
+        if only is not None:
+            by = {k: v for k, v in by.items() if only in v}
+        return by
+
+    def _suggest_best_frames(self):
+        """Review first: every matched frame stays (nothing set aside, nothing
+        saved), ranked; the best one is suggested. The choice is the user's
+        (choose_frame). Returns {row: rank}."""
+        out = {}
+        for rows in self._frame_groups().values():
+            ranked = sorted(rows, key=lambda i: self._frame_rank(self.results[i][0]), reverse=True)
+            for k, i in enumerate(ranked):
+                r, t, _s = self.results[i]
+                t["rank"], t["best_of"] = k + 1, len(ranked)
+                t.pop("best", None); t.pop("alternative", None)
+                t["suggested"] = k == 0
+                out[i] = k + 1
+                it = self.table.item(i, 3)
+                if it is not None:
+                    lab = (f"suggested best (1 of {len(ranked)})" if k == 0
+                           else f"match {k + 1} of {len(ranked)}")
+                    it.setText(f"{self._status_text(r)} · {lab} · "
+                               f"{self._crown_inside(r) * 100:.0f} % of the crown in the frame")
+                    f = it.font(); f.setBold(k == 0); it.setFont(f)
+        return out
+
+    def _crown_shift(self, row, user_shift=None):
+        """(dE, dN) m: the camera shift of this result's raw frame that puts its
+        crown, as the result holds it now (registered, projected or moved by
+        the user), on the crown drawn on the orthomosaic. None when the result
+        is not a raw frame searched from a georeferenced mosaic with a DSM."""
+        from . import dsm_geometry as DG
+        r, t, _s = self.results[row]
+        ctx = self.ctx_of(row)
+        dsm_fp, ortho = self.dsm_file(), self.ortho_file()
+        if r.raw_pts is None or ctx is None or not dsm_fp or not ortho or self.dsm_problem():
+            return None
+        tg = CF.frame_for(r.target_fp, fetch_missing=False, ax=t.get("ax") or {})
+        if tg is None or tg.kind != "exif" or ctx.geo.kind != "geotiff":
+            return None
+        cfg = {"dsm": dsm_fp, "dsm_z_offset": self.dsm_offset.value(),
+               "dsm_surface_offset": self.dsm_canopy.value(), "frame_align": self.cb_frame_align.isChecked(),
+               "camera_shift_user": dict(self._user_shift if user_shift is None else user_shift)}
+        dsm = DG.open_dsm(dsm_fp, self.dsm_canopy.value())
+        fcfg, _note = DG.frame_shift_cfg(cfg, r.target_fp, ortho)
+        return DG.crown_camera_shift(r.target_fp, tg, r.raw_pts, ctx.geo, ctx.raw_pts, dsm, fcfg)
+
+    def _result_shifts(self, frames):
+        """{frame key: (dE, dN)} for the frames to lay over that did not align on
+        the mosaic but hold a matched crown: that crown places the frame."""
+        out = {}
+        for f in frames:
+            key = os.path.normcase(os.path.abspath(str(f)))
+            if key in self._user_shift:
+                continue
+            for i, (r, t, _s) in enumerate(self.results):
+                if t.get("rejected") or r.raw_pts is None or _norm(r.target_fp) != _norm(f):
+                    continue
+                if str(r.extra.get("frame_align") or "").startswith("frame aligned"):
+                    break                                   # aligned: the alignment places it
+                if r.status != "found" and not r.extra.get("moved"):
+                    continue                                # only a crown actually matched
+                try:
+                    sh = self._crown_shift(i, user_shift={})
+                except Exception:
+                    logging.info("[canopy_finder] frame not placed by its crown", exc_info=True)
+                    sh = None
+                if sh is not None:
+                    out[key] = sh
+                    break
+        return out
+
+    def crown_moved(self, row):
+        """The user moved (or reshaped) a matched crown in its raw frame: where
+        they put it says where that frame really is. The camera is moved so the
+        crown drawn on the orthomosaic projects onto the moved outline, and a
+        frame laid over the orthomosaic is laid again in its new place."""
+        try:
+            r, _t, _s = self.results[row]
+            sh = self._crown_shift(row)
+            if sh is None:
+                return None
+            key = os.path.normcase(os.path.abspath(str(r.target_fp)))
+            self._user_shift[key] = sh
+            r.extra["frame_align"] = (f"frame aligned on the mosaic ({sh[0]:+.1f} m E, "
+                                      f"{sh[1]:+.1f} m N; placed by the crown you moved)")
+            name = os.path.basename(str(r.target_fp))
+            msg = f"{self.group_of(row)}: {name} placed by your correction ({sh[0]:+.1f} m E, {sh[1]:+.1f} m N)"
+            logging.info("[canopy_finder] %s", msg)
+            overlaid = any(_norm(f) == _norm(r.target_fp) for f in self._overlaid_frames)
+            if overlaid and (self._live_overlays() or self._live_previews()):
+                if self.overlay_worker is not None and self.overlay_worker.isRunning():
+                    self._overlay_redo = True
+                else:
+                    frames = list(self._overlaid_frames)
+                    self.clear_overlays()
+                    self.overlay_frames(frames)
+                self.progress.setFormat(msg + "; laying the frame over again…")
+            else:
+                self.progress.setFormat(msg + (f"; {name} is not laid over the orthomosaic "
+                                               f"(Use this frame / Overlay frame to see it)"))
+            g = str(self.group_of(row))
+            if self.annotator_mode and self.cb_stitch.isChecked():
+                QtCore.QTimer.singleShot(0, lambda g=g: self._stitch_again(g))
+            self.placements_changed.emit(g)
+            return sh
+        except Exception:
+            logging.exception("[canopy_finder] moved crown -> frame position failed")
+            return None
+
+    def _overlay_again(self):
+        """A crown was moved while the overlay was being made: once more."""
+        if self._overlay_redo:
+            self._overlay_redo = False
+            frames = list(self._overlaid_frames)
+            QtCore.QTimer.singleShot(0, lambda: (self.clear_overlays(), self.overlay_frames(frames)))
+
+    def use_frame(self, row):
+        """"Use this frame" (browser / table): the choice (choose_frame), and
+        -- with a DSM and an orthomosaic -- that frame alone laid over the
+        orthomosaic (earlier overlays are cleared)."""
+        out = self.choose_frame(row)
+        try:
+            busy = self.overlay_worker is not None and self.overlay_worker.isRunning()
+            if self.dsm_file() and self.ortho_file() and not self.dsm_problem() and not busy:
+                frames = self._frames_for_rows([row])
+                if frames:
+                    self.clear_overlays()
+                    self.overlay_frames(frames)
+        except Exception:
+            logging.exception("[canopy_finder] overlay of the chosen frame failed")
+        g = str(self.group_of(row))
+        if self.annotator_mode and self.cb_stitch.isChecked():
+            QtCore.QTimer.singleShot(0, lambda g=g: self._stitch_again(g))
+        self.placements_changed.emit(g)
+        return out
+
+    def choose_frame(self, row):
+        """The user's choice: this row becomes the best of its crown's nearest
+        frames (saved when results are saved automatically), the others are set
+        aside as alternatives (restorable)."""
+        return self._pick_best_frames(forced=row)
+
+    def _pick_best_frames(self, forced=None):
+        """Of the raw frames of one folder a crown was searched in (its k
+        nearest), keep the best (see _frame_rank) -- or `forced`, the row the
+        user chose; the others become alternatives (rejected: out of Save all /
+        export, restorable). The best is saved now when results are saved
+        automatically. Returns {row: "best" | "alternative"}."""
+        by = self._frame_groups(only=forced)
+        marks = {}
+        for rows in by.values():
+            ranked = sorted(rows, key=lambda i: self._frame_rank(self.results[i][0]), reverse=True)
+            if forced is not None:
+                ranked.remove(forced)
+                ranked.insert(0, forced)
+            best = ranked[0]
+            for i in ranked:
+                r, t, saved = self.results[i]
+                t["best_of"] = len(ranked)
+                t.pop("suggested", None)
+                if i == best:
+                    t["best"] = True
+                    t.pop("alternative", None)
+                    t["rejected"] = False
+                    marks[i] = "best"
+                    if (not t.get("external") and self.cb_save.isChecked() and r.status in SAVABLE
+                            and saved not in ("saved", "replaced")):
+                        st = save_found_record(self.pt, self.group_of(i), t["fp"], r.record_points,
+                                               r.image_ref_size,
+                                               getattr(self.ctx_of(i), "shape_type", "polygon"),
+                                               self.cb_replace.isChecked())
+                        self.results[i][2] = st
+                        if st in ("saved", "replaced"):
+                            self._saved_fps.append(t["fp"])
+                else:
+                    t["alternative"] = True
+                    t["rejected"] = True
+                    self._drop_temp_outline(i)
+                    marks[i] = "alternative"
+                it = self.table.item(i, 3)
+                if it is not None:
+                    base = self._status_text(r)
+                    pct = f" · {self._crown_inside(r) * 100:.0f} % of the crown in the frame"
+                    it.setText((f"{base} · best of {len(ranked)}" if i == best and len(ranked) > 1
+                                else f"{base} · alternative" if i != best else base) + pct)
+                    if i == best and len(ranked) > 1:
+                        f = it.font(); f.setBold(True); it.setFont(f)
+                self._update_row(i)
+        return marks
+
+    @staticmethod
+    def _status_text(r):
+        if r.extra.get("anchored"):
+            return "anchored"
+        if r.extra.get("outline") == "registered":
+            return f"{STATUS_TEXT.get(r.status, r.status)} (registered outline)"
+        if r.extra.get("outline") == "projection":
+            return "DSM projection (chosen)"
+        if r.extra.get("registration_too_far"):
+            return "DSM projection (registration went to another crown)"
+        if r.extra.get("aligned_projection"):
+            return "DSM projection (frame aligned)"
+        if r.extra.get("dsm_kept"):
+            return "DSM projection (low score)"
+        return STATUS_TEXT.get(r.status, r.status)
+
+    def use_outline(self, row, which):
+        """Switch a raw-frame result between its DSM projection ("projection")
+        and the crown registered in the frame ("registered"): a search with a
+        DSM keeps both (the registered crown is the outline, or the projection
+        after a low score); the other stays one click away. Re-saved when it
+        was saved. True when switched."""
+        r, t, saved = self.results[row]
+        reg, geo, tg = r.extra.get("registered_pts"), r.geo_pts, r.extra.get("frame")
+        if reg is None or geo is None or tg is None:
+            return False
+        P = np.asarray(reg if which == "registered" else geo, np.float64).reshape(-1, 2)
+        pts, ref, inside = tg.to_record(P)
+        if not inside:
+            return False
+        r.raw_pts = P
+        r.record_points, r.image_ref_size = pts, ref
+        d = P.mean(axis=0) - np.asarray(geo, np.float64).reshape(-1, 2).mean(axis=0)
+        try:
+            gx, gy = CF.gsd_m(tg, *P.mean(axis=0))
+        except Exception:
+            gx = gy = 0.0
+        r.offset_px, r.offset_m = (float(d[0]), float(d[1])), float(np.hypot(d[0] * gx, d[1] * gy))
+        if which == "registered":
+            r.status = r.extra.get("registered_status") or "found"
+            r.extra["dsm_kept"] = False
+            r.extra["outline"] = "registered"
+        else:
+            r.status = "geo"
+            r.extra["dsm_kept"] = True
+            r.extra["outline"] = "projection"
+        if saved in ("saved", "replaced") and not t.get("external"):
+            st = save_found_record(self.pt, self.group_of(row), t["fp"], pts, ref,
+                                   getattr(self.ctx_of(row), "shape_type", "polygon"), True)
+            self.results[row][2] = st
+            if st in ("saved", "replaced"):
+                refresh_after_save(self.pt, [t["fp"]])
+        it = self.table.item(row, 3)
+        if it is not None:                 # keep what the review added (" · suggested best (1 of 3) · ...")
+            old = it.text()
+            it.setText(self._status_text(r) + (old[old.index(" · "):] if " · " in old else ""))
+            it.setToolTip(r.message)
+        it = self.table.item(row, 5)
+        if it is not None:
+            it.setText(f"{r.offset_m:.2f}")
+        self._update_row(row)
+        if self.browser is not None and self.browser.isVisible():
+            self.browser.refresh_entries()
+        return True
+
+    def _anchor_results(self, agree_m=3.0, max_m=25.0):
+        """Crowns of one frame share that frame's error (its GPS position: both
+        palms of a Phase One frame were registered ~3.4 m W, 2.2 m S of their
+        DSM projection, 0.5 m apart -- Barro Colorado, 2026-11-24).
+
+        Each crown of a frame searched with a DSM votes with the shift its
+        registration found (confident or not). When two or more votes agree
+        within `agree_m` -- wrong matches land anywhere in the search radius and
+        almost never agree -- their median moves every crown of that frame whose
+        registration was not confident (the DSM projection kept). A single
+        match, however good its score, moves nothing: on another frame the one
+        crown above the threshold (0.217) was not the same tree in the mosaic
+        and would have moved the others 9.5 m. Returns the rows changed."""
+        by_pair = {}
+        for i, (r, t, _s) in enumerate(self.results):
+            if r.raw_pts is None or r.geo_pts is None or not r.extra.get("dsm") or t.get("rejected"):
+                continue
+            ctx = self.ctx_of(i)
+            by_pair.setdefault((_norm(getattr(ctx, "fp", "") or ""), _norm(r.target_fp)), []).append(i)
+        changed = []
+        for rows in by_pair.values():
+            votes = []
+            for i in rows:
+                r = self.results[i][0]
+                reg = r.raw_pts if r.status == "found" else r.extra.get("registered_pts")
+                if reg is not None:
+                    votes.append((i, np.asarray(reg).mean(axis=0) - np.asarray(r.geo_pts).mean(axis=0)))
+            kept = [i for i in rows if self.results[i][0].extra.get("dsm_kept")
+                    and not self.results[i][0].extra.get("anchored")
+                    and not self.results[i][0].extra.get("aligned_projection")]
+            if len(votes) < 2 or not kept:
+                continue
+            tg = self.results[rows[0]][0].extra.get("frame")
+            try:
+                gx, gy = CF.gsd_m(tg, *np.asarray(self.results[rows[0]][0].geo_pts).mean(axis=0))
+            except Exception:
+                gx = gy = 1.0
+            to_m = lambda v: float(np.hypot(v[0] * gx, v[1] * gy))
+            # the largest group of votes agreeing within agree_m of one another's median
+            best = []
+            for _i, v in votes:
+                grp = [(j, w) for j, w in votes if to_m(w - v) <= agree_m]
+                if len(grp) > len(best):
+                    best = grp
+            if len(best) < 2:
+                continue
+            med = np.median([w for _j, w in best], axis=0)
+            if to_m(med) > max_m or max(to_m(w - med) for _j, w in best) > agree_m:
+                continue
+            names = ", ".join(str(self.group_of(j)) for j, _w in best)
+            for i in kept:
+                r, t, saved = self.results[i]
+                r.raw_pts = np.asarray(r.geo_pts) + med
+                pts, ref, inside = tg.to_record(r.raw_pts)
+                if not inside:
+                    continue
+                r.record_points, r.image_ref_size = pts, ref
+                r.offset_px = (float(med[0]), float(med[1]))
+                r.offset_m = to_m(med)
+                r.extra["anchored"] = names
+                r.message = (r.message + "; " if r.message else "") + \
+                    f"anchored on {names}: moved {med[0] * gx:+.1f} m E, {-med[1] * gy:+.1f} m N"
+                if saved in ("saved", "replaced") and not t.get("external"):
+                    st = save_found_record(self.pt, self.group_of(i), t["fp"], pts, ref,
+                                           getattr(self.ctx_of(i), "shape_type", "polygon"), True)
+                    self.results[i][2] = st
+                    if st in ("saved", "replaced"):
+                        self._saved_fps.append(t["fp"])
+                for c, v in ((3, self._status_text(r)), (5, f"{r.offset_m:.2f}"), (7, self.results[i][2])):
+                    it = self.table.item(i, c)
+                    if it is not None:
+                        it.setText(v)
+                        if c == 3:
+                            it.setForeground(QtGui.QBrush(QtGui.QColor("#6a1b9a")))
+                            it.setToolTip(r.message)
+                changed.append(i)
+        return changed
 
     def _update_row(self, i):
         r, t, saved = self.results[i]
@@ -1635,6 +3317,21 @@ class CanopyFinderDialog(QtWidgets.QDialog):
 
     def _on_finished(self):
         self.btn_find.setEnabled(True); self.btn_stop.setEnabled(False)
+        if getattr(self, "_skip_post", False):
+            self._skip_post = False           # abandoned: another crown is on screen
+            return
+        try:
+            self._anchor_results()
+        except Exception:
+            logging.exception("[canopy_finder] anchoring failed")
+        try:
+            if self.cb_best_frame.isChecked():
+                if self.cb_review.isChecked():
+                    self._suggest_best_frames()
+                else:
+                    self._pick_best_frames()
+        except Exception:
+            logging.exception("[canopy_finder] best frame selection failed")
         n_found = sum(1 for r, _t, _s in self.results if r.status in ("found", "geo"))
         self.progress.setFormat(f"{n_found} of {len(self.results)} found in "
                                 f"{time.perf_counter() - getattr(self, '_t0', time.perf_counter()):.1f} s")
@@ -1642,9 +3339,516 @@ class CanopyFinderDialog(QtWidgets.QDialog):
             refresh_after_save(self.pt, self._saved_fps)
         if self.cb_zoom.isChecked():
             QtCore.QTimer.singleShot(150, self.zoom_all)
-        if self.cb_browser.isChecked() and self.ctx is not None and self.results:
+        reviewing = any(t.get("rank") for _r, t, _s in self.results)
+        if (self.cb_browser.isChecked() or reviewing) and self.ctx is not None and self.results:
             self.open_browser()
         self._set_result_buttons()
+        if self.cb_overlay_after.isChecked():
+            self._overlay_after_find()
+        if self.cb_stitch.isChecked():
+            # right away, while the frames the search read are still cached
+            self.stitch_crowns(quiet=True, force=self.annotator_mode)
+        for g in {str(t.get("group", self.group)) for _r, t, _s in self.results}:
+            self.placements_changed.emit(g)
+
+    def _drop_overlays_of(self, key):
+        """Remove the overlay items (viewer) tagged with `key` (a frame or a stitch)."""
+        keep = []
+        for v, it in self._overlays:
+            try:
+                if it.data(0) == key:
+                    if it.scene() is not None:
+                        it.scene().removeItem(it)
+                    continue
+            except RuntimeError:
+                continue
+            keep.append((v, it))
+        self._overlays = keep
+
+    def _stitch_again(self, group):
+        if self.stitch_worker is not None and self.stitch_worker.isRunning():
+            QtCore.QTimer.singleShot(500, lambda: self._stitch_again(group))
+            return
+        self.stitch_crowns(groups=[group], force=True, quiet=True)
+
+    # ---------------- driven from code (the Annotator's raw frames) ----------------
+    def configure(self, folder=None, dsm=None, ortho=None, k=None, res_m="keep", stitch=None, frames=None,
+                  browser=None, zoom=False, workers=None):
+        """Set the dialog up for a search driven from code: the raw frames of
+        `folder` (external: never written to), the DSM and its orthomosaic, the
+        k nearest frames, every frame kept (no best-frame pick), the stitch's
+        and the crown detail's pixel (`res_m`, None = the frames' own), what is
+        laid over the mosaic after the search (`stitch`, `frames`) and whether
+        the canopy browser opens."""
+        self.cb_save.setChecked(False)
+        self.cb_best_frame.setChecked(False)
+        self.cb_review.setChecked(False)
+        self.cb_zoom.setChecked(bool(zoom))
+        if k is not None:
+            self.k_near.blockSignals(True)
+            self.k_near.setValue(int(k))
+            self.k_near.blockSignals(False)
+        if workers is not None:
+            self.workers.setValue(int(workers))
+        if dsm is not None or ortho is not None:
+            if dsm is not None:
+                self.dsm_path.setText(str(dsm))
+            if ortho is not None:
+                self.ortho_path.setText(str(ortho))
+            self._save_dsm_settings()
+        if res_m != "keep":
+            i = self.stitch_res.findData(res_m)
+            if i < 0 and res_m:
+                self.stitch_res.addItem(f"{res_m * 100:g} cm", res_m)
+                i = self.stitch_res.count() - 1
+            if i >= 0:
+                self.stitch_res.blockSignals(True)
+                self.stitch_res.setCurrentIndex(i)
+                self.stitch_res.blockSignals(False)
+            self.detail_res_m = res_m
+        if stitch is not None:
+            self.cb_stitch.blockSignals(True)
+            self.cb_stitch.setChecked(bool(stitch))
+            self.cb_stitch.blockSignals(False)
+        if frames is not None:
+            self.cb_overlay_after.blockSignals(True)
+            self.cb_overlay_after.setChecked(bool(frames))
+            self.cb_overlay_after.blockSignals(False)
+        if browser is not None:
+            self.cb_browser.setChecked(bool(browser))
+        if folder:
+            f = os.path.normpath(str(folder))
+            if self._ext_paths != [f] or not self.rb_ext.isChecked():
+                self._ext_paths = [f]
+                self._ext_path = f
+                self.ext_list.clear()
+                self.ext_list.addItems([f])
+                self.rb_ext.blockSignals(True)
+                self.rb_ext.setChecked(True)
+                self.rb_ext.blockSignals(False)
+
+    def run_when_ready(self, group, source_fp):
+        """Aim at one crown and search it as soon as its nearest frames are
+        known (the scan runs off the UI thread)."""
+        self.stop()
+        self._start_after_scan = True
+        self.set_source(group, source_fp)          # rescans, or fills from the scan cache
+        sw = getattr(self, "scan_worker", None)
+        if self._start_after_scan and not (sw is not None and sw.isRunning()):
+            # the scan was cached: _fill_targets ran before the flag was read
+            self._start_after_scan = False
+            if self.btn_find.isEnabled():
+                self.start()
+            else:
+                self._say("Find canopy", "the crown's image cannot be read or located")
+
+    def abandon(self):
+        """Drop the crown on screen (the Annotator moved on): its search
+        stopped with no after-steps, its overlays and stitch no longer laid
+        over when they arrive, its overlays and browser cleared."""
+        if self.worker is not None and self.worker.isRunning():
+            self._skip_post = True
+            self.worker.cancel()
+            for sig in (self.worker.result, self.worker.source_ready, self.worker.progress, self.worker.failed):
+                try:
+                    sig.disconnect()      # its late results belong to the crown left behind
+                except TypeError:
+                    pass
+        sw = getattr(self, "scan_worker", None)
+        if sw is not None and sw.isRunning():
+            sw.cancel()
+        self._start_after_scan = False
+        self._start_pending = False
+        self._stitch_gen += 1
+        self._stitch_waiting = False
+        for w in (self.overlay_worker, self.stitch_worker):
+            if w is not None and w.isRunning():
+                w.cancel()
+                try:
+                    w.done.disconnect()
+                except TypeError:
+                    pass
+        self._overlay_redo = False
+        self._overlay_keys = {}
+        self.clear_overlays()
+        self._clear_temp_items()
+        if self.browser is not None:
+            self.browser.hide()
+
+    def _render_key(self, kind, what):
+        """A RenderCache key: what is drawn (a stitched crown / a frame), on
+        which mosaic, at which pixel, from which placements of the crown on
+        screen (moved since: another key)."""
+        import hashlib
+        try:
+            pl = self.placements(self.group)
+            if kind == "frame":
+                pl = [d for d in pl if _norm(d["target_fp"]) == _norm(what)]
+            pl = json.dumps(pl, sort_keys=True, default=str)
+        except Exception:
+            pl = repr(time.time())
+        h = hashlib.md5(pl.encode("utf-8")).hexdigest()
+        ref = _norm(what) if kind == "frame" else str(what)
+        return (kind, ref, _norm(self.ortho_file() or ""), self.detail_res_m if kind == "frame"
+                else self.stitch_res.currentData(), bool(self.cb_frame_align.isChecked()), h)
+
+    def busy(self):
+        if getattr(self, "_start_pending", False) or self._start_after_scan or self._stitch_waiting:
+            return True
+        return any(w is not None and w.isRunning()
+                   for w in (self.worker, getattr(self, "scan_worker", None), self.stitch_worker,
+                             self.overlay_worker))
+
+    _EXTRA_KEYS = ("frame_align", "view_deg", "moved", "outline", "dsm_kept", "aligned_projection", "anchored",
+                   "dsm", "registered_status", "registered_pts", "work_scale", "skipped_unread")
+
+    @staticmethod
+    def _plainify(v):
+        if isinstance(v, np.ndarray):
+            return v.tolist()
+        if isinstance(v, (np.floating, np.integer)):
+            return v.item()
+        if isinstance(v, (list, tuple)):
+            return [CanopyFinderDialog._plainify(x) for x in v]
+        if isinstance(v, dict):
+            return {str(k): CanopyFinderDialog._plainify(x) for k, x in v.items()}
+        return v
+
+    def placements(self, group):
+        """This crown's results as plain data (JSON): per frame where its crown
+        is (registered, projected or moved by the user), how the frame was
+        placed and the camera shift the user's correction gave it."""
+        out = []
+        for r, t, _s in self.results:
+            if str(t.get("group", self.group)) != str(group):
+                continue
+            key = os.path.normcase(os.path.abspath(str(r.target_fp)))
+            ex = {k: self._plainify(r.extra[k]) for k in self._EXTRA_KEYS if k in r.extra}
+            out.append({
+                "target_fp": str(r.target_fp), "status": r.status, "message": r.message,
+                "raw_pts": self._plainify(r.raw_pts), "geo_pts": self._plainify(r.geo_pts),
+                "record_points": self._plainify(r.record_points), "image_ref_size": self._plainify(r.image_ref_size),
+                "square": self._plainify(r.square), "offset_px": self._plainify(r.offset_px),
+                "offset_m": float(r.offset_m or 0.0), "angle": float(r.angle or 0.0),
+                "score": None if r.score is None else float(r.score), "method": r.method,
+                "seconds": float(r.seconds or 0.0), "q2raw": self._plainify(r.q2raw), "extra": ex,
+                "target": {k: self._plainify(t[k]) for k in ("fp", "root", "project", "external", "rejected")
+                           if k in t},
+                "user_shift": self._plainify(self._user_shift.get(key))})
+        return out
+
+    def load_placements(self, group, source_fp, data):
+        """Show a crown from stored placements, with no search: the results
+        rebuilt, then the same steps as after a search (browser, frames laid
+        over, stitch)."""
+        self.stop()
+        self.set_source(group, source_fp)
+        sfp = self.source_fp()
+        _k, src_rec = existing_record(self.pt, group, sfp)
+        if src_rec is None:
+            self._say("Find canopy", "The source polygon was not found.", warn=True)
+            return False
+        rec = {k: src_rec.get(k) for k in ("points", "coord_space", "image_ref_size", "type", "name")
+               if src_rec.get(k) is not None}
+        cfg = self.cfg()
+        src_ax = ax_for(self.pt, sfp)
+        cfg["bands"] = match_bands(src_ax, CF.file_band_count(sfp))
+        ctx = CF.prepare_source(sfp, rec, src_ax, cfg, group)
+        self._clear_temp_items()
+        if self.browser is not None:
+            self.browser.hide()
+            self.browser.entries, self.browser.visible = [], []
+        self.results = []
+        self.table.setRowCount(0)
+        self._saved_fps = []
+        self.ctxs = {group: ctx}
+        self.ctx = ctx
+        self._src_rec = rec
+        self._src_recs = {group: rec}
+        self.group = group
+        arr = lambda v: None if v is None else np.asarray(v, np.float64)
+        for d in data or []:
+            fp = d["target_fp"]
+            ex = dict(d.get("extra") or {})
+            for k in ("registered_pts",):
+                if ex.get(k) is not None:
+                    ex[k] = arr(ex[k])
+            ax = ax_for(self.pt, fp, (d.get("target") or {}).get("project"))
+            tg = CF.frame_for(fp, fetch_missing=False, ax=ax or {})
+            if tg is not None:
+                ex["frame"] = tg
+            r = CF.Result(target_fp=fp, status=d.get("status", "geo"), message=d.get("message", ""),
+                          raw_pts=arr(d.get("raw_pts")), geo_pts=arr(d.get("geo_pts")),
+                          record_points=d.get("record_points"), image_ref_size=d.get("image_ref_size"),
+                          square=tuple(d["square"]) if d.get("square") else None,
+                          offset_px=tuple(d.get("offset_px") or (0.0, 0.0)), offset_m=d.get("offset_m", 0.0),
+                          angle=d.get("angle", 0.0), score=d.get("score"), method=d.get("method", ""),
+                          seconds=d.get("seconds", 0.0), q2raw=arr(d.get("q2raw")), extra=ex)
+            t = dict(d.get("target") or {"fp": fp, "external": True})
+            t["fp"], t["ax"], t["group"] = fp, ax, group
+            self.results.append([r, t, "external" if t.get("external") else ""])
+            self._add_row(len(self.results) - 1)
+            if d.get("user_shift") is not None:
+                self._user_shift[os.path.normcase(os.path.abspath(fp))] = tuple(d["user_shift"])
+        self._t0 = time.perf_counter()
+        self._on_finished()
+        return True
+
+    def _save_stitch_after(self, on):
+        try:
+            QtCore.QSettings(*SETTINGS_ID).setValue("canopy_finder/stitch_after", "true" if on else "false")
+        except Exception:
+            pass
+
+    def _stitch_jobs(self, groups=None, force=False):
+        """([job], [note]): per crown and folder of raw frames it was searched
+        in, the frames to stitch -- most of all those of a crown no frame holds
+        whole (all of them, or a crown that is whole, when `force`)."""
+        from . import dsm_geometry as DG
+        by = {}
+        for i, (r, t, _s) in enumerate(self.results):
+            if t.get("rejected") or not r.has_polygon or r.raw_pts is None or not self._is_raw_frame_result(r):
+                continue
+            g = str(self.group_of(i))
+            if groups is not None and g not in groups:
+                continue
+            folder = os.path.normcase(os.path.dirname(os.path.abspath(r.target_fp)))
+            by.setdefault((g, folder), []).append(i)
+        n_folders = {}
+        for g, _f in by:
+            n_folders[g] = n_folders.get(g, 0) + 1
+        jobs, notes = [], []
+        for (g, folder), rows in by.items():
+            ctx = self.ctx_of(rows[0])
+            if ctx is None or ctx.geo is None or ctx.geo.kind != "geotiff" or ctx.raw_pts is None:
+                notes.append(f"{g}: not drawn on a georeferenced mosaic")
+                continue
+            best = max(self._crown_inside(self.results[i][0]) for i in rows)
+            if best >= DG.STITCH_WHOLE and not force:
+                continue                                    # one frame holds it whole
+            frames, seen = [], set()
+            for i in sorted(rows, key=lambda i: self._frame_rank(self.results[i][0]), reverse=True):
+                r, t, _s = self.results[i]
+                if _norm(r.target_fp) in seen:
+                    continue
+                seen.add(_norm(r.target_fp))
+                tg = CF.frame_for(r.target_fp, fetch_missing=False, ax=t.get("ax") or {})
+                if tg is None or tg.kind != "exif":
+                    continue
+                aligned = str(r.extra.get("frame_align") or "").startswith("frame aligned")
+                frames.append({"fp": r.target_fp, "tg": tg, "pts": np.array(r.raw_pts, np.float64),
+                               "view_deg": r.extra.get("view_deg"),
+                               "matched": aligned or r.status == "found" or bool(r.extra.get("moved"))})
+            if len(frames) < (1 if force else 2):
+                notes.append(f"{g}: only one frame shows it")
+                continue
+            jobs.append({"group": g, "src_geo": ctx.geo, "src_pts": np.array(ctx.raw_pts, np.float64),
+                         "best": best, "frames": frames, "folder": folder,
+                         "tag": os.path.basename(folder) if n_folders[g] > 1 else ""})
+        return jobs, notes
+
+    def stitch_crowns(self, groups=None, force=False, quiet=False, out_dir=None, write=None, write_frames=False):
+        """Stitch the big crowns (the option "Stitch a big crown...", or the
+        table's menu for one crown) from their raw frames: StitchWorker.
+        `write`: write the GeoTIFF (default: yes, except in annotator mode,
+        where a stitch is only shown until exported); `out_dir`: where (default
+        the export folder); `write_frames`: each frame's crown too."""
+        title = "Stitch crown"
+        self._stitch_waiting = False
+        if self.stitch_worker is not None and self.stitch_worker.isRunning():
+            if self.annotator_mode:
+                # the crown on screen is stitched once the previous one is done
+                # (silently dropped, the new crown showed no stitch: BCI tree2, 2026-11-27);
+                # a crown left meanwhile (abandon) is not stitched any more
+                self._stitch_waiting = True
+                gen = self._stitch_gen
+
+                def again():
+                    if gen != self._stitch_gen:
+                        return
+                    self.stitch_crowns(groups, force, quiet, out_dir=out_dir, write=write,
+                                       write_frames=write_frames)
+                QtCore.QTimer.singleShot(300, again)
+                return True
+            if not quiet:
+                QtWidgets.QMessageBox.information(self, title, "Still stitching the previous crowns.")
+            return False
+        dsm, ortho = self.dsm_file(), self.ortho_file()
+        bad = self.dsm_problem()
+        if bad or not dsm or not ortho:
+            why = f"the DSM can't be used: {bad}" if bad else "set the DSM and the orthomosaic (Surface model)"
+            if quiet:
+                self.progress.setFormat(self.progress.format() + f"  · stitching skipped: {why}")
+                if self.quiet:
+                    self.problem.emit(f"Stitch crown: {why}")
+            else:
+                QtWidgets.QMessageBox.information(self, title, f"Stitching needs the DSM: {why}.")
+            return False
+        jobs, notes = self._stitch_jobs(groups, force)
+        if not jobs and self.annotator_mode:
+            for g in groups or []:
+                for _v, it in list(self._overlays):
+                    try:
+                        tag = str(it.data(0))
+                    except RuntimeError:
+                        continue
+                    if tag.endswith(f"{g}_stitched.tif"):
+                        self._drop_overlays_of(it.data(0))
+        if not jobs:
+            if self.quiet and force:
+                self.problem.emit("Stitch crown: nothing to stitch" + (": " + "; ".join(notes) if notes else ""))
+            if not quiet:
+                QtWidgets.QMessageBox.information(
+                    self, title, "Nothing to stitch" + (": " + "; ".join(notes) if notes else
+                                                        ": one frame holds every crown whole."))
+            return False
+        out_dir = out_dir or self.ex_dir.text().strip() or self.default_export_dir()
+        if not out_dir:
+            out_dir = os.path.dirname(os.path.abspath(ortho))
+        if write is None:
+            write = not self.annotator_mode
+        if self.annotator_mode and not write:
+            # a crown seen before: its stitch as it was made then (RenderCache)
+            todo = []
+            for j in jobs:
+                j["cache_key"] = self._render_key("stitch", j["group"])
+                d = RENDER_CACHE.get(j["cache_key"])
+                if d is not None:
+                    QtCore.QTimer.singleShot(0, lambda d=d: self._on_stitched(d))
+                else:
+                    todo.append(j)
+            jobs = todo
+            if not jobs:
+                return True
+        self.stitch_worker = StitchWorker(ortho, jobs, dsm,
+                                          {"dsm_z_offset": self.dsm_offset.value(),
+                                           "dsm_surface_offset": self.dsm_canopy.value(),
+                                           "frame_align": self.cb_frame_align.isChecked(),
+                                           "camera_shift_user": dict(self._user_shift),
+                                           "camera_shift_result": {}}, out_dir, self,
+                                          res_m=self.stitch_res.currentData(), write=write,
+                                          write_frames=write_frames)
+        self.stitch_worker.done.connect(self._on_stitched)
+        self.stitch_worker.progress.connect(self.progress.setFormat)
+        self.stitch_worker.progress.connect(self._activity)
+        self.stitch_worker.failed.connect(lambda msg: self._say(title, msg, warn=True))
+        self.stitch_worker.start()
+        return True
+
+    def _on_stitched(self, d):
+        g, res, out_fp = d["group"], d["res"], d["out_fp"]
+        if d.get("cache_key") is not None and not d.get("written", True):
+            RENDER_CACHE.put(d["cache_key"], d)
+        if self.render_only:
+            return                   # a crown prepared ahead: shown when the Annotator opens it
+        best = d.get("best")
+        msg = (f"{g}: stitched from {len(res['used'])} frame(s), {res['coverage'] * 100:.0f}% of the crown"
+               + (f" (whole in no single frame: at most {best * 100:.0f}% inside one)" if best is not None else "")
+               + f", {res['seconds']:.1f} s"
+               + (f" -> {os.path.basename(out_fp)}" if d.get("written", True) else ""))
+        detail = "\n".join(
+            [msg, ""] + [f"{os.path.basename(str(u['fp']))}: view {u['view_deg']:.1f}°, "
+                         f"moved {u['shift_m']:.2f} m by StackReg, {u['covers'] * 100:.0f}% of the crown"
+                         if u.get("view_deg") is not None else
+                         f"{os.path.basename(str(u['fp']))}: moved {u['shift_m']:.2f} m, "
+                         f"{u['covers'] * 100:.0f}% of the crown" for u in res["used"]]
+            + [f"{os.path.basename(str(fp))}: left out ({why})" for fp, why in res["skipped"]])
+        logging.info("[canopy_finder] %s", detail.replace("\n", " | "))
+        self._stitched[g] = {"out_fp": out_fp if d.get("written", True) else None, "coverage": res["coverage"],
+                             "frames": len(res["used"]), "res_m": res["res_m"]}
+        self.progress.setFormat(msg)
+        try:
+            if self._stitch_on_viewer(d, detail):
+                return
+        except Exception:
+            logging.info("[canopy_finder] stitched crown not laid on the viewer", exc_info=True)
+        try:
+            prev = self._preview_for(d["ortho"])
+            layer = prev.add_layer({"frame": out_fp, "rgba": res["rgba"], "xy": res["xy"], "step": res["step"],
+                                    "geo": d["geo"], "base": d.get("base")},
+                                   outlines=[(g, res["crown_px"], "found")], out_fp=out_fp)
+            layer["list_item"].setText(f"{g} stitched ({len(res['used'])} frames, "
+                                       f"{res['coverage'] * 100:.0f}% of the crown)")
+            layer["list_item"].setToolTip(out_fp + "\n\n" + detail)
+        except Exception:
+            logging.info("[canopy_finder] stitched crown not shown", exc_info=True)
+
+    def _stitch_on_viewer(self, d, tip=""):
+        """The stitched crown laid over the orthomosaic's viewer when it is open
+        here (at the stitch's own pixel; above the frames laid over it), with
+        its crown outline and a tick of its own. False when it is not open."""
+        ortho, res = d["ortho"], d["res"]
+        v = live_viewer_for(self.pt, ortho)
+        self._drop_overlays_of(d["out_fp"])
+        pix = getattr(v, "_image", None) if v is not None else None
+        if pix is None:
+            return False
+        pm = pix.pixmap()
+        pw, ph = (pm.width(), pm.height()) if pm is not None and not pm.isNull() else (0, 0)
+        if not (pw and ph):
+            return False
+        # stitch px -> the viewer's frame (its .ax may crop / rotate the mosaic)
+        # -> the pixmap: an affine map from three corners
+        raw = d["geo"]
+        vg = CF.frame_for(ortho, ax=ax_for(self.pt, ortho)) or raw
+        h, w = res["rgba"].shape[:2]
+        src = np.float32([[0, 0], [w, 0], [0, h]])
+        on_raw = np.asarray(res["xy"], np.float64) + src.astype(np.float64) * res["step"]
+        on_view = vg.world_to_px(raw.px_to_world(on_raw)) * (pw / float(vg.raw_w), ph / float(vg.raw_h))
+        A = cv2.getAffineTransform(src, on_view.astype(np.float32))
+        to_scene = pix.sceneTransform()
+        buf = np.ascontiguousarray(res["rgba"])
+        img = QtGui.QImage(buf.data, w, h, 4 * w, QtGui.QImage.Format_RGBA8888).copy()
+        item = QtWidgets.QGraphicsPixmapItem(QtGui.QPixmap.fromImage(img))
+        del img
+        item.setTransform(QtGui.QTransform(float(A[0, 0]), float(A[1, 0]), float(A[0, 1]), float(A[1, 1]),
+                                           float(A[0, 2]), float(A[1, 2])) * to_scene)
+        item.setTransformationMode(QtCore.Qt.SmoothTransformation)
+        item.setOpacity(self.overlay_opacity.value() / 100.0)
+        item.setZValue(0.77)
+        item.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        item.setToolTip(tip or os.path.basename(d["out_fp"]))
+        item.setData(0, d["out_fp"])
+        pix.scene().addItem(item)
+        self._overlays.append((v, item))
+        P = vg.world_to_px(raw.px_to_world(res["crown_px"])) * (pw / float(vg.raw_w), ph / float(vg.raw_h))
+        pen = QtGui.QPen(QtGui.QColor(OUTLINE_STYLE["found"][0]), 2.5)
+        pen.setCosmetic(True)
+        poly = QtWidgets.QGraphicsPolygonItem(QtGui.QPolygonF([QtCore.QPointF(float(x), float(y)) for x, y in P]))
+        poly.setPen(pen)
+        poly.setTransform(to_scene)
+        poly.setZValue(0.8)
+        poly.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        poly.setToolTip(f"{d['group']}: the crown drawn on the orthomosaic")
+        poly.setData(0, d["out_fp"])
+        pix.scene().addItem(poly)
+        self._overlays.append((v, poly))
+        self._overlay_ticks(v)
+        return True
+
+    def _save_overlay_after(self, on):
+        try:
+            QtCore.QSettings(*SETTINGS_ID).setValue("canopy_finder/overlay_after", "true" if on else "false")
+        except Exception:
+            pass
+
+    def _overlay_after_find(self):
+        """The option "Overlay the matched frames": every raw frame with a
+        match (not set aside) laid over the orthomosaic once the search ends.
+        Quietly skipped -- with a note in the progress bar -- when the DSM or
+        the orthomosaic is missing, or nothing matched in a raw frame."""
+        rows = [i for i, (r, t, _s) in enumerate(self.results)
+                if r.has_polygon and not t.get("rejected") and self._is_raw_frame_result(r)]
+        if not rows:
+            return False
+        if self.dsm_problem() or not self.dsm_file() or not self.ortho_file():
+            self.progress.setFormat(self.progress.format() + "  · overlay skipped: set the DSM and the orthomosaic")
+            return False
+        frames = self._frames_for_rows(rows)
+        if not frames:
+            return False
+        self.overlay_frames(frames)
+        return True
 
     # ---------------- results -> viewers ----------------
     def _result_record_space(self, r):
@@ -1702,6 +3906,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         except Exception:
             logging.debug("[canopy_finder] moved outline -> raw failed", exc_info=True)
         r.extra["moved"] = True
+        self.crown_moved(row)
         if self.browser is not None and self.browser.isVisible():
             self.browser.result_changed(row)
 
@@ -1796,6 +4001,19 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         a_show = m.addAction("Show / zoom")
         a_save = m.addAction("Save this polygon")
         a_repl = m.addAction("Save, replacing the existing one")
+        a_use = m.addAction("Use this frame (the best of this crown's nearest frames)")
+        a_use.setEnabled(r.has_polygon and self._is_raw_frame_result(r) and len(self._frame_groups(only=row)) > 0)
+        a_over = m.addAction("Overlay the frame(s) on the orthomosaic (DSM)")
+        a_over.setEnabled(bool(self.dsm_file()))
+        a_stitch = m.addAction("Stitch this crown from its frames (GeoTIFF)")
+        a_stitch.setEnabled(bool(self.dsm_file()) and r.has_polygon and self._is_raw_frame_result(r))
+        # the outline shown now: the projection after a low score, an aligned
+        # frame's projection, or the user's choice; else the registered crown
+        to_reg = bool(r.extra.get("dsm_kept")) and r.extra.get("outline") != "registered"
+        a_outline = m.addAction("Use the registered outline instead of the DSM projection" if to_reg
+                                else "Use the DSM projection instead of the registered outline")
+        a_outline.setEnabled(r.extra.get("registered_pts") is not None and r.geo_pts is not None
+                             and not t.get("external"))
         m.addSeparator()
         a_rej = m.addAction("Restore (back into Save all and the export)" if t.get("rejected")
                             else "Reject (leave out of Save all and the export)")
@@ -1812,6 +4030,17 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                                                   f"'{self.group_of(row)}' already exists on that image (kept).")
         elif ch == a_repl:
             self.save_row(row, replace=True)
+        elif ch == a_use:
+            self.use_frame(row)
+            if self.browser is not None and self.browser.isVisible():
+                self.browser.refresh_entries()
+        elif ch == a_outline:
+            self.use_outline(row, "registered" if to_reg else "projection")
+        elif ch == a_stitch:
+            self.stitch_crowns(groups=[str(self.group_of(row))], force=True)
+        elif ch == a_over:
+            sel = sorted({ix.row() for ix in self.table.selectionModel().selectedRows()})
+            self.overlay_frames(self._frames_for_rows(sel if row in sel else [row]))
 
     # ---------------- export / browser ----------------
     def export(self, groups=None, folder=None, fmt=None, quiet=False):
@@ -1872,7 +4101,13 @@ class CanopyFinderDialog(QtWidgets.QDialog):
             self.scan_worker.wait(3000)
         if self.worker is not None:
             self.worker.wait(3000)
+        if self.overlay_worker is not None:
+            self.overlay_worker.wait(5000)
+        if self.stitch_worker is not None:
+            self.stitch_worker.cancel()
+            self.stitch_worker.wait(5000)
         self._clear_temp_items()
+        self.clear_overlays()
         super().closeEvent(ev)
 
 

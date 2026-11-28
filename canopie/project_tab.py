@@ -7046,6 +7046,9 @@ class ProjectTab(QtWidgets.QWidget):
         # works while that menu is closed.
         self.addAction(self.annotatorAct)
 
+        self.crownAnnotateAct = QtWidgets.QAction("Annotate crowns with Claude…", self)
+        self.crownAnnotateAct.triggered.connect(self.show_crown_annotator)
+
         self.exportManagerAct = QtWidgets.QAction("Export Manager", self)
         self.exportManagerAct.setShortcut(QKeySequence("Ctrl+E"))
         self.exportManagerAct.triggered.connect(self.show_export_manager)
@@ -7434,6 +7437,7 @@ class ProjectTab(QtWidgets.QWidget):
         modules_menu.addAction(self.showMapAct)
         modules_menu.addAction(self.machineLearningManagerAct)
         modules_menu.addAction(self.annotatorAct)
+        modules_menu.addAction(self.crownAnnotateAct)
         modules_menu.addAction(self.exportManagerAct)
         modules_menu.addAction(self.randomShapesAct)
         modules_menu.addSeparator()
@@ -24183,6 +24187,23 @@ class ProjectTab(QtWidgets.QWidget):
         dlg.activateWindow()
         return dlg
 
+    def show_crown_annotator(self):
+        """Open 'Annotate crowns with Claude' (crown_annotator_dialog.py)."""
+        from .crown_annotator_dialog import CrownAnnotateDialog
+        dlg = getattr(self, "_crown_annotate_dialog", None)
+        try:
+            if dlg is None:
+                dlg = self._crown_annotate_dialog = CrownAnnotateDialog(self)
+            else:
+                dlg._fill_roots()           # the project may have changed
+            dlg.show()
+        except RuntimeError:                # the Qt side was deleted
+            dlg = self._crown_annotate_dialog = CrownAnnotateDialog(self)
+            dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
     def _annotator_polygon_click(self, item, viewer):
         """True if the open Annotator took this click (see _on_viewer_polygon_pressed)."""
         dlg = getattr(self, "annotator", None)
@@ -30043,6 +30064,15 @@ class ProjectTab(QtWidgets.QWidget):
     def _mark_polygon_dirty(self, group_name, filepath):
         """Mark a polygon as dirty for both debounced auto-save and incremental save (Ctrl+Q)."""
         self._stamp_polygon_modified(group_name, filepath)
+        # the Annotator's raw frames: a crown moved on its mosaic is looked for again
+        try:
+            rf = getattr(getattr(self, "annotator", None), "raw_frames", None)
+            if rf is not None:
+                rf.polygon_edited(group_name, filepath)
+        except RuntimeError:
+            pass
+        except Exception:
+            logging.info("[raw_frames] polygon edit not followed", exc_info=True)
         # Track for debounced auto-save (writes individual polygon files)
         if not hasattr(self, "_dirty_polys"):
             self._dirty_polys = set()
