@@ -45,6 +45,16 @@ DEFAULTS = {
                                      # real FLIR / mosaic tests, 2-4x faster; exhaustive is used anyway when
                                      # a frame's heading is unknown (a rotation search StackReg can't do)
     "search_radius_m": 15.0,         # translation searched around the geo-projected crown (GeoTIFF pairs)
+    # Two orthomosaics: the image's own shift around the crown (dsm_geometry.ortho_offset,
+    # two engines that must agree) is measured first, and the crown is searched only
+    # within ortho_shift_radius_m of where that shift puts it. Mosaics of different
+    # surveys sat 2.5 m apart (median, up to 11 m), and a free +-30 m search put 16 %
+    # of the crowns more than 5 m off, on a look-alike neighbour, with a score no
+    # lower than a good match; searched within 5 m of the shift, all 229 came back
+    # (median 1.1 m) and good matches moved 0.3 m (BCI orthomosaics 2014-2025,
+    # 2026-11-28). Off by default; Find canopy turns it on.
+    "ortho_shift": False,
+    "ortho_shift_radius_m": 5.0,
     "angle_range": 5.0,              # +/- degrees (exhaustive), GeoTIFF pairs
     "search_radius_exif_m": 40.0,    # an EXIF-estimated frame on either side (GPS error + camera tilt)
     "angle_range_exif": 20.0,        # (180 when a frame has no heading)
@@ -1736,6 +1746,38 @@ def _aligned_projection(src, res, cfg):
     return res
 
 
+def _ortho_shift(src, tg, target_fp, geo_pts, cfg):
+    """The target orthomosaic's own shift against the source around the crown
+    (dsm_geometry.ortho_offset, measured at the crown itself): {"ok", "dE",
+    "dN" (m), "px" (the shift in target raw px), "agree_m", "why"}."""
+    out = {"ok": False, "why": ""}
+    try:
+        from . import dsm_geometry as DG
+        ll = crown_latlon(src.geo, np.asarray(src.raw_pts, np.float64).mean(axis=0))
+        if ll is None:
+            out["why"] = "the source has no geographic position"
+            return out
+        oo = DG.ortho_offset(src.fp, target_fp, ll[0], ll[1], dict(cfg or {}, ortho_offset_round=5))
+        out.update({k: oo.get(k) for k in ("dE", "dN", "agree_m", "score", "why")}, ok=bool(oo.get("ok")))
+        if out["ok"]:
+            # metres east / north -> target raw px, through lat/lon (any CRS, any
+            # crop or rotation of the target)
+            c = np.asarray(geo_pts, np.float64).mean(axis=0)
+            ll_t = crown_latlon(tg, c)
+            lat2 = ll_t[0] + oo["dN"] / 110574.0
+            lon2 = ll_t[1] + oo["dE"] / (111320.0 * math.cos(math.radians(ll_t[0])))
+            if tg.epsg and int(tg.epsg) != 4326:
+                x, y = _transformer(4326, int(tg.epsg)).transform(lon2, lat2)
+            else:
+                x, y = lon2, lat2
+            q = np.asarray(tg.world_to_px([(float(x), float(y))]), np.float64)[0]
+            out["px"] = [float(q[0] - c[0]), float(q[1] - c[1])]
+    except Exception as exc:
+        logging.info("[canopy_finder] image shift failed: %s", exc)
+        out["why"] = type(exc).__name__
+    return out
+
+
 def _find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
     mcfg = merged_cfg(cfg)
     if not mcfg.get("coarse_to_fine") or mcfg.get("prior_affine") is not None or \
@@ -1769,7 +1811,7 @@ def _find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
     # projection / georeference): offsets, anchoring and the best-frame choice
     # keep working on it
     fine.geo_pts = coarse.geo_pts
-    for k in ("dsm", "frame_align", "pair", "frame", "ax"):
+    for k in ("dsm", "frame_align", "pair", "frame", "ax", "ortho_shift"):
         if k in coarse.extra:
             fine.extra[k] = coarse.extra[k]
     d = np.asarray(fine.raw_pts).mean(axis=0) - np.asarray(coarse.geo_pts).mean(axis=0)
@@ -1921,6 +1963,19 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
                 geo_pts = map_px(src.geo, tg, src.raw_pts)
                 if cfg.get("dsm") and kind == "exif":
                     res.message = (res.message + "; " if res.message else "") + "DSM not used here (flat model)"
+                if kind == "geotiff" and cfg.get("ortho_shift"):
+                    sh = _ortho_shift(src, tg, target_fp, geo_pts, cfg)
+                    res.extra["ortho_shift"] = sh
+                    if sh.get("ok"):
+                        A0 = A0.copy()
+                        A0[:, 2] += sh["px"]
+                        geo_pts = geo_pts + np.asarray(sh["px"], np.float64)
+                        Rsrc = min(Rsrc, float(cfg.get("ortho_shift_radius_m", 5.0)) / max(1e-6, min(src.gsd)))
+                        note = (f"image shift {math.hypot(sh['dE'], sh['dN']):.1f} m: searched within "
+                                f"{float(cfg.get('ortho_shift_radius_m', 5.0)):g} m of it")
+                    else:
+                        note = f"image shift not measured ({sh.get('why') or 'no agreement'}): free search"
+                    res.message = (res.message + "; " if res.message else "") + note
         res.geo_pts = geo_pts
         res.extra["ax"], res.extra["frame"] = target_ax, tg
         gcx, gcy = geo_pts.mean(axis=0)

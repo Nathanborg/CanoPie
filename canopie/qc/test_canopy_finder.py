@@ -1712,3 +1712,48 @@ def test_several_crowns_from_different_roots_from_the_polygon_manager(tmp_path, 
         if dlg is not None:
             dlg.close()
         pt.deleteLater()
+
+
+# ── two orthomosaics: the crown searched near the image's own shift ──────
+def test_between_orthomosaics_the_search_stays_near_the_image_shift(scene, monkeypatch):
+    """The target's own shift is measured around the crown, the search starts
+    there and stays within ortho_shift_radius_m of it; when the shift cannot be
+    measured the usual free search runs and the result says so."""
+    from .. import dsm_geometry as DG
+    cfg = {"method": "stackreg", "ortho_shift": True, "search_radius_m": 30.0}
+    DG._OO_CACHE.clear()
+    ctx = CF.prepare_source(scene.src, scene.record(), {}, cfg, group="g")
+    r = CF.find_in_target(ctx, scene.tgt, {}, cfg)
+    truth = scene.truth()
+    sh = r.extra["ortho_shift"]
+    assert sh["ok"], sh
+    assert abs(sh["dE"] - 7.3) < 1.0 and abs(sh["dN"] + 2.0) < 1.0, sh        # the scene's georeference error
+    assert r.status == "found" and np.abs(np.asarray(r.raw_pts) - truth).max() < 1.5, (r.status, r.message)
+    assert np.abs(r.geo_pts - truth).max() < 12, "the search starts at the shifted position"
+    assert r.offset_m < 2.0, r.offset_m                                       # what is left after the shift
+    assert "searched within 5 m" in r.message
+    # off (the default): the free search, as before
+    free = CF.find_in_target(ctx, scene.tgt, {}, {"method": "stackreg"})
+    assert "ortho_shift" not in free.extra and 6.5 < free.offset_m < 8.5
+    # a shift that points elsewhere: the crown is NOT looked for 30 m away
+    wrong = lambda *a, **k: {"dE": -22.0, "dN": 20.0, "agree_m": 0.1, "score": 0.9, "ok": True, "why": ""}
+    monkeypatch.setattr(DG, "ortho_offset", wrong)
+    far = CF.find_in_target(ctx, scene.tgt, {}, cfg)
+    if far.raw_pts is not None:
+        assert np.abs(np.asarray(far.raw_pts) - truth).max() > 50, "the search left its 5 m radius"
+    # no agreement on the shift: the free search, and the result says so
+    monkeypatch.setattr(DG, "ortho_offset", lambda *a, **k: {"ok": False, "why": "the engines disagree"})
+    fb = CF.find_in_target(ctx, scene.tgt, {}, cfg)
+    assert fb.status == "found" and np.abs(np.asarray(fb.raw_pts) - truth).max() < 1.5
+    assert "free search" in fb.message and not fb.extra["ortho_shift"]["ok"]
+
+
+def test_the_dialog_offers_the_search_near_the_image_shift(geo_project, qapp):
+    pt, _imgs = geo_project
+    pt.polygon_manager.find_canopy_for_group("crown")
+    dlg = pt._canopy_finder_dialog
+    c = dlg.cfg()
+    assert c["ortho_shift"] is True and c["ortho_shift_radius_m"] == 5.0
+    dlg.cb_ortho_shift.setChecked(False)
+    assert dlg.cfg()["ortho_shift"] is False and not dlg.ortho_shift_radius.isEnabled()
+    assert CF.DEFAULTS["ortho_shift"] is False          # only Find canopy turns it on

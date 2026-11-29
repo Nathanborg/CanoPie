@@ -1584,6 +1584,23 @@ class CanopyFinderDialog(QtWidgets.QDialog):
             "saved is the high-resolution one; if the refinement is not confident the coarse match is kept "
             "and the result says so. Untick for the single full-resolution search.")
         g2.addWidget(self.cb_fast, 3, 0, 1, 4)
+        # Two orthomosaics: search near the image's own shift (see CF.DEFAULTS["ortho_shift"])
+        self.cb_ortho_shift = QtWidgets.QCheckBox("Between orthomosaics: search only within")
+        self.cb_ortho_shift.setChecked(True)
+        self.ortho_shift_radius = _dspin(1, 50, D["ortho_shift_radius_m"], suffix=" m")
+        self.ortho_shift_radius.setMaximumWidth(90)
+        _tip = ("When the source and the target are both orthomosaics (or other georeferenced images), the "
+                "target's own shift against the source is measured around the crown first (a wide window, two "
+                "methods that must agree), and the crown is searched only this close to where that shift puts "
+                "it. Orthomosaics of different surveys often sit metres apart, and a wide free search can land "
+                "on a neighbouring crown that looks alike, with a good score. If the shift cannot be measured, "
+                "the usual search radius is used and the result says so. Raw frames are not affected.")
+        self.cb_ortho_shift.setToolTip(_tip); self.ortho_shift_radius.setToolTip(_tip)
+        _os = QtWidgets.QHBoxLayout(); _os.setContentsMargins(0, 0, 0, 0)
+        _os.addWidget(self.cb_ortho_shift); _os.addWidget(self.ortho_shift_radius)
+        _os.addWidget(QtWidgets.QLabel("of the image's own shift")); _os.addStretch(1)
+        g2.addLayout(_os, 4, 0, 1, 5)
+        self.cb_ortho_shift.toggled.connect(self.ortho_shift_radius.setEnabled)
         g2.setColumnStretch(4, 1)
         f.addRow(g2)
         self.method.currentIndexChanged.connect(self._method_changed)
@@ -2730,6 +2747,8 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                 "min_ncc": self.min_score.value(), "frames": self.frames, "workers": self.workers.value(),
                 "source_factor": self.src_res.currentData(), "hist_match_source": self.cb_hist.isChecked(),
                 "coarse_to_fine": self.cb_fast.isChecked(),
+                "ortho_shift": self.cb_ortho_shift.isChecked(),
+                "ortho_shift_radius_m": self.ortho_shift_radius.value(),
                 "dsm": self.dsm_file(), "dsm_z_offset": self.dsm_offset.value(),
                 "dsm_surface_offset": self.dsm_canopy.value(), "frame_align": self.cb_frame_align.isChecked(),
                 # a frame that will not align on the image the crown was drawn on is

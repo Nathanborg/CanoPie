@@ -1015,8 +1015,12 @@ def ortho_offset(from_fp, to_fp, lat, lon, cfg=None, half_m=40.0):
     res_m = float(cfg.get("frame_align_res_m", 0.5))
     margin_m = float(cfg.get("ortho_offset_margin_m", 12.0))
     agree = float(cfg.get("frame_align_agree_m", 1.5))
+    # kept per ~100 m cell (3 decimals) unless the caller wants it at the point
+    # itself (cfg["ortho_offset_round"]: 5 decimals ~ 1 m): a mosaic's shift drifts
+    # by metres across a plot, more than a 5 m crown search can absorb
+    nd = int(cfg.get("ortho_offset_round", 3))
     key = (os.path.normcase(os.path.abspath(str(from_fp))), os.path.normcase(os.path.abspath(str(to_fp))),
-           round(float(lat), 3), round(float(lon), 3), _mtime(from_fp), _mtime(to_fp), res_m, half_m, margin_m, agree)
+           round(float(lat), nd), round(float(lon), nd), _mtime(from_fp), _mtime(to_fp), res_m, half_m, margin_m, agree)
     with _OO_LOCK:
         if key in _OO_CACHE:
             return dict(_OO_CACHE[key])
