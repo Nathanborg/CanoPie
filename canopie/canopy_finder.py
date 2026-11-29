@@ -55,6 +55,15 @@ DEFAULTS = {
     # 2026-11-28). Off by default; Find canopy turns it on.
     "ortho_shift": False,
     "ortho_shift_radius_m": 5.0,
+    # ... and where that shift cannot be measured: the crown is placed by the OTHER
+    # crowns matched on the same pair of images (viewer alignment's local fit of
+    # their outlines, mismatches rejected), then searched within the same radius.
+    # neighbour_records = [{"src": record on the source, "dst": record on the
+    # target, "weight": w}, ...] -- never the crown itself. On the BCI
+    # orthomosaics this fallback put 4 % of the crowns more than 5 m off, as the
+    # image shift did, against 22 % for the free search and 53 % for an automatic
+    # viewer alignment of 12 picked spots (2026-11-29).
+    "neighbour_records": None,
     "angle_range": 5.0,              # +/- degrees (exhaustive), GeoTIFF pairs
     "search_radius_exif_m": 40.0,    # an EXIF-estimated frame on either side (GPS error + camera tilt)
     "angle_range_exif": 20.0,        # (180 when a frame has no heading)
@@ -1778,6 +1787,43 @@ def _ortho_shift(src, tg, target_fp, geo_pts, cfg):
     return out
 
 
+def _neighbour_prior(src, tg, records, min_pairs=3):
+    """Source raw px -> target raw px around this crown, from other crowns
+    outlined on both images (view_alignment.fit_alignment, local, mismatched
+    pairs rejected): {"A" (2x3), "used", "given"}, or None with fewer than
+    `min_pairs` usable pairs."""
+    if not records:
+        return None
+    from . import view_alignment as VA
+    pairs = []
+    for k, item in enumerate(records):
+        try:
+            a = np.asarray(src.geo.from_record(item["src"]), np.float64).reshape(-1, 2)
+            b = np.asarray(tg.from_record(item["dst"]), np.float64).reshape(-1, 2)
+        except Exception:
+            continue
+        if len(a) != len(b) or len(a) < 3 or not (np.isfinite(a).all() and np.isfinite(b).all()):
+            continue
+        pairs.append({"group": str(item.get("group", k)), "src": a, "dst": b, "status": "found",
+                      "weight": float(item.get("weight", 1.0) or 1.0)})
+    if len(pairs) < min_pairs:
+        return None
+    side = float(np.median([np.ptp(p["src"], axis=0).max() for p in pairs]))
+    try:
+        fit = VA.fit_alignment(pairs, mode="local", min_spots=2, side_px=side)
+    except Exception:
+        logging.info("[canopy_finder] neighbour fit failed", exc_info=True)
+        return None
+    if fit is None:
+        return None
+    c = np.asarray(src.raw_pts, np.float64).mean(axis=0)
+    d = max(8.0, side)
+    P = np.array([c, c + (d, 0.0), c + (0.0, d)])
+    Q = np.asarray(VA.warp_forward(fit["warp"], P), np.float64)
+    A = np.linalg.solve(np.column_stack((P, np.ones(3))), Q).T
+    return {"A": A, "used": int(fit.get("n_used") or len(pairs)), "given": len(pairs)}
+
+
 def _find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
     mcfg = merged_cfg(cfg)
     if not mcfg.get("coarse_to_fine") or mcfg.get("prior_affine") is not None or \
@@ -1811,7 +1857,7 @@ def _find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
     # projection / georeference): offsets, anchoring and the best-frame choice
     # keep working on it
     fine.geo_pts = coarse.geo_pts
-    for k in ("dsm", "frame_align", "pair", "frame", "ax", "ortho_shift"):
+    for k in ("dsm", "frame_align", "pair", "frame", "ax", "ortho_shift", "neighbours"):
         if k in coarse.extra:
             fine.extra[k] = coarse.extra[k]
     d = np.asarray(fine.raw_pts).mean(axis=0) - np.asarray(coarse.geo_pts).mean(axis=0)
@@ -1974,7 +2020,17 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
                         note = (f"image shift {math.hypot(sh['dE'], sh['dN']):.1f} m: searched within "
                                 f"{float(cfg.get('ortho_shift_radius_m', 5.0)):g} m of it")
                     else:
-                        note = f"image shift not measured ({sh.get('why') or 'no agreement'}): free search"
+                        note = f"image shift not measured ({sh.get('why') or 'no agreement'})"
+                        nb = _neighbour_prior(src, tg, cfg.get("neighbour_records"))
+                        if nb is not None:
+                            A0 = nb["A"]
+                            geo_pts = src.raw_pts @ A0[:, :2].T + A0[:, 2]
+                            Rsrc = min(Rsrc, float(cfg.get("ortho_shift_radius_m", 5.0)) / max(1e-6, min(src.gsd)))
+                            res.extra["neighbours"] = {"used": nb["used"], "given": nb["given"]}
+                            note += (f": placed by {nb['used']} other crowns, searched within "
+                                     f"{float(cfg.get('ortho_shift_radius_m', 5.0)):g} m")
+                        else:
+                            note += ": free search"
                     res.message = (res.message + "; " if res.message else "") + note
         res.geo_pts = geo_pts
         res.extra["ax"], res.extra["frame"] = target_ax, tg

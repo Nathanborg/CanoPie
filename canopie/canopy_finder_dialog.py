@@ -87,6 +87,12 @@ def _norm(fp):
     return os.path.normcase(os.path.normpath(str(fp))) if fp else ""
 
 
+def _plain_record(rec):
+    """A polygon record as a plain dict (a lazy record pages its points in on .get)."""
+    return {k: rec.get(k) for k in ("points", "coord_space", "image_ref_size", "type", "name")
+            if rec.get(k) is not None}
+
+
 def existing_record(pt, group, fp):
     """(stored key, record) of `group` on image `fp` (either path spelling)."""
     gmap = (getattr(pt, "all_polygons", {}) or {}).get(group) or {}
@@ -522,12 +528,53 @@ class CanopyFindWorker(QtCore.QThread):
         self.source_fp, self.jobs, self.source_ax = source_fp, jobs, source_ax
         self.cfg, self.scan = dict(cfg), scan
         self._cancelled = False
+        #: fp -> [{"group", "src", "dst"}]: crowns of the project outlined on the
+        #: source and on that image (set by the dialog), for the neighbour fallback
+        self.neighbours_of = None
 
     def cancel(self):
         self._cancelled = True
 
+    def _neighbour_records(self, t, results, group_recs):
+        """Other crowns on the source and on t's image: this run's matches there
+        (found or low score) and the project's own outlines (set by the dialog)."""
+        out, seen = [], set()
+        for (r, tt) in results:
+            g = tt["group"]
+            if g == t["group"] or g in seen or _norm(tt["fp"]) != _norm(t["fp"]) or g not in group_recs:
+                continue
+            if r.status not in ("found", "low_score") or r.record_points is None:
+                continue
+            ref = r.image_ref_size
+            ref = dict(ref) if isinstance(ref, dict) else {"w": float(ref[0]), "h": float(ref[1])}
+            out.append({"group": g, "src": group_recs[g], "weight": 1.0 if r.status == "found" else 0.3,
+                        "dst": {"points": np.asarray(r.record_points, float).tolist(), "coord_space": "image",
+                                "image_ref_size": ref}})
+            seen.add(g)
+        if self.neighbours_of is not None:
+            try:
+                for item in self.neighbours_of(t["fp"]) or []:
+                    if item["group"] != t["group"] and item["group"] not in seen:
+                        out.append(dict(item, weight=item.get("weight", 1.0)))
+                        seen.add(item["group"])
+            except Exception:
+                logging.debug("[canopy_finder] project neighbours failed", exc_info=True)
+        return out
+
+    def _held(self, r, t):
+        """Hold a result back for the neighbour fallback? (two georeferenced
+        images, the image shift asked for and not measured)"""
+        sh = (r.extra or {}).get("ortho_shift")
+        return (bool(self.cfg.get("ortho_shift")) and (r.extra or {}).get("pair") == "geotiff"
+                and isinstance(sh, dict) and not sh.get("ok") and not (r.extra or {}).get("neighbours")
+                and not (t.get("cfg") or {}).get("prior_affine"))
+
     def run(self):
         work = []
+        group_recs = {}
+        for job in self.jobs:
+            if not job.get("source_fp") or _norm(job.get("source_fp")) == _norm(self.source_fp):
+                group_recs[job["group"]] = job["rec"]
         for job in self.jobs:
             if self._cancelled:
                 break
@@ -573,12 +620,19 @@ class CanopyFindWorker(QtCore.QThread):
         lock = threading.Lock()
         self.used_processes = 0
 
+        results, held = [], []
+
         def report(r, t, how):
             with lock:
                 done[0] += 1
                 k = done[0]
+                results.append((r, t))
+                hold = self._held(r, t)
+                if hold:
+                    held.append((r, t))
             self.progress.emit(k, n, f"{t['group']} · {os.path.basename(t['fp'])} · {workers} {how}")
-            self.result.emit(r, t)
+            if not hold:
+                self.result.emit(r, t)
 
         def one(item):
             ctx, t = item
@@ -621,6 +675,8 @@ class CanopyFindWorker(QtCore.QThread):
                 self.progress.emit(done[0], n, f"searching {len(rest)} image(s), {workers} in parallel")
                 with ThreadPoolExecutor(max_workers=workers) as ex:
                     list(ex.map(one, rest))
+            if held and not self._cancelled:
+                self._neighbour_pass(held, results, group_recs, work, workers)
         finally:
             if pool is not None:
                 pool.close(cancel=self._cancelled)
@@ -628,6 +684,35 @@ class CanopyFindWorker(QtCore.QThread):
             from . import canopy_finder_meta as _M
             _M.save()
         self.progress.emit(n, n, "")
+
+    def _neighbour_pass(self, held, results, group_recs, work, workers):
+        """The crowns whose image shift could not be measured, searched again
+        from where the OTHER crowns put them (CF._neighbour_prior); with fewer
+        than three of them the first (free) result stands."""
+        ctx_of = {(id(t), t["group"]): c for c, t in work}
+        ctx_by_group = {t["group"]: c for c, t in work}
+        n = len(held)
+        self.progress.emit(0, n, f"placing {n} crown(s) by the other crowns")
+
+        def again(item):
+            r, t = item
+            _low_priority()
+            if self._cancelled:
+                return
+            neigh = self._neighbour_records(t, results, group_recs)
+            ctx = ctx_of.get((id(t), t["group"])) or ctx_by_group.get(t["group"])
+            if len(neigh) >= 3 and ctx is not None:
+                try:
+                    r2 = CF.find_in_target(ctx, t["fp"], t.get("ax"),
+                                           dict(self.cfg, **dict(t.get("cfg") or {}, neighbour_records=neigh)),
+                                           cancel=lambda: self._cancelled)
+                    if r2 is not None:
+                        r = r2
+                except Exception as e:
+                    logging.warning("[canopy_finder] neighbour search failed: %s", e)
+            self.result.emit(r, t)
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            list(ex.map(again, held))
 
     def _locate(self, work, workers, pair_shifts=None):
         """Locate every target before any search. A GPS-only frame borrows the
@@ -2828,6 +2913,8 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self._src_rec = jobs[0]["rec"]
         self._src_recs = {j["group"]: j["rec"] for j in jobs}
         self.worker = CanopyFindWorker(sfp, jobs, src_ax, cfg, scan, self)
+        if cfg.get("ortho_shift"):
+            self.worker.neighbours_of = self._project_neighbours(sfp)
         self.worker.progress.connect(self._on_progress)
         self.worker.source_ready.connect(self._on_source)
         self.worker.result.connect(self._on_result)
@@ -2841,6 +2928,37 @@ class CanopyFinderDialog(QtWidgets.QDialog):
     def stop(self):
         if self.worker is not None:
             self.worker.cancel()
+
+    def _project_neighbours(self, sfp):
+        """fp -> the project's crowns outlined on the source `sfp` and on that
+        image (point and mask polygons left out): read here, on the GUI thread,
+        and handed to the worker as plain records."""
+        allp = getattr(self.pt, "all_polygons", {}) or {}
+        on_src = {}
+        for g in list(allp):
+            _k, r = existing_record(self.pt, g, sfp)
+            if isinstance(r, dict) and (r.get("type") or "polygon") == "polygon" and len(r.get("points") or []) >= 3                     and not dict.get(r, "is_mask_polygon", False):
+                on_src[g] = _plain_record(r)
+        cache = {}
+
+        def of(fp):
+            key = _norm(fp)
+            if key not in cache:
+                out = []
+                for g, srec in on_src.items():
+                    gmap = allp.get(g) or {}
+                    rec = next((v for k, v in gmap.items() if _norm(k) == key), None)
+                    if isinstance(rec, dict) and len(rec.get("points") or []) >= 3:
+                        out.append({"group": g, "src": srec, "dst": _plain_record(rec), "weight": 1.0})
+                cache[key] = out
+            return cache[key]
+        # the records are read now, not from the worker's thread
+        for t in self._candidate_targets():
+            try:
+                of(t["fp"])
+            except Exception:
+                pass
+        return lambda fp: cache.get(_norm(fp), [])
 
     def _activity(self, text):
         """A worker's progress text -> `activity`, its "(k of n)" as the count."""

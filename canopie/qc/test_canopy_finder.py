@@ -1757,3 +1757,82 @@ def test_the_dialog_offers_the_search_near_the_image_shift(geo_project, qapp):
     dlg.cb_ortho_shift.setChecked(False)
     assert dlg.cfg()["ortho_shift"] is False and not dlg.ortho_shift_radius.isEnabled()
     assert CF.DEFAULTS["ortho_shift"] is False          # only Find canopy turns it on
+
+
+def _ring(cx, cy, rx=30, ry=26, n=12):
+    a = np.linspace(0, 2 * math.pi, n + 1)[:-1]
+    return np.column_stack((cx + rx * np.cos(a), cy + ry * np.sin(a)))
+
+
+def _neighbour_records(scene, centres, shift_px=(0.0, 0.0)):
+    """Other crowns of the scene on both images: the source outline and its true
+    place on the target (moved by `shift_px` to make them wrong)."""
+    n = scene.B.shape[0]
+    tg = CF.frame_for(scene.tgt, ax={})
+    out = []
+    for k, (cx, cy) in enumerate(centres):
+        P = _ring(cx, cy)
+        Q = scene.truth(P) + np.asarray(shift_px, float)
+        pts, ref, _in = tg.to_record(Q)
+        out.append({"group": "n%d" % k, "weight": 1.0,
+                    "src": {"points": P.tolist(), "coord_space": "image", "image_ref_size": {"w": n, "h": n}},
+                    "dst": {"points": np.asarray(pts).tolist(), "coord_space": "image", "image_ref_size": ref}})
+    return out
+
+
+NEIGHBOURS = [(200, 200), (700, 220), (250, 700), (690, 680), (460, 160), (450, 760)]
+
+
+def test_where_the_image_shift_fails_the_other_crowns_place_the_crown(scene, monkeypatch):
+    from .. import dsm_geometry as DG
+    monkeypatch.setattr(DG, "ortho_offset", lambda *a, **k: {"ok": False, "why": "the engines disagree"})
+    truth = scene.truth()
+    cfg = {"method": "stackreg", "ortho_shift": True, "search_radius_m": 30.0,
+           "neighbour_records": _neighbour_records(scene, NEIGHBOURS)}
+    ctx = CF.prepare_source(scene.src, scene.record(), {}, cfg, group="g")
+    r = CF.find_in_target(ctx, scene.tgt, {}, cfg)
+    assert r.status == "found" and np.abs(np.asarray(r.raw_pts) - truth).max() < 1.5, (r.status, r.message)
+    assert np.abs(r.geo_pts - truth).max() < 12, "the search starts where the other crowns put it"
+    assert "placed by 6 other crowns" in r.message and r.extra["neighbours"]["used"] == 6
+    # the search stays near them: crowns that all point 25 m away take it there, not back
+    far = dict(cfg, neighbour_records=_neighbour_records(scene, NEIGHBOURS, shift_px=(125.0, 0.0)))
+    rf = CF.find_in_target(ctx, scene.tgt, {}, far)
+    assert np.abs(np.asarray(rf.raw_pts) - truth).max() > 50 if rf.raw_pts is not None else True
+    # one outlier among them is rejected by the fit
+    odd = _neighbour_records(scene, NEIGHBOURS)
+    odd[0] = _neighbour_records(scene, [NEIGHBOURS[0]], shift_px=(160.0, 90.0))[0]
+    ro = CF.find_in_target(ctx, scene.tgt, {}, dict(cfg, neighbour_records=odd))
+    assert ro.status == "found" and np.abs(np.asarray(ro.raw_pts) - truth).max() < 1.5
+    # fewer than three: the free search, as before
+    few = CF.find_in_target(ctx, scene.tgt, {}, dict(cfg, neighbour_records=_neighbour_records(scene, NEIGHBOURS[:2])))
+    assert "free search" in few.message and "neighbours" not in few.extra
+    # a measured shift wins: the neighbours are not used
+    monkeypatch.setattr(DG, "ortho_offset", lambda *a, **k: {"dE": 7.3, "dN": -2.0, "agree_m": 0.1, "score": 0.9,
+                                                              "ok": True, "why": ""})
+    rs = CF.find_in_target(ctx, scene.tgt, {}, cfg)
+    assert "neighbours" not in rs.extra and "searched within 5 m" in rs.message
+
+
+def test_the_worker_places_a_crown_without_image_shift_by_the_others_of_the_run(scene, qapp, monkeypatch):
+    """Several crowns in one run, no image shift anywhere: each is held back,
+    then searched again from where the other crowns of the run were found."""
+    from .. import dsm_geometry as DG
+    monkeypatch.setattr(DG, "ortho_offset", lambda *a, **k: {"ok": False, "why": "test"})
+    n = scene.B.shape[0]
+    centres = [(470, 430), (310, 300), (630, 300), (310, 590), (630, 590)]    # inside the target
+    jobs = [{"group": "c%d" % k, "targets": [{"fp": scene.tgt, "ax": {}}],
+             "rec": {"points": _ring(cx, cy).tolist(), "coord_space": "image", "image_ref_size": {"w": n, "h": n},
+                     "type": "polygon"}} for k, (cx, cy) in enumerate(centres)]
+    from .. import canopy_finder_dialog as D
+    w = D.CanopyFindWorker(scene.src, jobs, {}, {"method": "stackreg", "ortho_shift": True, "search_radius_m": 30.0,
+                                                  "workers": 1, "processes": False})
+    got = []
+    w.result.connect(lambda r, t: got.append((r, t)))
+    w.run()
+    qapp.processEvents()
+    assert len(got) == 5, "each crown reported once"
+    for r, t in got:
+        k = int(t["group"][1:])
+        truth = scene.truth(_ring(*centres[k]))
+        assert r.status == "found" and np.abs(np.asarray(r.raw_pts) - truth).max() < 1.5, (t["group"], r.message)
+        assert "placed by" in r.message and "other crowns" in r.message, r.message
