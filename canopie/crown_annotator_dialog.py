@@ -32,6 +32,9 @@ PROJECT_FILE = "crown_annotator.json"
 
 CONF_NAME = "claude confidence"
 NOTE_KEY = "claude_note"
+CROWN_NOTE_KEY = "claude_crown_note"
+#: the date from which the computed 'dead' holds, on the polygon (exported)
+DEAD_SINCE_KEY = "dead since"
 #: the image list's entry for the raw frames' flight (not a file)
 RAW_KEY = "rawframes://flight"
 
@@ -42,7 +45,10 @@ KIND_LABELS = [(ca.KIND_NUMBER, "Number (slider)"),
 #: words that find a project's existing Annotator property for a built-in field
 #: ("!word": a name containing it is not that field)
 MATCH_WORDS = {"leaf cover": ("leaf", "!age", "!new", "!total", "!young", "!old"), "flower cover": ("flow",), "fruit cover": ("fruit",),
-               "liana cover": ("lian",), "dead": ("dead", "alive", "mortal"),
+               "liana cover": ("lian",), "dead": ("dead", "alive", "mortal", "!days", "!since"),
+               "crown present": ("crown present", "crown_present"),
+               "image quality": ("image quality", "image_quality"),
+               "days dead": ("days dead", "days_dead"),
                "crown status": ("crown status", "crown_status", "status"),
                "gap": ("gap",), "fine twigs": ("twig",),
                "leaf age": ("leaf age", "leaf_age", "leafage", "!new"),
@@ -51,7 +57,8 @@ MATCH_WORDS = {"leaf cover": ("leaf", "!age", "!new", "!total", "!young", "!old"
                "same crown": ("same crown", "same_crown", "same tree", "same_tree")}
 
 #: field keys with no column of their own, kept on the row as they were loaded
-EXTRA_KEYS = ("permanent_values", "nullable", "unit", "since_text", "compute", "flush_field", "age_field")
+EXTRA_KEYS = ("permanent_values", "nullable", "unit", "since_text", "compute", "flush_field", "age_field",
+              "from_field", "dead_field", "no_history", "quality_field", "alone")
 EXTRA_ROLE = QtCore.Qt.UserRole + 1
 
 
@@ -122,6 +129,7 @@ class _Worker(QtCore.QThread):
                 use_previous=self.opts["previous"], match_colours=self.opts["match"],
                 use_reference=self.opts["reference"], use_history=self.opts["history"],
                 keep_dead=self.opts["keep_dead"], wet_months=self.opts.get("wet") or None,
+                ref_at_current=self.opts.get("ref_coarse", True),
                 on_result=lambda j, r, c: self.result.emit(j, r, c),
                 on_log=self.message.emit, should_stop=lambda: self._stop, raw_provider=self.raw_provider)
             self.finished_counts.emit(done, bad)
@@ -304,7 +312,7 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
         extra.addWidget(self.conf_check)
         extra.addWidget(self.conf_name, 1)
         fl.addLayout(extra)
-        self.note_check = QtWidgets.QCheckBox("Save Claude's one-line note on the polygon (property "
+        self.note_check = QtWidgets.QCheckBox("Save what Claude saw (its observations) on the polygon (property "
                                               "'claude_note': exported, not an Annotator slider)")
         self.note_check.setChecked(True)
         fl.addWidget(self.note_check)
@@ -336,6 +344,14 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
             "Without it Claude only sees the image before, so after a tree has died it cannot tell "
             "what the crown was. A third image per call, a bit more cost.")
         ol.addWidget(self.ref_check)
+        self.coarse_check = QtWidgets.QCheckBox(
+            "…and that first image again at the current image's pixel size, when the current one is coarser")
+        self.coarse_check.setChecked(True)
+        self.coarse_check.setToolTip(
+            "A 2 cm reference next to a 15 cm image compares fine twigs with blur. The reference is "
+            "also shown brought to the current pixel size, so like is compared with like (one more "
+            "image per call, only when the current image is coarser).")
+        ol.addWidget(self.coarse_check)
         self.hist_check = QtWidgets.QCheckBox("Tell Claude its earlier answer for this tree")
         self.hist_check.setChecked(True)
         self.hist_check.setToolTip("The previous annotation is given as context (not as the answer).")
@@ -343,8 +359,9 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
         self.dead_check = QtWidgets.QCheckBox("Once a tree is dead, keep it dead on later images (no more calls)")
         self.dead_check.setChecked(True)
         self.dead_check.setToolTip(
-            "Applies to the Yes/no fields marked 'Stays' (dead). Saves cost and stops a dead tree "
-            "from being 'resurrected' by neighbours' foliage inside the outline.")
+            "Applies to the Yes/no fields marked 'Stays' (the computed 'dead': two 'crown present: no' "
+            "answers in a row). Saves cost and stops a dead tree from being 'resurrected' by "
+            "neighbours' foliage inside the outline.")
         ol.addWidget(self.dead_check)
         self.skip_check = QtWidgets.QCheckBox("Skip crowns that already have every ticked field filled")
         self.skip_check.setChecked(True)
@@ -648,7 +665,7 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
         ticks and ranges the user set. Logged, so an edited definition can be
         put back by hand."""
         out, changed, seen = [], [], set()
-        builtins = list(ca.DEFAULT_FIELDS) + [p for p in ca.PRESET_FIELDS if p["name"] == "dead"]
+        builtins = list(ca.DEFAULT_FIELDS)       # (an asked 'dead' becomes the computed one)
         for f in fields:
             f = dict(f)
             name = str(f.get("name", ""))
@@ -677,13 +694,16 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
                     str(f.get("name", "")).lower() == d["name"] for f in out):
                 out.append(dict(d, use=False))
                 added.append(d["name"])
-        # a computed field in use needs the answers it is computed from
-        for f in out:
-            if f.get("use") and f.get("compute"):
-                for src in (f.get("flush_field"), f.get("age_field")):
-                    for g in out:
-                        if src and g.get("name") == src and g["name"] in added:
-                            g["use"] = True
+        # a computed field in use needs the answers it is computed from (and
+        # those theirs: days dead <- dead <- crown present)
+        for _ in range(3):
+            for f in out:
+                if f.get("use") and f.get("compute"):
+                    for src in (f.get("flush_field"), f.get("age_field"), f.get("from_field"),
+                                f.get("dead_field")):
+                        for g in out:
+                            if src and g.get("name") == src and g["name"] in added:
+                                g["use"] = True
         if changed or added:
             msg = []
             if changed:
@@ -718,6 +738,7 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
         self.match_check.setChecked(bool(data.get("match_colours", True)))
         self.prev_check.setChecked(bool(data.get("previous_image", True)))
         self.ref_check.setChecked(bool(data.get("reference_image", True)))
+        self.coarse_check.setChecked(bool(data.get("reference_at_current", True)))
         self.hist_check.setChecked(bool(data.get("history", True)))
         self.dead_check.setChecked(bool(data.get("keep_dead", True)))
         rules = data.get("rules") or {}
@@ -752,6 +773,7 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
                                "fields": fields, "match_colours": self.match_check.isChecked(),
                                "previous_image": self.prev_check.isChecked(),
                                "reference_image": self.ref_check.isChecked(),
+                               "reference_at_current": self.coarse_check.isChecked(),
                                "history": self.hist_check.isChecked(),
                                "keep_dead": self.dead_check.isChecked(),
                                "rules": self._rule_settings()}, fh, indent=2)
@@ -1273,6 +1295,11 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
                 QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
             return
         try:
+            ca.Rubric(used)                 # a computed field without its source, etc.
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, "Fields", str(exc))
+            return
+        try:
             self.pairs, self.conf_pid = self._ensure_properties(used)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Properties", str(exc))
@@ -1336,6 +1363,7 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
     def _options(self):
         return {"previous": self.prev_check.isChecked(), "match": self.match_check.isChecked(),
                 "reference": self.ref_check.isChecked(), "history": self.hist_check.isChecked(),
+                "ref_coarse": self.coarse_check.isChecked(),
                 "keep_dead": self.dead_check.isChecked(),
                 "wet": ca.parse_months(self.wet_edit.text())}
 
@@ -1362,6 +1390,13 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
             return round(v) if step >= 1 else round(v, 2)
         return v
 
+    def _pairs_for(self, job):
+        """The (field, pid) pairs to write for a job: a death confirmed by the
+        next image (``update``) rewrites only the computed fields."""
+        if job.get("update"):
+            return [(f, pid) for f, pid in self.pairs if f.get("compute")]
+        return self.pairs
+
     def _apply(self, job, res, cached):
         """GUI thread: write one crown's answer into its polygon + the store."""
         store = self._store()
@@ -1372,9 +1407,10 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
         if job.get("raw"):
             self._apply_raw(job, res, cached, key, rec)
             return
+        update = bool(job.get("update"))
         writes = [(pid, self._value_for(f, store.property(pid), res.get(f["name"])))
-                  for f, pid in self.pairs if store.property(pid) is not None]
-        if self.conf_pid and store.property(self.conf_pid) is not None:
+                  for f, pid in self._pairs_for(job) if store.property(pid) is not None]
+        if self.conf_pid and store.property(self.conf_pid) is not None and not update:
             c = res.get("confidence")
             writes.append((self.conf_pid, None if c is None else round(c * 100.0)))
         for pid, v in writes:
@@ -1383,10 +1419,16 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
                 store.write_record(group, key, rec, pid)
             except Exception as exc:
                 self._log("%s: %s" % (group, exc))
-        if self.note_check.isChecked() and res.get("note"):
-            props = dict(rec.get("properties") or {})
+        props = dict(rec.get("properties") or {})
+        if self.note_check.isChecked() and res.get("note") and not update:
             props[NOTE_KEY] = res["note"]
-            rec["properties"] = props
+        if self.note_check.isChecked() and res.get("crown note") and not update:
+            props[CROWN_NOTE_KEY] = res["crown note"]       # what the 'crown present' call saw
+        if res.get("dead since"):
+            props[DEAD_SINCE_KEY] = res["dead since"]
+        elif not update:
+            props.pop(DEAD_SINCE_KEY, None)
+        rec["properties"] = props
         fn = getattr(self.pt, "_mark_polygon_dirty", None)
         if fn is not None:
             try:
@@ -1394,6 +1436,10 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
             except Exception:
                 logging.debug("mark dirty failed", exc_info=True)
         self._touched.add((group, key))
+        if update:
+            self._log("%s / %s: dead from this image (confirmed by the next one)" % (
+                group, os.path.splitext(os.path.basename(str(job["filepath"])))[0][:28]))
+            return
         self._applied += 1
         self.progress.setValue(self._applied)
         shown = ", ".join("%s %s" % (f["name"], res.get(f["name"])) for f, _ in self.pairs[:3])
@@ -1406,14 +1452,16 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
         the crown's orthomosaic polygon (the frames are outside the project)."""
         d = job["date"]
         props = dict(rec.get("properties") or {})
-        for f, _pid in self.pairs:
+        if res.get("dead since"):
+            props["%s@%s" % (DEAD_SINCE_KEY, d)] = res["dead since"]
+        for f, _pid in self._pairs_for(job):
             v = res.get(f["name"])
             if f["kind"] == ca.KIND_BOOL and v is not None and f.get("choices"):
                 v = f["choices"][1] if v else f["choices"][0]
             props["%s@%s" % (f["name"], d)] = v
-        if self.conf_pid and res.get("confidence") is not None:
+        if self.conf_pid and res.get("confidence") is not None and not job.get("update"):
             props["confidence@%s" % d] = round(res["confidence"] * 100.0)
-        if self.note_check.isChecked() and res.get("note"):
+        if self.note_check.isChecked() and res.get("note") and not job.get("update"):
             props["%s@%s" % (NOTE_KEY, d)] = res["note"]
         rec["properties"] = props
         fn = getattr(self.pt, "_mark_polygon_dirty", None)
@@ -1423,6 +1471,8 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
             except Exception:
                 logging.debug("mark dirty failed", exc_info=True)
         self._touched.add((job["group"], key))
+        if job.get("update"):
+            return
         self._applied += 1
         self.progress.setValue(self._applied)
         shown = ", ".join("%s %s" % (f["name"], res.get(f["name"])) for f, _ in self.pairs[:3])

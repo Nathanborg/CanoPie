@@ -43,8 +43,10 @@ def test_the_new_default_fields_and_their_schema():
     names = [f["name"] for f in ca.DEFAULT_FIELDS]
     for n in ("crown status", "gap", "fine twigs", "new flush", "new leaf age", "leaf age", "same crown"):
         assert n in names
-    assert "dead" not in names and "dead" in [f["name"] for f in ca.PRESET_FIELDS]
-    assert (ca.RUBRIC_VERSION, ca.DEFAULTS_VERSION) == (10, 7)
+    # death is computed from 'crown present'; the asked 'dead' preset is gone
+    assert names[:4] == ["image quality", "crown present", "dead", "days dead"]
+    assert "dead" not in [f["name"] for f in ca.PRESET_FIELDS]
+    assert (ca.RUBRIC_VERSION, ca.DEFAULTS_VERSION) == (11, 8)
     st = next(f for f in ca.DEFAULT_FIELDS if f["name"] == "crown status")
     assert "DEEP SHADOW is evidence" in st["description"]
     assert "A bare crown with intact fine twigs is NOT dead." in st["description"]
@@ -64,9 +66,29 @@ def test_the_new_default_fields_and_their_schema():
     assert {"crown_status", "gap", "fine_twigs", "new_flush", "new_leaf_age", "same_crown"} <= set(req)
     la = _field(r, "leaf age")
     assert la["compute"] == "days_since_flush" and la["nullable"] and not la["remind_last"] and not la["share"]
-    assert [f["name"] for f in r.computed_fields()] == ["leaf age"]
+    assert [f["name"] for f in r.computed_fields()] == ["dead", "days dead", "leaf age"]
     assert r.remind_fields() == []
-    assert [f["name"] for f in r.permanent_fields()] == ["crown status"]
+    # only the computed death is final by default: one 'gone' is not
+    assert [f["name"] for f in r.permanent_fields()] == ["dead"]
+    # 'crown present' is asked alone, in a second short call (reference + current only)
+    assert "crown_present" not in props and [f["name"] for f in r.focus.fields] == ["crown present"]
+    fprops = r.focus.tool_schema()["input_schema"]["properties"]
+    assert list(fprops) == ["observations", "crown_present", "confidence"]
+    assert fprops["crown_present"]["enum"] == ca.CROWN_PRESENT == ["yes", "partly", "no", "cannot tell"]
+    assert r.focus.tool_schema()["name"] == "record_crown" and "is it still there?" in r.focus.system_prompt()
+    assert r.clean({"crown_status": "leafy"})["crown present"] is None       # filled by the second call
+    assert props["image_quality"]["enum"] == ca.IMAGE_QUALITY == ["good", "poor", "unusable"]
+    assert "dead" not in props and "days_dead" not in props
+    # what the model saw is written first, and there is no note after the answers
+    assert list(props)[0] == "observations" and "note" not in props
+    assert "Write `observations` FIRST" in r.system_prompt()
+    assert r.clean({"observations": "One dome, as on the reference."})["note"] == "One dome, as on the reference."
+    old = ca.Rubric(observe=False).tool_schema()["input_schema"]["properties"]
+    assert "observations" not in old and list(old)[-1] == "note"
+    with pytest.raises(ValueError):          # a computed field without its source
+        ca.Rubric([f for f in ca.DEFAULT_FIELDS if f["name"] != "crown present"])
+    with pytest.raises(ValueError):          # a computation on the wrong kind of field
+        ca.normalise_field({"name": "x", "kind": ca.KIND_NUMBER, "compute": "crown_lost"})
     with pytest.raises(ValueError):
         ca.normalise_field({"name": "x", "kind": ca.KIND_NUMBER, "compute": "nonsense"})
 
@@ -79,8 +101,10 @@ def test_an_empty_number_is_kept_empty():
     assert r.clean({"new_leaf_age": 300})["new leaf age"] == 120.0           # clamped to the range
     assert "leaf age 45" not in r.describe({"leaf age": 45.0, "leaf cover": 80.0})  # computed: not shown
     assert "new leaf age 12 days" in r.describe({"new leaf age": 12.0})
-    carried = r.carry_forward({"crown status": "gone", "leaf age": 40.0, "leaf cover": 0.0})
-    assert carried["leaf age"] is None and carried["leaf cover"] == 0.0
+    assert r.carry_forward({"crown status": "gone", "leaf age": 40.0}) is None   # one 'gone' is not final
+    carried = r.carry_forward({"dead": True, "crown status": "gone", "leaf age": 40.0, "leaf cover": 0.0})
+    assert carried["leaf age"] is None and carried["leaf cover"] == 0.0 and carried["dead"] is True
+    assert carried["days dead"] is None                                     # filled by derive()
 
 
 # ── leaf age, computed from the flushes ──────────────────────────────────
@@ -141,6 +165,8 @@ def test_annotate_jobs_hands_back_the_computed_leaf_age(tmp_path, monkeypatch):
     calls = []
 
     def fake(client, jpg, ctx, model, cache_dir, rubric=None, history=None, current_date="", stats=None):
+        if rubric.focused:                                                  # the 'crown present' call
+            return {"crown present": "yes", "confidence": 0.8, "note": ""}, False
         calls.append(history)
         i = len(calls) - 1
         return {"crown status": status[i], "leaf cover": 10.0 if i == 1 else 80.0, "new flush": flush[i],
@@ -227,8 +253,11 @@ def test_a_final_crown_status_is_carried_forward(tmp_path, monkeypatch):
         return {"crown status": status[current_date], "gap": True, "leaf age": None,
                 "confidence": 0.9, "note": ""}, False
     monkeypatch.setattr(ca, "annotate_crown", fake)
+    st = next(f for f in ca.DEFAULT_FIELDS if f["name"] == "crown status")
+    assert not ca.normalise_field(st)["permanent"]               # off by default since 2026-11-29
+    final = dict(st, permanent=True)
     got = []
-    done, bad = ca.annotate_jobs(_jobs(paths), None, ca.Rubric(), match_colours=False,
+    done, bad = ca.annotate_jobs(_jobs(paths), None, ca.Rubric([final]), match_colours=False,
                                  wet_months=set(range(5, 13)), on_result=lambda j, r, c: got.append((j, r, c)))
     assert (done, bad) == (4, 0)
     assert calls == ["2021-01-10", "2021-03-01", "2021-06-01"]              # 09-01: carried
@@ -237,19 +266,19 @@ def test_a_final_crown_status_is_carried_forward(tmp_path, monkeypatch):
     assert j["stats"]["carried"] and j["stats"]["input_tokens"] == 0
     # without the wet-season rule the dry-season 'gone' is final at once
     calls.clear()
-    ca.annotate_jobs(_jobs(paths), None, ca.Rubric(), match_colours=False)
+    ca.annotate_jobs(_jobs(paths), None, ca.Rubric([final]), match_colours=False)
     assert calls == ["2021-01-10", "2021-03-01"]
     # switched off, or not one of the categories: nothing is final
-    st = next(f for f in ca.DEFAULT_FIELDS if f["name"] == "crown status")
     off = ca.normalise_field(dict(st, permanent=False))
     assert off["permanent_values"] == ["dead snag", "gone"] and not off["permanent"]
-    odd = ca.normalise_field(dict(st, permanent_values=["gone", "not a class"]))
+    odd = ca.normalise_field(dict(final, permanent_values=["gone", "not a class"]))
     assert odd["permanent_values"] == ["gone"] and odd["permanent"]
     calls.clear()
     ca.annotate_jobs(_jobs(paths), None, ca.Rubric([off]), match_colours=False)
     assert len(calls) == 4
-    # the 'dead' preset still works as before
-    r = ca.Rubric([dict(ca.PRESET_FIELDS[0])])
+    # an asked yes/no 'dead' still works as before
+    r = ca.Rubric([{"name": "dead", "kind": ca.KIND_BOOL, "choices": ["alive", "dead"], "use": True,
+             "permanent": True, "description": "Yes if the tracked tree is dead (asked, as before 2026-11-29)."}])
     assert r.carry_forward({"dead": True})["dead"] is True and r.carry_forward({"dead": False}) is None
 
 
@@ -317,7 +346,8 @@ def test_annotate_jobs_hands_back_the_real_calls_stats(tmp_path):
     got = []
     ca.annotate_jobs(_jobs(paths), _FakeSession(), ca.Rubric(), match_colours=False,
                      cache_dir=str(tmp_path / "cache"), on_result=lambda j, r, c: got.append(j["stats"]))
-    assert [s["input_tokens"] for s in got] == [2100, 2100]
+    # the second date also asks 'crown present' alone (the first has no reference yet): two calls
+    assert [s["input_tokens"] for s in got] == [2100, 4200]
     assert all(s["from_cache"] is False and s["seconds"] >= 0 for s in got)
 
 
@@ -344,7 +374,9 @@ def test_the_dialog_saves_the_remind_option_and_upgrades_old_settings(synthetic_
         assert fields["leaf age"]["compute"] == "days_since_flush" and not fields["leaf cover"]["remind_last"]
         assert fields["leaf age"]["nullable"] and fields["leaf age"]["unit"] == "days"
         assert fields["new flush"]["use"] and fields["new leaf age"]["nullable"]
-        assert fields["crown status"]["permanent"] and fields["crown status"]["permanent_values"] == ["dead snag", "gone"]
+        assert not fields["crown status"]["permanent"] and fields["crown status"]["permanent_values"] == ["dead snag", "gone"]
+        assert fields["dead"]["compute"] == "crown_lost" and fields["dead"]["permanent"]
+        assert fields["crown present"]["no_history"] and fields["days dead"]["dead_field"] == "dead"
         row = next(r for r in range(dlg.table.rowCount()) if dlg.table.item(r, 1).text() == "leaf cover")
         st_row = next(r for r in range(dlg.table.rowCount()) if dlg.table.item(r, 1).text() == "crown status")
         assert dlg.table.item(st_row, 5).flags() & QtCore.Qt.ItemIsUserCheckable   # 'Stays' for categories
@@ -363,13 +395,16 @@ def test_the_dialog_saves_the_remind_option_and_upgrades_old_settings(synthetic_
         assert again["leaf cover"]["remind_last"] and again["leaf age"]["nullable"]
     finally:
         dlg.close()
-    # a file saved before these fields: they are offered, not ticked; 'dead' keeps working
-    old = [dict(f) for f in ca.DEFAULT_FIELDS if f["name"] == "leaf cover"] + [dict(ca.PRESET_FIELDS[0])]
+    # a file saved before these fields: they are offered, not ticked; an asked
+    # 'dead' becomes the computed one, and 'crown present' is ticked with it
+    old = [dict(f) for f in ca.DEFAULT_FIELDS if f["name"] == "leaf cover"] + [{"name": "dead", "kind": ca.KIND_BOOL, "choices": ["alive", "dead"], "use": True,
+             "permanent": True, "description": "Yes if the tracked tree is dead (asked, as before 2026-11-29)."}]
     json.dump({"version": 2, "defaults_version": 4, "fields": old}, open(pf, "w", encoding="utf-8"))
     dlg = CAD.CrownAnnotateDialog(synthetic_project)
     try:
         up = {f["name"]: f for f in dlg._fields()}
-        assert up["dead"]["use"] and up["dead"]["permanent"]
+        assert up["dead"]["use"] and up["dead"]["permanent"] and up["dead"]["compute"] == "crown_lost"
+        assert up["crown present"]["use"] and not up["days dead"]["use"]
         for n in ("crown status", "gap", "fine twigs", "leaf age", "same crown", "new flush"):
             assert n in up and not up[n]["use"]
         assert up["leaf age"]["compute"] and up["crown status"]["permanent_values"]
@@ -532,5 +567,207 @@ def test_a_yes_no_written_in_words_is_read():
     assert out["same crown"] is True and out["gap"] is False and out["fine twigs"] is True
     assert out["new flush"] is False
     assert r.clean({"same_crown": "maybe"})["same crown"] is None
-    dead = ca.Rubric([dict(ca.PRESET_FIELDS[0])])
+    dead = ca.Rubric([{"name": "dead", "kind": ca.KIND_BOOL, "choices": ["alive", "dead"], "description": "x"}])
     assert dead.clean({"dead": "dead"})["dead"] is True and dead.clean({"dead": "alive"})["dead"] is False
+
+
+# ── death computed from 'crown present' (BCI orthomosaics, 2026-11-29) ───
+def _deaths(rubric, answers):
+    """[(date, crown present)] -> [(dead, days dead, dead since)] and the
+    images a later one confirmed (the backfill), as annotate_jobs runs them."""
+    st, out, back = {}, [], []
+    for i, (d, v) in enumerate(answers):
+        res = {"crown present": v}
+        rubric.derive(res, st, ca.parse_date(d))
+        if rubric.take_backfill(st):
+            back.append(i - 1)
+        out.append((res["dead"], res["days dead"], res.get("dead since")))
+    return out, back
+
+
+def test_a_tree_is_dead_from_the_first_of_two_missing_crowns():
+    r = ca.Rubric()
+    got, back = _deaths(r, [("2017-01-10", "yes"), ("2018-03-01", "no"), ("2018-10-26", "no"),
+                            ("2019-11-28", "yes"), ("2021-05-26", "partly")])
+    assert got == [(False, None, None), (False, None, None), (True, 239.0, "2018-03-01"),
+                   (True, 637.0, "2018-03-01"), (True, 1182.0, "2018-03-01")]      # regrowth does not revive it
+    assert back == [1]                                                          # 2018-03-01 marked afterwards
+    # one 'no' alone, or a run broken by another answer: alive
+    got, back = _deaths(r, [("2017-01-10", "no"), ("2017-07-01", "cannot tell"), ("2018-01-10", "no"),
+                            ("2018-07-01", "yes"), ("2019-03-01", "no")])
+    assert [g[0] for g in got] == [False, False, False, False, False] and back == []
+    # no answer: unknown, and the run is broken
+    got, _ = _deaths(r, [("2017-01-10", "no"), ("2017-07-01", None), ("2018-01-10", "no")])
+    assert [g[0] for g in got] == [False, None, False]
+    # the leaf age stops on a dead crown
+    st = {}
+    for d, v in [("2019-01-10", "no"), ("2019-03-01", "no")]:
+        res = {"crown present": v, "crown status": "leafy", "leaf cover": 80.0, "new flush": True,
+               "new leaf age": 10.0}
+        r.derive(res, st, ca.parse_date(d))
+    assert res["dead"] is True and res["leaf age"] is None
+
+
+def test_the_death_is_dated_from_the_first_no_of_the_doubtful_run():
+    """'no' and 'partly' alternating on a standing snag, then two 'no': dead
+    from the first 'no' of that run, and every image of it marked."""
+    r = ca.Rubric()
+    dates = ["2017-01-10", "2018-03-01", "2018-10-26", "2019-03-01", "2019-11-28", "2020-07-15"]
+    st, back = {}, []
+    for i, (d, v) in enumerate(zip(dates, ["yes", "no", "partly", "cannot tell", "no", "no"])):
+        res = {"crown present": v}
+        r.derive(res, st, ca.parse_date(d), i)
+        back += r.take_backfill(st)
+    assert res["dead"] is True and res["dead since"] == "2018-03-01" and res["days dead"] == 867.0
+    assert [u["_ref"] for u in back] == [1, 2, 3, 4]
+    assert [u["days dead"] for u in back] == [0.0, 239.0, 365.0, 637.0]
+    # a 'yes' ends the run: dated from the 'no' after it
+    st, back = {}, []
+    for i, (d, v) in enumerate(zip(dates, ["no", "yes", "partly", "no", "no", "yes"])):
+        res = {"crown present": v}
+        r.derive(res, st, ca.parse_date(d), i)
+        back += r.take_backfill(st)
+    assert res["dead since"] == "2019-03-01" and [u["_ref"] for u in back] == [3]
+    # 'partly' alone never makes a tree dead
+    st = {}
+    for i, d in enumerate(dates):
+        res = {"crown present": "partly"}
+        r.derive(res, st, ca.parse_date(d), i)
+    assert res["dead"] is False
+
+
+def test_an_unusable_image_is_skipped_by_the_death_rule(tmp_path, monkeypatch):
+    """A smeared or cloudy image between two missing crowns neither breaks
+    the run nor counts in it, and the death goes back to the right image."""
+    r = ca.Rubric()
+    st, dead = {}, []
+    for i, (d, q, v) in enumerate([("2018-01-10", "good", "yes"), ("2018-03-01", "poor", "no"),
+                                   ("2018-07-01", "unusable", "cannot tell"), ("2018-10-26", "good", "no")]):
+        res = {"image quality": q, "crown present": v}
+        r.derive(res, st, ca.parse_date(d), i)
+        dead.append(res["dead"])
+        if i == 3:
+            upd = r.take_backfill(st)
+    assert dead == [False, False, None, True] and [u["_ref"] for u in upd] == [1]
+    assert upd[0]["dead since"] == "2018-03-01"
+    # one 'no' then an unusable image: still not dead
+    st = {}
+    for i, (q, v) in enumerate([("good", "no"), ("unusable", "no")]):
+        res = {"image quality": q, "crown present": v}
+        r.derive(res, st, (2019, i + 1, 1), i)
+    assert res["dead"] is None and not r.take_backfill(st)
+    # through annotate_jobs: the update goes to the 2018-03-01 polygon, not the unusable one
+    paths = _mosaics(tmp_path, ["2018-01-10", "2018-03-01", "2018-07-01", "2018-10-26"])
+    ans = {"2018-01-10": ("good", "yes"), "2018-03-01": ("poor", "no"), "2018-07-01": ("unusable", "cannot tell"),
+           "2018-10-26": ("good", "no")}
+
+    def fake(client, jpg, ctx, model, cache_dir, rubric=None, history=None, current_date="", stats=None):
+        q, v = ans[current_date]
+        return {"image quality": q, "crown present": v, "confidence": 0.8, "note": ""}, False
+    monkeypatch.setattr(ca, "annotate_crown", fake)
+    got = []
+    ca.annotate_jobs(_jobs(paths), None, r, match_colours=False, on_result=lambda j, res, c: got.append((j, res)))
+    upd = [j["filepath"] for j, res in got if j.get("update")]
+    assert upd == [paths[1]] and "_ref" not in got[-1][1]
+
+
+def test_annotate_jobs_marks_the_first_missing_image_and_stops_calling(tmp_path, monkeypatch):
+    paths = _mosaics(tmp_path, ["2017-01-10", "2018-03-01", "2018-10-26", "2019-11-28", "2021-05-26"])
+    present = {"2017-01-10": "yes", "2018-03-01": "no", "2018-10-26": "no", "2019-11-28": "yes"}
+    calls = []
+
+    def fake(client, jpg, ctx, model, cache_dir, rubric=None, history=None, current_date="", stats=None):
+        if rubric.focused:
+            assert history is None and [lab for lab, _ in ctx][0].startswith("REFERENCE")
+            return {"crown present": present[current_date], "confidence": 0.8, "note": "a hole"}, False
+        calls.append((current_date, history))
+        return {"crown present": None, "crown status": "leafy", "confidence": 0.8,
+                "note": "seen"}, False
+    monkeypatch.setattr(ca, "annotate_crown", fake)
+    got = []
+    done, bad = ca.annotate_jobs(_jobs(paths), None, ca.Rubric(), match_colours=False,
+                                 on_result=lambda j, r, c: got.append((j, r)))
+    assert (done, bad) == (5, 0)
+    # once dead on two images, no more calls (the 'dead' answer stays)
+    assert [c[0] for c in calls] == ["2017-01-10", "2018-03-01", "2018-10-26"]
+    # the earlier answer shown to the model leaves 'crown present' out: judged afresh
+    assert "crown present" not in (calls[2][1] or "") and "crown status: leafy" in calls[2][1]
+    upd = [(j["filepath"], r) for j, r in got if j.get("update")]
+    assert len(upd) == 1 and upd[0][0] == paths[1]
+    assert upd[0][1]["dead"] is True and upd[0][1]["days dead"] == 0.0 and upd[0][1]["dead since"] == "2018-03-01"
+    final = [r for j, r in got if not j.get("update")]
+    assert [r["dead"] for r in final] == [False, False, True, True, True]
+    assert final[-1]["days dead"] == 1182.0 and final[-1]["dead since"] == "2018-03-01"
+    assert "carried forward" in final[-1]["note"]
+    # with wet months set, the computed death needs no wet-season image to be final
+    calls.clear()
+    ca.annotate_jobs(_jobs(paths), None, ca.Rubric(), match_colours=False, wet_months={7, 8, 9})
+    assert len(calls) == 3
+
+
+def test_small_crops_are_enlarged_and_the_reference_is_shown_at_the_current_pixel_size(tmp_path, monkeypatch):
+    import cv2
+    rng = np.random.default_rng(5)
+    big = str(tmp_path / "mosaic_2014_10_02.png")
+    small = str(tmp_path / "mosaic_2018_10_26.png")
+    cv2.imwrite(big, rng.integers(0, 255, (800, 800, 3), dtype=np.uint8))       # the sharp reference
+    cv2.imwrite(small, rng.integers(0, 255, (100, 100, 3), dtype=np.uint8))     # 8x coarser
+    seen = []
+
+    def shape(j):
+        return cv2.imdecode(np.frombuffer(j, np.uint8), cv2.IMREAD_COLOR).shape
+
+    def fake(client, jpg, ctx, model, cache_dir, rubric=None, history=None, current_date="", stats=None):
+        seen.append((shape(jpg), [(lab, shape(j)) for lab, j in ctx]))
+        return {"crown present": "yes", "confidence": 0.8, "note": ""}, False
+    monkeypatch.setattr(ca, "annotate_crown", fake)
+    box = [[200.0, 200.0], [600.0, 200.0], [600.0, 600.0], [200.0, 600.0]]
+    jobs = [{"group": "t", "filepath": big, "points": box, "ref_size": {"w": 800, "h": 800},
+             "order": 0, "annotate": False},
+            {"group": "t", "filepath": small, "points": box, "ref_size": {"w": 800, "h": 800},
+             "order": 1, "annotate": True}]
+    ca.annotate_jobs(jobs, None, ca.Rubric(), match_colours=False)
+    cur, ctx = seen[0]
+    assert max(cur[:2]) >= ca.MIN_SIDE                                          # 100 px, enlarged
+    labels = [lab for lab, _ in ctx]
+    assert labels[0].startswith("REFERENCE") and labels[1] == ca.REF_COARSE_LABEL
+    assert max(ctx[1][1][:2]) >= ca.MIN_SIDE
+    # the 50 % pad: the 400 px crown with 200 px on each side, the whole picture
+    assert ctx[0][1][:2] == (800, 800)
+    seen.clear()
+    ca.annotate_jobs(jobs, None, ca.Rubric(), match_colours=False, ref_at_current=False)
+    assert [lab for lab, _ in seen[0][1]] == labels[:1]
+    # the same pixel size: no second reference
+    seen.clear()
+    ca.annotate_jobs([dict(jobs[0]), dict(jobs[0], order=1, annotate=True)], None,
+                     ca.Rubric(), match_colours=False)
+    assert ca.REF_COARSE_LABEL not in [lab for lab, _ in seen[0][1]]
+
+
+def test_the_dialog_writes_the_backfilled_death_and_dead_since(synthetic_project, tmp_path, monkeypatch):
+    from .. import annotator as annot
+    from .. import crown_annotator_dialog as CAD
+    monkeypatch.setattr(CAD.CrownAnnotateDialog, "_project_file", lambda self: str(tmp_path / CAD.PROJECT_FILE))
+    pt = synthetic_project
+    g, fm = next((grp, fm) for grp, fm in pt.all_polygons.items() if fm)
+    fp = next(iter(fm))
+    dlg = CAD.CrownAnnotateDialog(pt)
+    try:
+        used = [f for f in dlg._fields() if f["use"]]
+        dlg.pairs, dlg.conf_pid = dlg._ensure_properties(used)
+        dlg._applied, dlg._touched = 0, set()
+        job = {"group": g, "key": fp, "filepath": fp}
+        dlg._apply(job, {"crown present": "no", "dead": False, "crown status": "leafy",
+                         "confidence": 0.7, "note": "a hole"}, False)
+        store = dlg._store()
+        pid = {f["name"]: p for f, p in dlg.pairs}
+        key, rec = annot.find_record(pt.all_polygons, g, fp)
+        assert store.get_value(g, key, pid["dead"]) == "alive" and "dead since" not in rec["properties"]
+        dlg._apply(dict(job, update=True), {"crown present": "no", "dead": True, "days dead": 0.0,
+                                            "dead since": "2018-03-01", "crown status": None, "note": "x"}, False)
+        assert store.get_value(g, key, pid["dead"]) == "dead" and store.get_value(g, key, pid["days dead"]) == 0
+        assert store.get_value(g, key, pid["crown status"]) == "leafy"          # only the computed fields
+        assert rec["properties"]["dead since"] == "2018-03-01" and rec["properties"][CAD.NOTE_KEY] == "a hole"
+        assert dlg._applied == 1                                               # an update is not counted
+    finally:
+        dlg.close()

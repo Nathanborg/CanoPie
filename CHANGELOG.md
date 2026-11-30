@@ -2,6 +2,37 @@
 
 All notable changes to CanoPie. Versions follow `pyproject.toml`.
 
+## Unreleased
+
+### Changed
+- **Crown annotator: death is computed, not asked.** A new built-in question, *crown present* (is
+  the reference crown itself still in the outline: yes / partly / no / cannot tell), asked in a
+  short call of its own with only the first image and the current one, and two computed fields:
+  *dead*, confirmed by two images in a row on which the crown is not there and dated from the first
+  'no' of the doubtful run (no / partly / cannot tell) that leads to them (those earlier images are
+  marked once the death is confirmed), and *days dead*, counted from it; the date is saved on the
+  polygon as `dead since`. A dead tree stays dead and is not sent again. On 55 crowns of Barro
+  Colorado followed over 31 orthomosaics (2014-2025) this found 7 of the 8 trees that died, with no
+  false alarm and a median date error of 266 days; the eighth died after the last wet-season image.
+  Asking for a crown status per date had found 6-7 with 1-2 false alarms, and the same question
+  inside the full call found 5 (it answered 'partly' for years). The second call adds about 40 % to
+  the cost (US$1.63 against US$1.19 for 55 crowns × 31 dates with Haiku). *crown status* no longer
+  ends a series by itself ("Stays" off), and the asked *dead* preset is replaced by the computed one
+  (a saved project's *dead* field is upgraded).
+- **Crown annotator: image quality.** A new built-in question flags the current image as good,
+  poor or unusable (smeared orthomosaic pixels, a seamline or cloud over the crown, missing data,
+  pixels too coarse to see the crown), so bad images can be filtered in the Annotator; the death
+  rule skips unusable images instead of letting them break or confirm a death. On the Barro
+  Colorado series 'poor' fell on 80-96 % of crowns of the whole-island orthomosaics (7-15 cm) and
+  of the 18 March 2023 mosaic, and on 20-45 % of most 50 ha ones; 'unusable' was rare (8 of about
+  1,400 answers), so it is a filter for poor products more than for single bad crowns.
+- **Crown annotator: observations first.** Claude now writes what it sees in the outline before it
+  answers (the tool's first field, saved as `claude_note`), instead of a note after the answers,
+  which its answers sometimes contradicted.
+- **Crown annotator: pictures.** Crops carry 50 % context around the crown (was 25 %), crops under
+  512 px are enlarged, and when the current image is coarser the first image is also shown at the
+  current pixel size, so like is compared with like (a tick in the dialog).
+
 ## 1.3.0 - 2026-11-28
 
 ### Added
