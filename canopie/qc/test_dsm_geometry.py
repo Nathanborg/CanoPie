@@ -1628,13 +1628,15 @@ def _flight_reset():
     DG._FLIGHT_IDX.clear()
 
 
-def _flight_of(dsm_scene, tmp_path, monkeypatch, frames, bad, wrong=None):
+def _flight_of(dsm_scene, tmp_path, monkeypatch, frames, bad, wrong=None, sr=None):
     """Copies of the scene's frame with other GPS errors, as one flight: {name:
     path}. The ones named in `bad` will not align on the mosaic (their picture
     is made and kept all the same, as for a real failure). The ones in `wrong`
     ({name: (dE, dN, score)}) align, the engines agreeing, that far from their
     true place and with that score -- a second maximum on a mosaic of another
-    year."""
+    year. The ones in `sr` ({name: (dE, dN)}, all in `bad`) keep StackReg's own
+    answer that far from their true place, as _align_on keeps it when the two
+    engines disagree."""
     import shutil
     from .. import canopy_finder_meta as M
     d = tmp_path / "flight"
@@ -1654,8 +1656,11 @@ def _flight_of(dsm_scene, tmp_path, monkeypatch, frames, bad, wrong=None):
     def fc(fp, ortho, dsm_, cfg=None):
         res = real(fp, ortho, dsm_, cfg)
         name = os.path.basename(str(fp))
-        if name in bad:
+        if name in bad and "StackReg alone" not in str(res.get("source") or ""):
+            true_ = dict(res)
             res = dict(res, ok=False, why="StackReg and the exhaustive search disagree by 58.5 m")
+            if name in (sr or {}) and true_.get("ok"):
+                res["sr"] = {"dE": true_["dE"] + sr[name][0], "dN": true_["dN"] + sr[name][1], "score": 0.12}
             with DG._FC_LOCK:
                 DG._FC_CACHE[DG._fc_key(fp, ortho, dsm_, cfg or {})] = dict(res)
         elif name in (wrong or {}) and res.get("ok") and not res.get("moved_for_the_test"):
@@ -2001,6 +2006,97 @@ def test_the_search_worker_searches_a_crown_again_in_a_frame_its_flight_placed_e
         out, msgs = run(flight_check=False)
         assert len(out) == 5 and not any(t.get("replaces") for _r, t in out)
         assert not any(m.startswith("checking") for m in msgs)
+    finally:
+        _flight_reset()
+
+
+SR = {"P0000002.jpg": (0.6, -0.4), "P0000004.jpg": (22.0, 9.0)}
+
+
+def test_a_frame_whose_engines_disagree_is_aligned_by_stackreg_when_its_flight_agrees(dsm_scene, tmp_path,
+                                                                                       monkeypatch):
+    """Where the canopy changed between the mosaic and the flight, StackReg and
+    the exhaustive search disagree and the frame did not align -- although
+    StackReg is right about half the time (BCI run 2). StackReg's answer is
+    kept, and the frame's own flight is the second opinion: P0000002, StackReg
+    0.7 m from where its flight puts it, is aligned by StackReg; P0000004,
+    StackReg 24 m off, stays unaligned. No frame is read for it."""
+    f = _flight_of(dsm_scene, tmp_path, monkeypatch, FLIGHT, bad=set(SR), sr=SR)
+    dsm = DG.open_dsm(dsm_scene.dsm)
+    made = []
+    real = DG.overlay_on
+
+    def counting(ortho_geo, frame_fp, *a, **k):
+        made.append(os.path.basename(str(frame_fp)))
+        return real(ortho_geo, frame_fp, *a, **k)
+    monkeypatch.setattr(DG, "overlay_on", counting)
+    try:
+        own = {n: DG.frame_correction(p, dsm_scene.ortho, dsm, {}) for n, p in f.items()}
+        assert [n for n, v in own.items() if not v["ok"]] == sorted(SR)
+        assert own["P0000002.jpg"]["sr"]["dE"] == pytest.approx(own["P0000002.jpg"]["dE"] + 0.6)
+        del made[:]
+        said = []
+        got = DG.flight_confirm_frames([f[n] for n in SR] + [f["P0000001.jpg"]], dsm_scene.ortho, dsm, {},
+                                       workers=2, progress=said.append)
+        assert made == []                                       # the pictures the alignments kept
+        st = {os.path.basename(k): v["state"] for k, v in got.items()}
+        assert st == {"P0000002.jpg": "confirmed", "P0000004.jpg": "not confirmed", "P0000001.jpg": "unchecked"}, got
+        assert got[f["P0000002.jpg"]]["apart_m"] < 1.5 and got[f["P0000004.jpg"]]["apart_m"] > 15.0
+        assert said == ["checking StackReg on 2 frame(s) against their own flight"]
+        fc = DG.frame_correction(f["P0000002.jpg"], dsm_scene.ortho, dsm, {})
+        assert fc["ok"] and fc["dE"] == pytest.approx(own["P0000002.jpg"]["sr"]["dE"])
+        assert "StackReg alone" in fc["source"]
+        _c, note = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True}, f["P0000002.jpg"], dsm_scene.ortho)
+        assert note.startswith("frame aligned on the mosaic") and "StackReg alone" in note
+        assert not DG.frame_correction(f["P0000004.jpg"], dsm_scene.ortho, dsm, {})["ok"]
+        # and not placed by its flight either: the flight was only a second opinion
+        _c, note4 = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True}, f["P0000004.jpg"], dsm_scene.ortho)
+        assert note4.startswith("frame not aligned"), note4
+        # switched off: nothing is checked
+        got = DG.flight_confirm_frames([f["P0000004.jpg"]], dsm_scene.ortho, dsm, {"frame_align_sr_flight": False})
+        assert got[f["P0000004.jpg"]]["state"] == "unchecked"
+    finally:
+        _flight_reset()
+
+
+def test_the_search_worker_aligns_a_frame_by_stackreg_its_flight_confirms(dsm_scene, tmp_path, monkeypatch, qapp):
+    """Find canopy's own worker: a crown whose other frames aligned, and one
+    frame where the two engines disagreed. That frame is held back, StackReg's
+    answer is confirmed by its flight, and the crown is searched in it again:
+    it comes out aligned and on the crown. Switched off, it stays unaligned."""
+    from .. import canopy_finder_dialog as D
+    sr = {"P0000002.jpg": (0.5, -0.3)}
+    f = _flight_of(dsm_scene, tmp_path, monkeypatch, FLIGHT, bad=set(sr), sr=sr)
+    gsd_top = (AGL - (Z_TOP - Z_GROUND)) / F_PX
+    truth = dsm_scene.truth_raw()
+    jobs = [{"group": "crown", "rec": dsm_scene.rec,
+             "targets": [{"fp": p, "ax": {}, "root": "flight", "project": None, "external": True}
+                         for p in f.values()]}]
+
+    def run(**more):
+        _flight_reset()
+        w = D.CanopyFindWorker(dsm_scene.ortho, jobs, {},
+                               dict({"dsm": dsm_scene.dsm, "frame_align": True, "workers": 2, "processes": False},
+                                    **more))
+        out, msgs = [], []
+        w.result.connect(lambda r, t: out.append((r, t)))
+        w.failed.connect(lambda m: msgs.append("FAILED " + m))
+        w.progress.connect(lambda k, n, m: msgs.append(m))
+        w.run()
+        qapp.processEvents()
+        return {os.path.basename(t["fp"]): r for r, t in out}, out, msgs
+    try:
+        by, out, msgs = run()
+        assert sorted(by) == sorted(FLIGHT) and len(out) == 5, msgs
+        assert any(m.startswith("checking StackReg on 1 unaligned frame(s)") for m in msgs), msgs
+        assert not any(m.startswith("aligning") for m in msgs)            # the crown has aligned frames
+        r = by["P0000002.jpg"]
+        note = str(r.extra.get("frame_align") or "")
+        assert note.startswith("frame aligned on the mosaic") and "StackReg alone" in note, note
+        assert _err_m(r.raw_pts, truth, gsd_top) < 0.8, _err_m(r.raw_pts, truth, gsd_top)
+        by, out, msgs = run(frame_align_sr_flight=False)
+        assert len(out) == 5 and str(by["P0000002.jpg"].extra.get("frame_align") or "").startswith("frame not aligned")
+        assert not any(m.startswith("checking StackReg") for m in msgs)
     finally:
         _flight_reset()
 

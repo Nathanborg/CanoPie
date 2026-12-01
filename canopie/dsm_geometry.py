@@ -1086,6 +1086,13 @@ def _align_on(og, rgba, T8, Treal, m, x0, y0, step, margin_m, agree, out, CF, no
     out["agree_m"] = gap
     if gap > agree:
         out["why"] = f"StackReg and the exhaustive search disagree by {gap:.1f} m"
+        if engines == (CF.stackreg_align, CF.exhaustive_align):
+            # StackReg's own answer, kept: the frame's flight can confirm it
+            # (flight_confirm_frames). Where the canopy changed between the mosaic
+            # and the flight, StackReg is right about half the time and the
+            # exhaustive search rarely (BCI run 2, 238 such frames: 53 % and 20 %
+            # within 5 m of where their flight puts them)
+            out["sr"] = {"dE": float(v[0][0]), "dN": float(v[0][1]), "score": float(found[0][2])}
     elif float(np.hypot(*mean)) > 0.95 * margin_m:
         out["why"] = f"the shift ({float(np.hypot(*mean)):.0f} m) reaches the search margin"
     else:
@@ -1150,9 +1157,11 @@ def best_correction(frame_fp, ortho_fp, dsm, cfg=None):
     the frame registered together with its k neighbours on the flight line
     (they share its GPS error): the trusted one with the best score wins
     (the group only when the frame alone is not trusted or scores lower).
-    Adds "source": "frame" | "group of N"."""
+    Adds "source": "frame" | "group of N" (or keeps the one the alignment has:
+    StackReg confirmed by the frame's flight, flight_confirm_frames)."""
     cfg = cfg or {}
-    own = dict(frame_correction(frame_fp, ortho_fp, dsm, cfg), source="frame")
+    own = dict(frame_correction(frame_fp, ortho_fp, dsm, cfg))
+    own.setdefault("source", "frame")
     k = int(cfg.get("frame_align_neighbours", 0) or 0)
     if k <= 0:
         return own
@@ -1866,6 +1875,80 @@ def flight_check_frames(frames, ortho_fp, dsm, cfg=None, workers=1, cancel=None,
         if progress is not None:
             progress(f"{os.path.basename(str(fp))}: {n} frames of its flight place it {d:.0f} m from where "
                      f"the mosaic did; the flight's alignment is used")
+    return out
+
+
+def flight_confirm_frames(frames, ortho_fp, dsm, cfg=None, workers=1, cancel=None, progress=None):
+    """Frames whose two engines disagreed on the mosaic, StackReg's own answer
+    (kept by _align_on as fc["sr"]) confirmed by the frame's own flight: the
+    frame is aligned on the aligned frames of its flight (flight_correction,
+    on the pictures kept, no frame read) and where that lands within
+    frame_align_agree_m (5 m) of StackReg, StackReg's shift becomes the
+    frame's alignment on the mosaic -- the flight, not the exhaustive search,
+    as the second opinion. Where the canopy changed between the mosaic and
+    the flight the exhaustive search rarely finds the frame (BCI run 2: 20 %
+    of 238 such frames within 5 m of where their flight puts them) and
+    StackReg does about half the time (53 %); StackReg alone would put the
+    other half 10-60 m off, and its score does not tell which.
+    Returns {fp: {"state": confirmed | not confirmed | no flight | unchecked,
+    "apart_m", "anchors", "why"}}. `frame_align_sr_flight: False` in cfg
+    switches it off (every frame unchecked)."""
+    cfg = dict(cfg or {})
+    agree = float(cfg.get("frame_align_agree_m", FRAME_ALIGN_AGREE_M))
+    quiet = dict(cfg, frame_align_flight_read=False)          # the flight's kept pictures only
+    out, todo = {}, []
+    for fp in frames:
+        kfc = _fc_key(fp, ortho_fp, dsm, cfg)
+        with _FC_LOCK:
+            own = _FC_CACHE.get(kfc)
+        sr = (own or {}).get("sr")
+        if not cfg.get("frame_align_sr_flight", True) or own is None or own.get("ok") or not sr:
+            out[fp] = {"state": "unchecked"}
+            continue
+        todo.append((fp, kfc, own, sr))
+
+    def one(item):
+        fp, kfc, own, sr = item
+        if cancel is not None and cancel():
+            return fp, {"state": "unchecked"}
+        kfl = _fl_key(fp, ortho_fp, dsm, cfg)
+        with _FC_LOCK:
+            known = kfl in _FC_CACHE
+
+        def forget():
+            # the flight's answer was only a second opinion here: an unconfirmed frame
+            # is not placed by it afterwards (the flight pass decides that, for a crown
+            # none of whose frames aligned)
+            if not known:
+                with _FC_LOCK:
+                    _FC_CACHE.pop(kfl, None)
+        try:
+            fl = flight_correction(fp, ortho_fp, dsm, quiet)
+        except Exception as e:
+            forget()
+            return fp, {"state": "no flight", "why": str(e)}
+        if not fl.get("ok"):
+            forget()
+            return fp, {"state": "no flight", "why": fl.get("why")}
+        gap = float(math.hypot(fl["dE"] - sr["dE"], fl["dN"] - sr["dN"]))
+        n = len(fl.get("anchors") or [])
+        if gap > agree:
+            forget()
+            return fp, {"state": "not confirmed", "apart_m": gap, "anchors": n}
+        with _FC_LOCK:
+            _FC_CACHE[kfc] = dict(own, ok=True, dE=sr["dE"], dN=sr["dN"], score=sr["score"], agree_m=gap, why="",
+                                  source=f"StackReg alone, its flight ({n} frames) {gap:.1f} m from it")
+        logging.info("[dsm] %s: StackReg's alignment (%+.1f, %+.1f) confirmed by %d frames of its flight, %.1f m "
+                     "apart", os.path.basename(str(fp)), sr["dE"], sr["dN"], n, gap)
+        return fp, {"state": "confirmed", "apart_m": gap, "anchors": n}
+
+    if progress is not None and todo:
+        progress(f"checking StackReg on {len(todo)} frame(s) against their own flight")
+    if todo:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=max(1, min(int(workers or 1), len(todo)))) as ex:
+            for fp, v in ex.map(one, todo):
+                out[fp] = v
     return out
 
 

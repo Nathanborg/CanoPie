@@ -5,6 +5,24 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 ## Unreleased
 
 ### Added
+- **Raw frames: StackReg's alignment is accepted when the frame's own flight confirms it.** A
+  frame is aligned on the orthomosaic with StackReg and the exhaustive search, and used only when
+  the two agree within 5 m. Where the canopy changed between the mosaic and the flight they
+  disagree, and the frame was left unaligned. In the 107-crown run on Barro Colorado (February
+  2026 frames, November 2024 mosaic), 238 such frames could be placed by their own flight with
+  their alignment hidden: StackReg was within 5 m of that on 53% of them and the exhaustive search
+  on 20%, but StackReg alone put the other 47% 10-60 m off, and its score did not tell which. On
+  frames where the two agree, both are as good (median 0.9 and 0.8 m from the flight). StackReg's
+  answer is now kept when the two disagree, the frame is aligned on the aligned frames of its
+  flight (from the pictures the searches kept, no frame read), and where that lands within 5 m of
+  StackReg, StackReg's shift becomes the frame's alignment and the crown is searched in it again,
+  for every crown, not only those with no aligned frame. A crown none of whose frames aligned on
+  the mosaic still has its other frames aligned on their flight (the flight pass), and a frame the
+  flight does not confirm is left as it was, not placed by its flight. In that run 125 frames are recovered
+  (81% to 89% of 1,582 aligned); by eye, the crowns sit in those frames as on the mosaic, and the
+  ones the flight did not confirm show other canopy under the outline. The alignment's note says
+  "StackReg alone, its flight (N frames) X m from it". `frame_align_sr_flight: False` switches it
+  off.
 - **Raw frames: alignment on the flight's own frames.** A raw frame that will not align on the
   orthomosaic, because the canopy changed between the mosaic and the flight (leaf drop, flowering,
   a tree dying), is now aligned on the frames of the same flight around it that did align: they are

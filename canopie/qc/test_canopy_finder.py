@@ -1857,7 +1857,10 @@ def test_only_a_crown_with_no_aligned_frame_is_searched_again_on_its_own_flight(
     b1, b2, b3, b4 = res("b1.jpg", bad), res("b2.jpg", bad), res("b3.jpg", bad, "outside_frame"), res("b4.jpg", bad)
     c1, c2 = res("c1.jpg", ok, "outside_frame"), res("c2.jpg", bad)          # C: aligned, but not on the crown
     assert w._unaligned(a2) and w._unaligned(b1) and not w._unaligned(a1) and not w._unaligned(b3)
-    assert not D.CanopyFindWorker("s", [], {}, {"dsm": "d", "frame_align": True, "flight_pass": False})._unaligned(b1)
+    # held back for the StackReg check as well (frame_align_sr_flight); with both off, not held back
+    assert D.CanopyFindWorker("s", [], {}, {"dsm": "d", "frame_align": True, "flight_pass": False})._unaligned(b1)
+    assert not D.CanopyFindWorker("s", [], {}, {"dsm": "d", "frame_align": True, "flight_pass": False,
+                                                "frame_align_sr_flight": False})._unaligned(b1)
     ta, tc = {"fp": "a.jpg", "group": "A"}, {"fp": "c2.jpg", "group": "C"}
     tb = [{"fp": n, "group": "B"} for n in ("b1.jpg", "b2.jpg", "b4.jpg")]
     results = [(a1, ta), (a2, ta), (b1, tb[0]), (b2, tb[1]), (b3, tb[0]), (b4, tb[2]), (c1, tc), (c2, tc)]

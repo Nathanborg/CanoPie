@@ -575,6 +575,10 @@ class CanopyFindWorker(QtCore.QThread):
     def _check_on(self):
         return bool(self.cfg.get("dsm") and self.cfg.get("frame_align") and self.cfg.get("flight_check", True))
 
+    def _confirm_on(self):
+        return bool(self.cfg.get("dsm") and self.cfg.get("frame_align")
+                    and self.cfg.get("frame_align_sr_flight", True))
+
     @staticmethod
     def _holds_crown(r):
         return r.raw_pts is not None and not str(r.status).startswith("outside")
@@ -582,7 +586,7 @@ class CanopyFindWorker(QtCore.QThread):
     def _unaligned(self, r):
         """A raw frame that holds the crown but did not align on the mosaic
         (held back: the crown may need the flight pass)."""
-        if not self._flight_on() or not self._holds_crown(r):
+        if not (self._flight_on() or self._confirm_on()) or not self._holds_crown(r):
             return False
         return str((r.extra or {}).get("frame_align") or "").startswith("frame not aligned")
 
@@ -643,7 +647,7 @@ class CanopyFindWorker(QtCore.QThread):
         self.used_processes = 0
         # the image each crown was drawn on (the orthomosaic of its raw frames)
         src_of = {job["group"]: (job.get("source_fp") or self.source_fp) for job in self.jobs}
-        if self._flight_on() or self._check_on():
+        if self._flight_on() or self._check_on() or self._confirm_on():
             self.cfg["flight_keep"] = True       # each search hands back its frame's alignment and picture
 
         results, held, unaligned = [], [], []
@@ -667,16 +671,18 @@ class CanopyFindWorker(QtCore.QThread):
                 hold = self._held(r, t)
                 if hold:
                     held.append((r, t))
-                elif self._unaligned(r) and g not in has_aligned:
-                    # held back: if no frame of this crown aligns, it is aligned on
-                    # its flight and the crown searched again in it (_flight_pass)
+                elif self._unaligned(r) and (g not in has_aligned or self._confirm_on()):
+                    # held back: StackReg's answer may be confirmed by the frame's flight
+                    # (_confirm_pass); and if no frame of this crown aligns, the frame is
+                    # aligned on its flight and the crown searched again in it (_flight_pass)
                     unaligned.append((r, t))
                     hold = True
                 if g not in has_aligned and self._aligned(r) and self._holds_crown(r):
-                    # this crown has an aligned frame: its unaligned frames stand as they are
+                    # this crown has an aligned frame: no flight pass for it
                     has_aligned.add(g)
-                    flush = [x for x in unaligned if x[1]["group"] == g]
-                    unaligned[:] = [x for x in unaligned if x[1]["group"] != g]
+                    if not self._confirm_on():
+                        flush = [x for x in unaligned if x[1]["group"] == g]
+                        unaligned[:] = [x for x in unaligned if x[1]["group"] != g]
             self.progress.emit(k, n, f"{t['group']} · {os.path.basename(t['fp'])} · {workers} {how}")
             if not hold:
                 self.result.emit(r, t)
@@ -729,8 +735,18 @@ class CanopyFindWorker(QtCore.QThread):
             if self._check_on() and not self._cancelled:
                 # before the flight pass: a frame the check sets right is an anchor for it
                 self._check_pass(results, work, workers, src_of)
-            if unaligned:
-                self._flight_pass(unaligned, results, work, workers, src_of)
+            # the crowns none of whose frames aligned on the mosaic get the flight pass,
+            # whatever the StackReg check then aligns for them (tree28: 3 of its frames
+            # by StackReg, all 8 on their flight)
+            need = {t["group"] for _r, t in unaligned} - {t["group"] for r, t in results
+                                                          if self._aligned(r) and self._holds_crown(r)}
+            if unaligned and self._confirm_on() and not self._cancelled:
+                unaligned = self._confirm_pass(unaligned, results, work, workers, src_of)
+            if unaligned and self._flight_on():
+                self._flight_pass(unaligned, results, work, workers, src_of, need=need)
+            else:
+                for r_, t_ in unaligned:
+                    self.result.emit(r_, t_)          # as the first search left them
         finally:
             if pool is not None:
                 pool.close(cancel=self._cancelled)
@@ -807,16 +823,86 @@ class CanopyFindWorker(QtCore.QThread):
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(redo)))) as ex:
             list(ex.map(again, redo))
 
-    def _flight_pass(self, unaligned, results, work, workers, src_of=None):
+    def _confirm_pass(self, unaligned, results, work, workers, src_of=None):
+        """The frames that hold a crown but did not align on the mosaic because
+        StackReg and the exhaustive search disagreed: StackReg's own answer is
+        checked against the frame's own flight (dsm_geometry.flight_confirm_frames,
+        on the pictures the searches handed back: no frame read), and where the
+        flight lands within 5 m of it the frame is aligned by StackReg and the
+        crown searched in it again (from the decode its first search made).
+        Where the canopy changed between the mosaic and the flight, StackReg is
+        right about half the time and the exhaustive search rarely (BCI run 2).
+        Returns the frames still unaligned (for the flight pass).
+        `frame_align_sr_flight: False` in the settings switches it off."""
+        from . import dsm_geometry as DG
+        by_src = {}
+        for r, t in unaligned:
+            by_src.setdefault((src_of or {}).get(t["group"], self.source_fp), set()).add(t["fp"])
+        n = sum(len(v) for v in by_src.values())
+        if not n:
+            return unaligned
+        try:
+            dsm = DG.open_dsm(self.cfg["dsm"], self.cfg.get("dsm_surface_offset") or 0.0)
+        except Exception as e:
+            logging.warning("[canopy_finder] StackReg check: %s", e)
+            return unaligned
+        self.progress.emit(0, n, f"checking StackReg on {n} unaligned frame(s) against their own flight")
+        ok = set()
+        for src, fps in by_src.items():
+            if self._cancelled:
+                return unaligned
+            try:
+                got = DG.flight_confirm_frames(sorted(fps), src, dsm, self.cfg, workers=workers,
+                                               cancel=lambda: self._cancelled,
+                                               progress=lambda m: self.progress.emit(0, n, m))
+            except Exception as e:
+                logging.warning("[canopy_finder] StackReg check failed: %s", e)
+                continue
+            ok |= {(_norm(src), _norm(fp)) for fp, v in got.items() if (v or {}).get("state") == "confirmed"}
+        redo = [(r, t) for r, t in unaligned
+                if (_norm((src_of or {}).get(t["group"], self.source_fp)), _norm(t["fp"])) in ok]
+        if not redo or self._cancelled:
+            return unaligned
+        ctx_by_group = {t["group"]: c for c, t in work}
+
+        def again(item):
+            r, t = item
+            _low_priority()
+            ctx = ctx_by_group.get(t["group"])
+            if self._cancelled or ctx is None:
+                return item, None
+            try:
+                return item, CF.find_in_target(ctx, t["fp"], t.get("ax"),
+                                               dict(self.cfg, **dict(t.get("cfg") or {}, flight_keep=False)),
+                                               cancel=lambda: self._cancelled)
+            except Exception as e:
+                logging.warning("[canopy_finder] search after the StackReg check failed: %s", e)
+                return item, None
+        done = set()
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(redo)))) as ex:
+            for (r, t), r2 in ex.map(again, redo):
+                r_ = r2 if r2 is not None else r
+                for k, (rr, _tt) in enumerate(results):
+                    if rr is r:
+                        results[k] = (r_, t)
+                        break
+                done.add(id(r))
+                self.progress.emit(0, n, f"{t['group']} · {os.path.basename(t['fp'])} · StackReg confirmed by "
+                                         f"its flight, searched again")
+                self.result.emit(r_, t)
+        return [(r, t) for r, t in unaligned if id(r) not in done]
+
+    def _flight_pass(self, unaligned, results, work, workers, src_of=None, need=None):
         """A crown none of whose raw frames aligned on the mosaic (the canopy
         changed between the mosaic and the flight: tree28 at BCI) has those
         frames aligned on the frames of their own flight
         (dsm_geometry.flight_align_frames: from the pictures the searches
         handed back, no frame read for it), and the crown searched again in the
         ones that aligned -- one read each, as a first search. A crown with an
-        aligned frame keeps its results as they are, at no cost."""
+        aligned frame keeps its results as they are, at no cost. `need`: the
+        crowns to align anyway (no frame aligned before the StackReg check)."""
         from . import dsm_geometry as DG
-        ok_groups = {t["group"] for r, t in results if self._aligned(r) and self._holds_crown(r)}
+        ok_groups = {t["group"] for r, t in results if self._aligned(r) and self._holds_crown(r)} - set(need or ())
         by_group = {}
         for r, t in unaligned:
             if t["group"] in ok_groups or self._cancelled:
