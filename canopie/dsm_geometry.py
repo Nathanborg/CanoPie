@@ -45,6 +45,7 @@ Conventions
 
 No Qt in this module.
 """
+import collections
 import functools
 import logging
 import math
@@ -57,7 +58,8 @@ import cv2
 import numpy as np
 
 __all__ = ["DSM", "Camera", "open_dsm", "camera_for", "px_to_ground", "ground_to_px", "dsm_prior",
-           "overlay_on", "camera_attitude", "raster_role", "partner", "frame_correction", "group_correction", "best_correction", "frame_neighbours", "flight_neighbours", "flight_correction", "frame_shift_cfg", "CREDIT"]
+           "overlay_on", "camera_attitude", "raster_role", "partner", "frame_correction", "group_correction", "best_correction", "frame_neighbours", "flight_neighbours", "flight_correction", "flight_align_frames",
+           "flight_keep", "flight_remember", "frame_overlay", "frame_shift_cfg", "CREDIT"]
 
 CREDIT = ("DSM projection after Overlay_drone_image (P. Uzcátegui León & N. B. Gonçalves, MIT License, "
           "doi:10.5281/zenodo.22943816), itself adapted from traitlab/closeup-ortho (É. Laliberté)")
@@ -74,29 +76,33 @@ M_PER_DEG_LON = 111320.0
 #: refuses the wrong matches (2026-11-27).
 FRAME_ALIGN_AGREE_M = 5.0
 #: A frame that will not align on the orthomosaic is aligned on the frames of
-#: its own flight that did: their cameras within FLIGHT_ALIGN_M (GPS) of it, up
-#: to FLIGHT_ALIGN_TRY of them tried, nearest first, FLIGHT_ALIGN_ANCHORS used;
-#: trusted with at least FLIGHT_ALIGN_MIN_ANCHORS of them covering at least
-#: FLIGHT_ALIGN_MIN_COVER of the frame and a score of FLIGHT_ALIGN_MIN_SCORE.
-#: The canopy changes between a mosaic and a flight (leaf drop, flowering, a
-#: tree dying): every frame holding tree28 at BCI failed on the Nov 2024 mosaic
-#: (the engines 18-93 m apart, Feb 2026 frames), and all ten aligned on the
-#: same-day frames around them, the engines 0.3-1.9 m apart; on frames that
-#: also aligned on the mosaic the two shifts were 0.2-1.3 m apart (2026-11-30).
-#: It costs 25-80 s a frame (4-5 min for the first one of an area, its
-#: neighbours aligned first), so Find canopy asks for it (cfg
-#: "frame_align_flight") only for a crown none of whose frames aligned.
-#: The frames nearest a failed one see the same changed canopy and fail too
-#: (around tree28 the first aligned frames lay 22-34 m away), so up to 40 are
-#: tried within 70 m; with only 2 of them, both engines agreed on a wrong place
-#: 47 m off at a score of 0.08 -- hence the floors (good ones scored 0.17-0.33).
-FLIGHT_ALIGN_M = 70.0
-FLIGHT_ALIGN_TRY = 40
-FLIGHT_ALIGN_ANCHORS = 8
-FLIGHT_ALIGN_MIN_ANCHORS = 3
+#: its own flight that did (flight_align_frames). The canopy changes between a
+#: mosaic and a flight (leaf drop, flowering, a tree dying): every frame
+#: holding tree28 at BCI failed on the Nov 2024 mosaic (the engines 18-93 m
+#: apart, Feb 2026 frames) and aligned on the same-day frames around it, the
+#: engines 0.3-1.9 m apart; frames that also aligned on the mosaic came out
+#: 0.2-1.3 m from their mosaic shift (2026-11-30).
+#:
+#: Reading a frame is what costs (a 52 MB Phase One JPEG took 6-8 s from a
+#: cloud drive even when cached there, against 0.2 s for the two engines), so
+#: nothing is read twice: the 0.5 m picture of every frame the search aligns
+#: is kept (stash_overlay), the aligned ones around a failed frame are laid
+#: from those pictures, and a frame aligned this way is itself an anchor for
+#: the crown's next frames. New frames are read only when the kept ones do not
+#: cover a frame, FLIGHT_ALIGN_TRY of them at most for one crown, the likeliest
+#: first. A first version aligned up to 40 neighbours of every failed frame and
+#: laid 8 of them again each time: 25-80 s a frame, minutes for the first.
+#:
+#: Trusted when the anchors cover FLIGHT_ALIGN_MIN_COVER of the frame, the two
+#: engines agree (frame_align_agree_m) and score FLIGHT_ALIGN_MIN_SCORE: two
+#: anchors covering little once put both engines on one wrong place 47 m off,
+#: at a score of 0.08 (good ones scored 0.17-0.33).
+FLIGHT_ALIGN_M = 70.0             # anchors: cameras within this of the frame (GPS)
+FLIGHT_ALIGN_TRY = 16             # new frames read, at most, to find anchors for one crown
 FLIGHT_ALIGN_MIN_COVER = 0.5
 FLIGHT_ALIGN_MIN_SCORE = 0.15
 FLIGHT_ALIGN_MARGIN_M = 40.0
+FLIGHT_OVERLAY_BYTES = 96 * 1024 * 1024    # frame pictures kept (PNG, ~65 KB each)
 MAX_WIN = 2048                    # the DSM is read at most this many px across per window
 _NODATA_FLOOR = -1.0e4            # -32767 / -9999 style fill without a NoData tag
 
@@ -798,10 +804,7 @@ def frame_correction(frame_fp, ortho_fp, dsm, cfg=None):
     used only when they agree within `frame_align_agree_m` (FRAME_ALIGN_AGREE_M, 5 m)."""
     from . import canopy_finder as CF
     cfg = cfg or {}
-    key = (os.path.normcase(os.path.abspath(str(frame_fp))), os.path.normcase(os.path.abspath(str(ortho_fp))),
-           dsm.path, dsm.offset, float(cfg.get("dsm_z_offset") or 0.0), _mtime(frame_fp), _mtime(ortho_fp),
-           float(cfg.get("frame_align_res_m", 0.5)), float(cfg.get("frame_align_margin_m", 25.0)),
-           float(cfg.get("frame_align_agree_m", FRAME_ALIGN_AGREE_M)))
+    key = _fc_key(frame_fp, ortho_fp, dsm, cfg)
     with _FC_LOCK:
         if key in _FC_CACHE:
             return dict(_FC_CACHE[key])
@@ -828,6 +831,107 @@ _FC_CACHE = {}
 _FC_LOCK = threading.Lock()
 
 
+def _fc_key(frame_fp, ortho_fp, dsm, cfg):
+    """The cache key of a frame's own alignment on an orthomosaic."""
+    return (os.path.normcase(os.path.abspath(str(frame_fp))), os.path.normcase(os.path.abspath(str(ortho_fp))),
+            dsm.path, dsm.offset, float(cfg.get("dsm_z_offset") or 0.0), _mtime(frame_fp), _mtime(ortho_fp),
+            float(cfg.get("frame_align_res_m", 0.5)), float(cfg.get("frame_align_margin_m", 25.0)),
+            float(cfg.get("frame_align_agree_m", FRAME_ALIGN_AGREE_M)))
+
+
+def remember_correction(frame_fp, ortho_fp, dsm, cfg, fc):
+    """A frame's own alignment measured elsewhere (a search in a worker
+    process) kept as if frame_correction had measured it here."""
+    if not isinstance(fc, dict) or "ok" not in fc or fc.get("transient"):
+        return
+    key = _fc_key(frame_fp, ortho_fp, dsm, cfg or {})
+    with _FC_LOCK:
+        _FC_CACHE.setdefault(key, dict(fc))
+
+
+# The small picture of a frame the alignment works on (the frame orthorectified
+# on the DSM at its GPS position, on the orthomosaic's grid at frame_align_res_m),
+# kept so that it is never made twice: making it reads and decodes the frame.
+_OV_STASH = collections.OrderedDict()       # key -> (png bytes, x0, y0, step), oldest first
+_OV_SIZE = [0]
+_OV_LOCK = threading.Lock()
+
+
+def _ov_key(frame_fp, ortho_fp, dsm, cfg):
+    return (os.path.normcase(os.path.abspath(str(frame_fp))), os.path.normcase(os.path.abspath(str(ortho_fp))),
+            dsm.path, dsm.offset, float(cfg.get("dsm_z_offset") or 0.0), _mtime(frame_fp),
+            float(cfg.get("frame_align_res_m", 0.5)))
+
+
+def stash_overlay(frame_fp, ortho_fp, dsm, cfg, rgba, xy, step):
+    """Keep a frame's alignment picture (lossless, ~65 KB), newest last, within
+    FLIGHT_OVERLAY_BYTES."""
+    try:
+        ok, buf = cv2.imencode(".png", np.ascontiguousarray(rgba))
+    except Exception:
+        ok = False
+    if not ok:
+        return
+    _ov_put(_ov_key(frame_fp, ortho_fp, dsm, cfg or {}), (buf.tobytes(), float(xy[0]), float(xy[1]), float(step)))
+
+
+def _ov_put(key, blob):
+    with _OV_LOCK:
+        old = _OV_STASH.pop(key, None)
+        if old is not None:
+            _OV_SIZE[0] -= len(old[0])
+        _OV_STASH[key] = blob
+        _OV_SIZE[0] += len(blob[0])
+        while len(_OV_STASH) > 1 and _OV_SIZE[0] > FLIGHT_OVERLAY_BYTES:
+            _k, gone = _OV_STASH.popitem(last=False)
+            _OV_SIZE[0] -= len(gone[0])
+
+
+def export_overlay(frame_fp, ortho_fp, dsm, cfg=None):
+    """The kept picture as (png bytes, x0, y0, step) -- small enough to hand to
+    another process -- or None."""
+    with _OV_LOCK:
+        return _OV_STASH.get(_ov_key(frame_fp, ortho_fp, dsm, cfg or {}))
+
+
+def import_overlay(frame_fp, ortho_fp, dsm, cfg, blob):
+    if blob and len(blob) == 4 and blob[0]:
+        _ov_put(_ov_key(frame_fp, ortho_fp, dsm, cfg or {}), (bytes(blob[0]), float(blob[1]), float(blob[2]),
+                                                               float(blob[3])))
+
+
+def stashed_overlay(frame_fp, ortho_fp, dsm, cfg=None, key=None):
+    """(rgba, (x0, y0), step) of a kept picture, or None."""
+    key = key or _ov_key(frame_fp, ortho_fp, dsm, cfg or {})
+    with _OV_LOCK:
+        blob = _OV_STASH.get(key)
+        if blob is not None:
+            _OV_STASH.move_to_end(key)
+    if blob is None:
+        return None
+    rgba = cv2.imdecode(np.frombuffer(blob[0], np.uint8), cv2.IMREAD_UNCHANGED)
+    if rgba is None or rgba.ndim != 3 or rgba.shape[2] != 4:
+        return None
+    return rgba, (blob[1], blob[2]), blob[3]
+
+
+def frame_overlay(frame_fp, ortho_fp, dsm, cfg=None):
+    """A frame's alignment picture: the kept one, else made now (the frame is
+    read) and kept. (rgba, (x0, y0) ortho px, step)."""
+    from . import canopy_finder as CF
+    cfg = cfg or {}
+    got = stashed_overlay(frame_fp, ortho_fp, dsm, cfg)
+    if got is not None:
+        return got
+    og = CF.frame_for(ortho_fp)
+    ogsd = float(min(CF.gsd_m(og, og.raw_w / 2.0, og.raw_h / 2.0)))
+    step = max(1.0, float(cfg.get("frame_align_res_m", 0.5)) / max(ogsd, 1e-9))
+    base = {k: v for k, v in cfg.items() if k in ("dsm_z_offset", "dsm_surface_offset")}
+    rgba, xy, st = overlay_on(og, frame_fp, dsm, base, step=step)
+    stash_overlay(frame_fp, ortho_fp, dsm, cfg, rgba, xy, st)
+    return rgba, xy, st
+
+
 def _frame_correction(frame_fp, ortho_fp, dsm, cfg, CF):
     return _group_correction([frame_fp], ortho_fp, dsm, cfg, CF)
 
@@ -849,9 +953,15 @@ def _group_correction(frames, ortho_fp, dsm, cfg, CF):
     step = max(1.0, res_m / max(ogsd, 1e-9))
     parts, errs, unread = [], [], False
     for fp in frames:
+        kept = stashed_overlay(fp, ortho_fp, dsm, cfg) if len(frames) == 1 else None
+        if kept is not None and abs(kept[2] - step) < 1e-6:
+            parts.append(kept)                    # the same pixels (lossless), no read
+            continue
         for attempt in (0, 1):
             try:
                 parts.append(overlay_on(og, fp, dsm, base, step=step))
+                if len(frames) == 1:
+                    stash_overlay(fp, ortho_fp, dsm, cfg, *parts[-1])
                 break
             except Exception as e:
                 msg = str(e)
@@ -1034,147 +1144,433 @@ def best_correction(frame_fp, ortho_fp, dsm, cfg=None):
     return max(cands, key=lambda c: (c.get("score") or -1.0))
 
 
-def _frame_position(fp):
-    """(lat, lon) of a raw frame from its EXIF GPS (header read once, cached), or None."""
-    from . import canopy_finder_meta as M
-    m = M.get_meta(fp, full=False)
-    if m is None:
-        M.fetch([fp], full=False)
-        m = M.get_meta(fp, full=False)
-    if not m or m.get("lat") is None or m.get("lon") is None:
-        return None
-    return float(m["lat"]), float(m["lon"])
+_FLIGHT_POS = {}                 # (folder, name pattern) -> (dir mtime, paths, E m, N m, lat0, lon0)
+_FLIGHT_POS_LOCK = threading.Lock()
 
 
-def flight_neighbours(frame_fp, max_m=FLIGHT_ALIGN_M, n=FLIGHT_ALIGN_TRY):
-    """The frames of the same flight (folder, camera) whose GPS lies within
-    max_m of `frame_fp`'s, nearest first, at most n: its own flight line and
-    the lines beside it (the sidelap)."""
+def _flight_positions(frame_fp):
+    """The frames of `frame_fp`'s flight (folder, camera) and their GPS
+    positions as metres east / north of the first one: (paths, E, N). Read once
+    per folder (the EXIF headers are cached by canopy_finder_meta)."""
     from . import canopy_finder_meta as M
-    here = _frame_position(frame_fp)
-    if here is None:
-        return []
-    me = os.path.normcase(os.path.abspath(str(frame_fp)))
-    members = [p for p in M.collection_members(frame_fp) if os.path.normcase(os.path.abspath(p)) != me]
+    d = os.path.dirname(os.path.abspath(str(frame_fp)))
+    members = M.collection_members(frame_fp)
+    try:
+        stamp = (os.stat(d).st_mtime, len(members))
+    except OSError:
+        stamp = (None, len(members))
+    key = (os.path.normcase(d), members[0] if members else "")
+    with _FLIGHT_POS_LOCK:
+        hit = _FLIGHT_POS.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1], hit[2], hit[3]
     missing = [p for p in members if M.get_meta(p, full=False) is None]
     if missing:
-        M.fetch(missing, full=False)                 # headers only (64-256 KB each), cached
-    kx = M_PER_DEG_LON * math.cos(math.radians(here[0]))
-    near = []
+        M.fetch(missing, full=False)              # headers only (64-256 KB each), cached
+    paths, lat, lon = [], [], []
     for p in members:
         m = M.get_meta(p, full=False) or {}
         if m.get("lat") is None or m.get("lon") is None:
             continue
-        d = math.hypot((float(m["lon"]) - here[1]) * kx, (float(m["lat"]) - here[0]) * M_PER_DEG_LAT)
-        if d <= max_m:
-            near.append((d, p))
-    return [p for _d, p in sorted(near)[:n]]
+        paths.append(p)
+        lat.append(float(m["lat"]))
+        lon.append(float(m["lon"]))
+    lat, lon = np.asarray(lat, np.float64), np.asarray(lon, np.float64)
+    if len(paths):
+        E = (lon - lon[0]) * M_PER_DEG_LON * math.cos(math.radians(lat[0]))
+        N = (lat - lat[0]) * M_PER_DEG_LAT
+    else:
+        E = N = np.zeros(0)
+    with _FLIGHT_POS_LOCK:
+        _FLIGHT_POS[key] = (stamp, paths, E, N)
+    return paths, E, N
 
 
-def flight_correction(frame_fp, ortho_fp, dsm, cfg=None):
-    """A frame that will not align on the orthomosaic, aligned on the frames
-    of the same flight around it that do: they are laid on the orthomosaic's
-    grid by their own alignments (a mosaic of the flight's own day) and the
-    frame is registered on them with both engines, as frame_correction.
-    The same dict as frame_correction, plus "anchors" (the frames used) and
-    "source". Cached."""
-    from . import canopy_finder as CF
-    cfg = cfg or {}
-    max_m = float(cfg.get("frame_align_flight_m", FLIGHT_ALIGN_M))
-    n_try = int(cfg.get("frame_align_flight_try", FLIGHT_ALIGN_TRY))
-    n_use = int(cfg.get("frame_align_flight_anchors", FLIGHT_ALIGN_ANCHORS))
-    res_m = float(cfg.get("frame_align_res_m", 0.5))
-    # wider than the mosaic search's 25 m: a frame that failed is often one with a
-    # large GPS error (tree28's frames: 9-30 m), and the target here is built
-    # from frames already aligned, so a spurious match far out is less likely
-    margin_m = float(cfg.get("frame_align_flight_margin_m", FLIGHT_ALIGN_MARGIN_M))
-    agree = float(cfg.get("frame_align_agree_m", FRAME_ALIGN_AGREE_M))
-    key = ("flight", os.path.normcase(os.path.abspath(str(frame_fp))), os.path.normcase(os.path.abspath(str(ortho_fp))),
-           dsm.path, dsm.offset, float(cfg.get("dsm_z_offset") or 0.0), _mtime(frame_fp), _mtime(ortho_fp),
-           res_m, margin_m, agree, max_m, n_try, n_use)
+def _flight_near(frame_fp, max_m=FLIGHT_ALIGN_M):
+    """[(distance m, dE, dN, path)] of the other frames of the flight whose
+    GPS lies within max_m of `frame_fp`'s, nearest first."""
+    paths, E, N = _flight_positions(frame_fp)
+    me = os.path.normcase(os.path.abspath(str(frame_fp)))
+    idx = next((i for i, p in enumerate(paths) if os.path.normcase(os.path.abspath(p)) == me), None)
+    if idx is None:
+        return []
+    dE, dN = E - E[idx], N - N[idx]
+    d = np.hypot(dE, dN)
+    near = np.nonzero((d <= max_m) & (np.arange(len(paths)) != idx))[0]
+    return [(float(d[i]), float(dE[i]), float(dN[i]), paths[i]) for i in near[np.argsort(d[near])]]
+
+
+def flight_neighbours(frame_fp, max_m=FLIGHT_ALIGN_M, n=None):
+    """The frames of the same flight (folder, camera) whose GPS lies within
+    max_m of `frame_fp`'s, nearest first (at most n): its own flight line and
+    the lines beside it (the sidelap)."""
+    out = [p for _d, _e, _n, p in _flight_near(frame_fp, max_m)]
+    return out if n is None else out[:int(n)]
+
+
+def _fl_key(frame_fp, ortho_fp, dsm, cfg):
+    return ("flight", os.path.normcase(os.path.abspath(str(frame_fp))), os.path.normcase(os.path.abspath(str(ortho_fp))),
+            dsm.path, dsm.offset, float(cfg.get("dsm_z_offset") or 0.0), _mtime(frame_fp),
+            float(cfg.get("frame_align_res_m", 0.5)),
+            float(cfg.get("frame_align_flight_margin_m", FLIGHT_ALIGN_MARGIN_M)),
+            float(cfg.get("frame_align_agree_m", FRAME_ALIGN_AGREE_M)))
+
+
+def _flight_keys(fp, ortho_fp, dsm, cfg, memo=None):
+    """(alignment key, flight-alignment key, picture key) of a frame. The keys
+    hold the file's modification time -- a stat, slow on a cloud drive (56
+    neighbours x 66 canvases of one crown: 10 of 12.7 s) -- so one call's
+    `memo` keeps them."""
+    k = os.path.normcase(os.path.abspath(str(fp)))
+    if memo is not None and k in memo:
+        return memo[k]
+    keys = (_fc_key(fp, ortho_fp, dsm, cfg), _fl_key(fp, ortho_fp, dsm, cfg), _ov_key(fp, ortho_fp, dsm, cfg))
+    if memo is not None:
+        memo[k] = keys
+    return keys
+
+
+def _flight_state(fp, ortho_fp, dsm, cfg, memo=None):
+    """How a frame of the flight stands: ("ok", fc) aligned on the orthomosaic,
+    ("flight", fc) aligned on its flight, ("bad", fc) neither, ("new", None)
+    never measured (not read yet)."""
+    kfc, kfl, _kov = _flight_keys(fp, ortho_fp, dsm, cfg, memo)
     with _FC_LOCK:
-        if key in _FC_CACHE:
-            return dict(_FC_CACHE[key])
-    out = {"dE": 0.0, "dN": 0.0, "rot_deg": 0.0, "score": None, "agree_m": None, "ok": False, "why": "",
-           "anchors": [], "source": "frame"}
-    og = CF.frame_for(ortho_fp)
-    if og is None or og.kind != "geotiff":
-        out["why"] = "the orthomosaic is not georeferenced"
-        return out
-    anchors = []
-    for fp in flight_neighbours(frame_fp, max_m, n_try):
-        fc = frame_correction(fp, ortho_fp, dsm, cfg)          # cached: often already measured by the search
-        if fc.get("ok"):
-            anchors.append((fp, fc))
-            if len(anchors) >= n_use:
-                break
-    out["anchors"] = [os.path.basename(str(fp)) for fp, _fc in anchors]
-    n_min = int(cfg.get("frame_align_flight_min_anchors", FLIGHT_ALIGN_MIN_ANCHORS))
-    if len(anchors) < n_min:
-        out["why"] = f"only {len(anchors)} frame(s) of the flight within {max_m:.0f} m aligned"
-        with _FC_LOCK:
-            _FC_CACHE[key] = dict(out)
-        return out
-    base = {k: v for k, v in cfg.items() if k in ("dsm_z_offset", "dsm_surface_offset")}
+        own = _FC_CACHE.get(kfc)
+        fl = _FC_CACHE.get(kfl)
+    if own is not None and own.get("ok"):
+        return "ok", own
+    if fl is not None and fl.get("ok"):
+        return "flight", fl
+    if own is not None:
+        return "bad", own
+    return "new", None
+
+
+def _m_per_px(og, cx, cy):
+    """2 x 2: the metres east / north of one orthomosaic pixel right and one
+    down at (cx, cy), as _align_on measures a shift."""
+    oc = _crs_key(og)
+    p_ = og.px_to_world([(cx, cy), (cx + 1.0, cy), (cx, cy + 1.0)])
+    lon, lat = _convert(oc, _LL, p_[:, 0], p_[:, 1])
+    kx = M_PER_DEG_LON * math.cos(math.radians(lat[0]))
+    return np.array([[(lon[1] - lon[0]) * kx, (lon[2] - lon[0]) * kx],
+                     [(lat[1] - lat[0]) * M_PER_DEG_LAT, (lat[2] - lat[0]) * M_PER_DEG_LAT]])
+
+
+def _flight_canvas(frame_fp, ortho_fp, dsm, cfg, og, CF, memo=None):
+    """The frame's own picture at its GPS position, and around it the aligned
+    frames of its flight, each picture moved by its own alignment (the ones
+    aligned on the orthomosaic on top, best score first). Returns a dict:
+    rgba, x0, y0, step, T (rgba, m px of margin around the frame), m, cover
+    (share of the frame the anchors cover), used (their names), flight (how
+    many of them were themselves aligned on the flight)."""
+    max_m = float(cfg.get("frame_align_flight_m", FLIGHT_ALIGN_M))
+    margin_m = float(cfg.get("frame_align_flight_margin_m", FLIGHT_ALIGN_MARGIN_M))
+    memo = {} if memo is None else memo
+    pics = memo.setdefault("#pictures", {})
+
+    def picture(fp, read):
+        """A frame's kept picture (decoded once a call), or made now if `read`."""
+        kov = _flight_keys(fp, ortho_fp, dsm, cfg, memo)[2]
+        got = pics.get(kov)
+        if got is None:
+            got = stashed_overlay(fp, ortho_fp, dsm, cfg, key=kov)
+            if got is None and read:
+                got = frame_overlay(fp, ortho_fp, dsm, cfg)
+            if got is not None:
+                pics[kov] = got
+        return got
+    rgba, (x0, y0), step = picture(frame_fp, True)
+    h, w = rgba.shape[:2]
     ogsd = float(min(CF.gsd_m(og, og.raw_w / 2.0, og.raw_h / 2.0)))
-    step = max(1.0, res_m / max(ogsd, 1e-9))
+    m = int(round(margin_m / (step * ogsd)))
+    wx0, wy0 = x0 - m * step, y0 - m * step
+    T = np.zeros((h + 2 * m, w + 2 * m, 4), np.uint8)
+    jinv = np.linalg.inv(_m_per_px(og, x0 + w * step / 2.0, y0 + h * step / 2.0))
+    anchors = []
+    for d, _e, _n, fp in _flight_near(frame_fp, max_m):
+        state, fc = _flight_state(fp, ortho_fp, dsm, cfg, memo)
+        if state in ("ok", "flight"):
+            anchors.append((0 if state == "ok" else 1, -(fc.get("score") or 0.0), d, fp, fc))
+    anchors.sort(key=lambda a: a[:3])
+    rv = rgba[..., 3] > 0
+    n_rv = max(1, int(rv.sum()))
+    used, n_flight, unread = [], 0, []
+
+    def lay(fp, fc, got):
+        a_, (ax0, ay0), _st = got
+        dx, dy = jinv @ np.array([fc["dE"], fc["dN"]], np.float64)
+        ox, oy = int(round((ax0 + dx - wx0) / step)), int(round((ay0 + dy - wy0) / step))
+        yy0, xx0 = max(0, oy), max(0, ox)
+        yy1, xx1 = min(T.shape[0], oy + a_.shape[0]), min(T.shape[1], ox + a_.shape[1])
+        if yy1 <= yy0 or xx1 <= xx0:
+            return False
+        sub = T[yy0:yy1, xx0:xx1]
+        src = a_[yy0 - oy:yy1 - oy, xx0 - ox:xx1 - ox]
+        put = (src[..., 3] > 0) & (sub[..., 3] == 0)
+        if not put.any():
+            return False
+        sub[put] = src[put]
+        return True
+
+    def cover():
+        return float(((T[m:m + h, m:m + w, 3] > 0) & rv).sum()) / n_rv
+    for gen, _s, d, fp, fc in anchors:
+        got = picture(fp, False)
+        if got is None:
+            unread.append((gen, d, fp, fc))
+            continue
+        if lay(fp, fc, got):
+            used.append(os.path.basename(str(fp)))
+            n_flight += gen
+    # an aligned frame whose picture was not kept (another session, or dropped
+    # from the stash) is read again only while the frame is not covered
+    min_cover = float(cfg.get("frame_align_flight_min_cover", FLIGHT_ALIGN_MIN_COVER))
+    for gen, d, fp, fc in sorted(unread, key=lambda u: u[:2]):
+        if cover() >= max(min_cover, 0.8) or not cfg.get("frame_align_flight_read", True):
+            break
+        try:
+            got = picture(fp, True)
+        except Exception as e:
+            logging.info("[dsm] anchor %s left out: %s", os.path.basename(str(fp)), e)
+            continue
+        if lay(fp, fc, got):
+            used.append(os.path.basename(str(fp)))
+            n_flight += gen
+    return {"rgba": rgba, "x0": x0, "y0": y0, "step": step, "T": T, "m": m, "cover": cover(), "used": used,
+            "flight": n_flight}
+
+
+def _flight_attempt(frame_fp, ortho_fp, dsm, cfg, og, CF, canvas=None, memo=None):
+    """One registration of a frame on the aligned frames of its flight that are
+    known now (no new frame is read). The dict of frame_correction, plus
+    "anchors", "cover" and "source"."""
+    out = {"dE": 0.0, "dN": 0.0, "rot_deg": 0.0, "score": None, "agree_m": None, "ok": False, "why": "",
+           "anchors": [], "cover": 0.0, "source": "frame"}
     try:
-        rgba, (x0, y0), _st = overlay_on(og, frame_fp, dsm, base, step=step)   # the frame at its GPS position
+        c = canvas or _flight_canvas(frame_fp, ortho_fp, dsm, cfg, og, CF, memo)
     except Exception as e:
         out["why"] = f"the frame could not be read ({e})"
         out["transient"] = True
         return out
-    h, w = rgba.shape[:2]
-    m = int(round(margin_m / (step * ogsd)))
-    win = (x0 - m * step, y0 - m * step, x0 + (w + m) * step, y0 + (h + m) * step)
-    T = np.zeros((h + 2 * m, w + 2 * m, 4), np.uint8)
-    used = []
-    for fp, fc in sorted(anchors, key=lambda a: a[1].get("score") or 0.0, reverse=True):
-        kfp = os.path.normcase(os.path.abspath(str(fp)))
-        try:
-            a_, (px, py), _s = overlay_on(og, fp, dsm, dict(base, camera_shift={kfp: (fc["dE"], fc["dN"])}),
-                                          step=step, window=win)
-        except Exception as e:
-            logging.info("[dsm] anchor %s left out: %s", os.path.basename(str(fp)), e)
-            continue
-        ox, oy = int(round((px - win[0]) / step)), int(round((py - win[1]) / step))
-        yy0, xx0 = max(0, oy), max(0, ox)
-        yy1, xx1 = min(T.shape[0], oy + a_.shape[0]), min(T.shape[1], ox + a_.shape[1])
-        if yy1 <= yy0 or xx1 <= xx0:
-            continue
-        sub = T[yy0:yy1, xx0:xx1]
-        src = a_[yy0 - oy:yy1 - oy, xx0 - ox:xx1 - ox]
-        put = (src[..., 3] > 0) & (sub[..., 3] == 0)          # the best-scored anchor stays on top
-        if put.any():
-            sub[put] = src[put]
-            used.append(os.path.basename(str(fp)))
-    out["anchors"] = used
-    Treal = T[..., 3] > 0
-    T8 = np.ascontiguousarray(T[..., :3])
-    rv0 = rgba[..., 3] > 0
-    cover = float((Treal[m:m + h, m:m + w] & rv0).sum()) / max(1, int(rv0.sum()))
-    out["cover"] = round(cover, 3)
-    if len(used) < n_min or cover < float(cfg.get("frame_align_flight_min_cover", FLIGHT_ALIGN_MIN_COVER)):
-        out["why"] = (f"the {len(used)} aligned frame(s) of the flight cover {100 * cover:.0f}% of it")
-        out["source"] = f"on {len(used)} frames of the same flight"
-        with _FC_LOCK:
-            _FC_CACHE[key] = dict(out)
+    margin_m = float(cfg.get("frame_align_flight_margin_m", FLIGHT_ALIGN_MARGIN_M))
+    agree = float(cfg.get("frame_align_agree_m", FRAME_ALIGN_AGREE_M))
+    out.update(anchors=list(c["used"]), cover=round(c["cover"], 3),
+               source=f"on {len(c['used'])} frames of the same flight")
+    if not c["used"] or c["cover"] < float(cfg.get("frame_align_flight_min_cover", FLIGHT_ALIGN_MIN_COVER)):
+        out["why"] = f"the {len(c['used'])} aligned frame(s) of the flight around it cover {100 * c['cover']:.0f}% of it"
         return out
+    T = c["T"]
     # the exhaustive search keeps only poses with min_canopy_frac of the frame's
     # BOX on real target pixels (0.5): an orthomosaic is real everywhere, but the
     # frames of a flight leave empty corners around a tilted frame, so the gate
     # is lowered here; the two engines must still agree
-    out = _align_on(og, rgba, T8, Treal, m, x0, y0, step, margin_m, agree, out, CF,
-                    "the aligned frames of the flight hardly cover it",
+    out = _align_on(og, c["rgba"], np.ascontiguousarray(T[..., :3]), T[..., 3] > 0, c["m"], c["x0"], c["y0"],
+                    c["step"], margin_m, agree, out, CF, "the aligned frames of the flight hardly cover it",
                     engine_cfg={"min_canopy_frac": float(cfg.get("frame_align_flight_min_frac", 0.25))})
-    out["source"] = f"on {len(used)} frames of the same flight"
     floor = float(cfg.get("frame_align_flight_min_score", FLIGHT_ALIGN_MIN_SCORE))
     if out.get("ok") and (out.get("score") or 0.0) < floor:
         out["ok"] = False
         out["why"] = f"the engines agree but score only {out['score']:.2f} (under {floor:.2f})"
-    with _FC_LOCK:
-        _FC_CACHE[key] = dict(out)
     return out
+
+
+def _flight_trials(todo, ortho_fp, dsm, cfg, n, memo=None, exclude=()):
+    """The frames of the flight worth reading to anchor `todo` (frames that
+    failed on the orthomosaic), best first, at most n. First the ones known to
+    be aligned whose picture is not kept (a sure anchor for one read); then the
+    ones never read: those that overlap a frame of `todo` most (by GPS, the
+    footprint taken from that frame's own picture), and less the more frames
+    around them already failed -- they see the same changed canopy."""
+    from . import canopy_finder as CF
+    max_m = float(cfg.get("frame_align_flight_m", FLIGHT_ALIGN_M))
+    bad_r = float(cfg.get("frame_align_flight_bad_m", 25.0))
+    og = CF.frame_for(ortho_fp)
+    ogsd = float(min(CF.gsd_m(og, og.raw_w / 2.0, og.raw_h / 2.0)))
+    cand, sure, bad = {}, {}, {}
+    for f in todo:
+        kov = _flight_keys(f, ortho_fp, dsm, cfg, memo)[2]
+        got = stashed_overlay(f, ortho_fp, dsm, cfg, key=kov)
+        # the picture's box is that of a turned frame: about its footprint, in m
+        wm, hm = (got[0].shape[1] * ogsd * got[2], got[0].shape[0] * ogsd * got[2]) if got is not None else (70.0, 90.0)
+        paths, E, N = _flight_positions(f)
+        me = os.path.normcase(os.path.abspath(str(f)))
+        idx = next((i for i, p in enumerate(paths) if os.path.normcase(os.path.abspath(p)) == me), None)
+        if idx is None:
+            continue
+        bad[me] = (float(E[idx]), float(N[idx]))
+        for d, dE, dN, p in _flight_near(f, max_m):
+            k = os.path.normcase(os.path.abspath(p))
+            state, _fc = _flight_state(p, ortho_fp, dsm, cfg, memo)
+            pos = (float(E[idx]) + dE, float(N[idx]) + dN)
+            ov = max(0.0, 1.0 - abs(dE) / wm) * max(0.0, 1.0 - abs(dN) / hm)
+            if state == "bad":
+                bad[k] = pos
+            elif state == "new":
+                if ov > cand.get(k, (0.0,))[0]:
+                    cand[k] = (ov, p, pos)
+            elif ov > sure.get(k, (0.0,))[0]:
+                with _OV_LOCK:
+                    kept = _flight_keys(p, ortho_fp, dsm, cfg, memo)[2] in _OV_STASH
+                if not kept:
+                    sure[k] = (ov, p)
+    out = [p for k, (ov, p) in sorted(sure.items(), key=lambda kv: -kv[1][0]) if k not in exclude and ov > 0.05]
+    ranked = []
+    for k, (ov, p, pos) in cand.items():
+        if k in bad or k in exclude or ov <= 0.05:
+            continue
+        nb = sum(1 for q in bad.values() if math.hypot(q[0] - pos[0], q[1] - pos[1]) <= bad_r)
+        ranked.append((ov / (1.0 + nb), p))
+    ranked.sort(key=lambda r: -r[0])
+    return (out + [p for _s, p in ranked])[:max(0, int(n))]
+
+
+def flight_align_frames(frames, ortho_fp, dsm, cfg=None, workers=1, cancel=None, progress=None):
+    """Align raw frames that would not align on the orthomosaic on the frames
+    of their own flight: {frame path: the dict of frame_correction, plus
+    "anchors", "cover", "source"}.
+
+    The aligned frames of the flight around a frame are laid on the
+    orthomosaic's grid from the pictures kept by the search (no frame is read
+    for that) and the frame is registered on them with both engines. The
+    best-covered frame goes first, and a frame aligned this way is an anchor
+    for the next ones, so the alignment grows from the aligned frames into
+    the patch of canopy that changed. Only when no frame is covered are new
+    frames read, `workers` at a time, the likeliest anchors first
+    (_flight_trials), frame_align_flight_try of them at most."""
+    from . import canopy_finder as CF
+    cfg = cfg or {}
+    out, todo = {}, []
+    for fp in dict.fromkeys(frames):
+        with _FC_LOCK:
+            hit = _FC_CACHE.get(_fl_key(fp, ortho_fp, dsm, cfg))
+        if hit is not None and hit.get("ok"):
+            out[fp] = dict(hit)
+        else:
+            todo.append(fp)
+    og = CF.frame_for(ortho_fp)
+    if og is None or og.kind != "geotiff":
+        for fp in todo:
+            out[fp] = {"ok": False, "why": "the orthomosaic is not georeferenced", "anchors": [], "cover": 0.0}
+        return out
+    budget = int(cfg.get("frame_align_flight_try", FLIGHT_ALIGN_TRY))
+    # new frames are read a few at a time: around tree28, 4 to 8 were enough whatever
+    # the batch (2 to 4 of them aligned), and 12 at once read 12
+    batch = max(1, min(int(workers or 1), 6))
+    stopped = (lambda: bool(cancel is not None and cancel()))
+    last, read = {}, 0
+    asked = set()                   # the new frames read in this call (one that cannot be read is not asked twice)
+    memo = {}                       # this call's keys and decoded pictures
+    quiet = dict(cfg, frame_align_flight_read=False)
+    while todo and not stopped():
+        # every frame the anchors known now cover, the best covered first
+        failed_now, canvases = set(), {}
+        while todo and not stopped():
+            best = None
+            for fp in todo:
+                if fp in failed_now:
+                    continue
+                c = canvases.get(fp)
+                if c is None:
+                    try:
+                        c = canvases[fp] = _flight_canvas(fp, ortho_fp, dsm, quiet, og, CF, memo)
+                    except Exception as e:
+                        last[fp] = {"ok": False, "why": f"the frame could not be read ({e})", "anchors": [],
+                                    "cover": 0.0, "transient": True}
+                        failed_now.add(fp)
+                        continue
+                if best is None or c["cover"] > best[1]["cover"]:
+                    best = (fp, c)
+            if best is None:
+                break
+            fp, c = best
+            fc = _flight_attempt(fp, ortho_fp, dsm, cfg, og, CF, canvas=c, memo=memo)
+            last[fp] = fc
+            if fc.get("ok"):
+                with _FC_LOCK:
+                    _FC_CACHE[_flight_keys(fp, ortho_fp, dsm, cfg, memo)[1]] = dict(fc)
+                out[fp] = fc
+                todo.remove(fp)
+                failed_now.clear()                # one more anchor: the others are tried again,
+                canvases.clear()                  # on pictures laid again
+                if progress is not None:
+                    progress(f"{os.path.basename(str(fp))} aligned on {len(fc['anchors'])} frame(s) of its flight")
+            else:
+                failed_now.add(fp)
+        if not todo or stopped() or read >= budget or not cfg.get("frame_align_flight_read", True):
+            break
+        new = _flight_trials(todo, ortho_fp, dsm, cfg, min(batch, budget - read), memo, asked)
+        asked.update(os.path.normcase(os.path.abspath(str(p))) for p in new)
+        if not new:
+            break
+        if progress is not None:
+            progress(f"reading {len(new)} more frame(s) of the flight")
+        read += len(new)
+
+        def trial(p):
+            try:
+                if _flight_state(p, ortho_fp, dsm, cfg, memo)[0] in ("ok", "flight"):
+                    frame_overlay(p, ortho_fp, dsm, cfg)        # known aligned: only its picture is missing
+                else:
+                    frame_correction(p, ortho_fp, dsm, cfg)     # read once; its picture and result are kept
+            except Exception as e:
+                logging.info("[dsm] %s not usable as an anchor: %s", os.path.basename(str(p)), e)
+        if batch > 1 and len(new) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(batch, len(new))) as ex:
+                list(ex.map(trial, new))
+        else:
+            for p in new:
+                trial(p)
+    for fp in todo:
+        fc = dict(last.get(fp) or {"ok": False, "why": "no aligned frame of the flight around it", "anchors": [],
+                                   "cover": 0.0})
+        fc["read"] = read
+        if not fc.get("transient"):
+            with _FC_LOCK:
+                _FC_CACHE[_fl_key(fp, ortho_fp, dsm, cfg)] = dict(fc, final=True)
+        out[fp] = fc
+    return out
+
+
+def flight_correction(frame_fp, ortho_fp, dsm, cfg=None):
+    """One frame that will not align on the orthomosaic, aligned on its own
+    flight (flight_align_frames; what that found for it before is kept)."""
+    cfg = cfg or {}
+    with _FC_LOCK:
+        hit = _FC_CACHE.get(_fl_key(frame_fp, ortho_fp, dsm, cfg))
+    if hit is not None and (hit.get("ok") or hit.get("final")):
+        return dict(hit)
+    return flight_align_frames([frame_fp], ortho_fp, dsm, cfg, workers=int(cfg.get("workers") or 4))[frame_fp]
+
+
+def flight_keep(cfg, frame_fp, ortho_fp):
+    """What a search hands back about a frame for the flight alignment: its own
+    alignment on the orthomosaic and its alignment picture -- {"fc", "overlay"}
+    (plain data, a few tens of KB), or None."""
+    cfg = cfg or {}
+    if not cfg.get("dsm"):
+        return None
+    dsm = open_dsm(cfg["dsm"], cfg.get("dsm_surface_offset") or 0.0)
+    with _FC_LOCK:
+        fc = _FC_CACHE.get(_fc_key(frame_fp, ortho_fp, dsm, cfg))
+    blob = export_overlay(frame_fp, ortho_fp, dsm, cfg)
+    if fc is None and blob is None:
+        return None
+    return {"fc": dict(fc) if fc is not None else None, "overlay": blob}
+
+
+def flight_remember(cfg, frame_fp, ortho_fp, keep):
+    """Take in what flight_keep handed back (from a worker process)."""
+    cfg = cfg or {}
+    if not keep or not cfg.get("dsm"):
+        return
+    dsm = open_dsm(cfg["dsm"], cfg.get("dsm_surface_offset") or 0.0)
+    if keep.get("fc") is not None:
+        remember_correction(frame_fp, ortho_fp, dsm, cfg, keep["fc"])
+    if keep.get("overlay") is not None:
+        import_overlay(frame_fp, ortho_fp, dsm, cfg, keep["overlay"])
 
 
 _OO_CACHE = {}

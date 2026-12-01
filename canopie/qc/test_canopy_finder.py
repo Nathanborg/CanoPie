@@ -1840,34 +1840,99 @@ def test_the_worker_places_a_crown_without_image_shift_by_the_others_of_the_run(
 
 def test_only_a_crown_with_no_aligned_frame_is_searched_again_on_its_own_flight(qapp, monkeypatch):
     """The flight pass: a crown that has a frame aligned on the mosaic keeps its
-    results (no cost); a crown none of whose frames aligned has them searched
-    again with frame_align_flight on (tree28 at BCI, 2026-11-30)."""
+    results (no cost); a crown none of whose frames aligned has them aligned on
+    their own flight and is searched again in the ones that aligned -- the
+    others stay as the first search left them (tree28 at BCI, 2026-11-30)."""
     from types import SimpleNamespace
     from .. import canopy_finder_dialog as D
+    from .. import dsm_geometry as DG
 
     def res(fp, note, status="geo"):
-        return SimpleNamespace(target_fp=fp, status=status, extra={"frame_align": note})
+        return SimpleNamespace(target_fp=fp, status=status, extra={"frame_align": note},
+                               raw_pts=None if status.startswith("outside") else np.zeros((4, 2)))
     ok = "frame aligned on the mosaic (+12.1 m E, -0.6 m N; two methods 0.2 m apart, score 0.29)"
     bad = "frame not aligned on the mosaic (StackReg and the exhaustive search disagree by 77.4 m)"
     w = D.CanopyFindWorker("src.tif", [], {}, {"dsm": "dsm.tif", "frame_align": True})
     a1, a2 = res("a1.jpg", ok, "found"), res("a2.jpg", bad)
-    b1, b2, b3 = res("b1.jpg", bad), res("b2.jpg", bad), res("b3.jpg", bad, "outside_frame")
+    b1, b2, b3, b4 = res("b1.jpg", bad), res("b2.jpg", bad), res("b3.jpg", bad, "outside_frame"), res("b4.jpg", bad)
+    c1, c2 = res("c1.jpg", ok, "outside_frame"), res("c2.jpg", bad)          # C: aligned, but not on the crown
     assert w._unaligned(a2) and w._unaligned(b1) and not w._unaligned(a1) and not w._unaligned(b3)
     assert not D.CanopyFindWorker("s", [], {}, {"dsm": "d", "frame_align": True, "flight_pass": False})._unaligned(b1)
-    ta, tb = {"fp": "x", "group": "A"}, {"fp": "y", "group": "B"}
-    results = [(a1, ta), (a2, ta), (b1, tb), (b2, tb), (b3, tb)]
-    unaligned = [(a2, ta), (b1, tb), (b2, tb)]
-    calls, emitted = [], []
+    ta, tc = {"fp": "a.jpg", "group": "A"}, {"fp": "c2.jpg", "group": "C"}
+    tb = [{"fp": n, "group": "B"} for n in ("b1.jpg", "b2.jpg", "b4.jpg")]
+    results = [(a1, ta), (a2, ta), (b1, tb[0]), (b2, tb[1]), (b3, tb[0]), (b4, tb[2]), (c1, tc), (c2, tc)]
+    unaligned = [(a2, ta), (b1, tb[0]), (b2, tb[1]), (b4, tb[2]), (c2, tc)]
+    asked, calls, emitted = [], [], []
 
-    def fake(ctx, fp, ax, cfg, cancel=None):
-        calls.append((ctx, fp, cfg.get("frame_align_flight")))
+    def fake_align(frames, ortho_fp, dsm, cfg=None, workers=1, cancel=None, progress=None):
+        asked.append((sorted(frames), ortho_fp))
+        return {fp: {"ok": fp != "b4.jpg"} for fp in frames}          # b4 could not be aligned
+
+    def fake_find(ctx, fp, ax, cfg, cancel=None):
+        calls.append((ctx, fp, cfg.get("frame_align_flight"), cfg.get("flight_keep")))
         return res(fp, ok.replace("score 0.29)", "score 0.27, on 8 frames of the same flight)"))
-    monkeypatch.setattr(D.CF, "find_in_target", fake)
+    monkeypatch.setattr(DG, "open_dsm", lambda *a, **k: object())
+    monkeypatch.setattr(DG, "flight_align_frames", fake_align)
+    monkeypatch.setattr(D.CF, "find_in_target", fake_find)
     w.result.connect(lambda r, t: emitted.append((r.target_fp, r.extra["frame_align"][:19], t["group"])))
-    w._flight_pass(unaligned, results, [("ctxA", ta), ("ctxB", tb)], 2)
+    w._flight_pass(unaligned, results, [("ctxA", ta), ("ctxB", tb[0]), ("ctxC", tc)], 2,
+                   {"A": "src.tif", "B": "src.tif", "C": "other.tif"})
     qapp.processEvents()                       # results emitted from the pass's threads are queued
-    # only crown B (no aligned frame) is searched again, on both its frames, with the flight on
-    assert sorted(calls) == [("ctxB", "y", True), ("ctxB", "y", True)]
+    # A has an aligned frame holding it: nothing done. B and C (its only aligned
+    # frame misses the crown) are aligned on their flight, each on its own mosaic
+    assert sorted(asked) == [(["b1.jpg", "b2.jpg", "b4.jpg"], "src.tif"), (["c2.jpg"], "other.tif")]
+    assert sorted(calls) == [("ctxB", "b1.jpg", True, False), ("ctxB", "b2.jpg", True, False),
+                             ("ctxC", "c2.jpg", True, False)]
     assert ("a2.jpg", "frame not aligned o", "A") in emitted                 # A kept as it was
-    assert sum(1 for fp, note, g in emitted if g == "B" and note == "frame aligned on th") == 2
-    assert len(emitted) == 3
+    assert ("b4.jpg", "frame not aligned o", "B") in emitted                 # not aligned: not searched again
+    assert sum(1 for fp, note, g in emitted if note == "frame aligned on th") == 3 and len(emitted) == 5
+
+
+def test_the_band_count_of_a_picture_is_read_once(tmp_path, monkeypatch):
+    """Asked four times a search: opening a 52 MB JPEG on a cloud drive took
+    0.6 s each time (2026-11-30)."""
+    from PIL import Image
+    fp = str(tmp_path / "frame.jpg")
+    cv2.imwrite(fp, np.zeros((20, 30, 3), np.uint8))
+    opened = []
+    real = Image.open
+
+    def counting(path, *a, **k):
+        opened.append(path)
+        return real(path, *a, **k)
+    monkeypatch.setattr(Image, "open", counting)
+    assert [CF.file_band_count(fp) for _ in range(4)] == [3, 3, 3, 3] and len(opened) == 1
+
+
+def test_a_reduced_decode_made_in_another_process_is_not_read_again(tmp_path, monkeypatch):
+    """The search of a frame that did not align hands its 1/8 decode back with
+    the result: the flight pass searches the crown again in that frame without
+    reading its file a second time (6-8 s from a cloud drive), and the reduced
+    decodes stay within the decode budget."""
+    import pickle
+    fp = str(tmp_path / "frame.jpg")
+    cv2.imwrite(fp, np.random.default_rng(1).integers(0, 255, (80, 120, 3)).astype(np.uint8))
+    with CF._FULL_LOCK:
+        saved = dict(CF._FULL_CACHE)
+        CF._FULL_CACHE.clear()
+    try:
+        a = CF._decode_reduced(fp, 8)
+        kept = CF.reduced_kept(fp)
+        assert list(kept) == [8] and CF.reduced_kept(str(tmp_path / "other.jpg")) is None
+        kept = pickle.loads(pickle.dumps(kept))
+        with CF._FULL_LOCK:
+            CF._FULL_CACHE.clear()                             # the other process
+        CF.remember_reduced(fp, kept)
+
+        def no_read(*a_, **k):
+            raise AssertionError("the file was read again")
+        monkeypatch.setattr(np, "fromfile", no_read)
+        assert np.array_equal(CF._decode_reduced(fp, 8), a)
+        monkeypatch.setattr(CF, "_FULL_BYTES", 2 * a.nbytes + 10)
+        for i in range(3):
+            CF._full_put(("x", i), np.zeros_like(a))
+        assert len(CF._FULL_CACHE) == 2 and ("x", 2) in CF._FULL_CACHE
+    finally:
+        with CF._FULL_LOCK:
+            CF._FULL_CACHE.clear()
+            CF._FULL_CACHE.update(saved)

@@ -737,9 +737,41 @@ def _decode_reduced(path, k):
     if arr is None:
         raise ValueError(f"cannot decode {os.path.basename(path)}")
     arr = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB) if arr.ndim == 3 else arr[:, :, None]
-    with _FULL_LOCK:
-        _FULL_CACHE[key] = arr
+    _full_put(key, arr)
     return arr
+
+
+def _full_put(key, arr):
+    """Keep a decoded image, the oldest ones dropped past _FULL_BYTES (the
+    reduced decodes were never dropped: 6 MB a Phase One frame, every frame of
+    a run)."""
+    with _FULL_LOCK:
+        _FULL_CACHE.pop(key, None)
+        _FULL_CACHE[key] = arr
+        total = sum(int(getattr(a, "nbytes", 0)) for a in _FULL_CACHE.values())
+        while len(_FULL_CACHE) > 1 and total > _FULL_BYTES:
+            old = _FULL_CACHE.pop(next(iter(_FULL_CACHE)))
+            total -= int(getattr(old, "nbytes", 0))
+
+
+def reduced_kept(path, max_bytes=16 * 1024 * 1024):
+    """The reduced decodes of a JPEG this process holds ({k: array}; the small
+    ones only), to hand to another process -- or None."""
+    base = (os.path.normcase(os.path.abspath(path)), _mtime(path), "reduced")
+    with _FULL_LOCK:
+        out = {key[3]: a for key, a in _FULL_CACHE.items()
+               if isinstance(key, tuple) and len(key) == 4 and key[:3] == base and a.nbytes <= max_bytes}
+    return out or None
+
+
+def remember_reduced(path, kept):
+    """Take in reduced decodes another process made (reduced_kept): the file is
+    then not read again here."""
+    for k, a in (kept or {}).items():
+        try:
+            _full_put((os.path.normcase(os.path.abspath(path)), _mtime(path), "reduced", int(k)), np.asarray(a))
+        except Exception:
+            logging.debug("[canopy_finder] remember_reduced failed", exc_info=True)
 
 
 def _is_jpeg(path):
@@ -810,17 +842,31 @@ def _probe(path):
         return None
 
 
+_BAND_COUNT = {}              # (path, mtime) -> bands of a non-TIFF file
+
+
 def file_band_count(path):
     p = _probe(path)
     if p is not None and p.count:
         return int(p.count)
     if not _is_tiff(path):
+        # asked four times a search: opening a 52 MB Phase One JPEG on a cloud
+        # drive took 0.6 s each time (2.5 s of a 5.7 s search, 2026-11-30)
+        key = (os.path.normcase(os.path.abspath(str(path))), _mtime(path))
+        n = _BAND_COUNT.get(key)
+        if n is not None:
+            return n
         try:
             from PIL import Image
             with Image.open(path) as im:
-                return len(im.getbands())
+                n = len(im.getbands())
         except Exception:
-            pass
+            n = None
+        if n is not None:
+            if len(_BAND_COUNT) > 20000:
+                _BAND_COUNT.clear()
+            _BAND_COUNT[key] = n
+            return n
     return int(_decode(path).shape[2])
 
 
@@ -1672,6 +1718,17 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
             and not res.extra.get("dsm_kept") and str(mcfg.get("method", "")).lower() != "geo"):
         res.extra.setdefault("registered_pts", np.asarray(res.raw_pts, np.float64).reshape(-1, 2).copy())
         res.extra.setdefault("registered_status", res.status)
+    keep = res.extra.get("flight_keep")
+    if (isinstance(keep, dict) and res.raw_pts is not None and not str(res.status).startswith("outside")
+            and str(res.extra.get("frame_align") or "").startswith("frame not aligned")):
+        # a frame that holds the crown but did not align: if the crown turns out
+        # to have no aligned frame it is searched again in this one, aligned on
+        # its flight -- with the decode made here, not read a second time (6-8 s
+        # from a cloud drive)
+        try:
+            keep["reduced"] = reduced_kept(target_fp)
+        except Exception:
+            logging.debug("[canopy_finder] reduced_kept failed", exc_info=True)
     try:
         return _aligned_projection(src, res, mcfg)
     except Exception:
@@ -1983,6 +2040,16 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
                         if fnote:
                             res.extra["frame_align"] = fnote
                             res.message = (res.message + "; " if res.message else "") + fnote
+                        if cfg.get("flight_keep"):
+                            # for the flight pass (a crown none of whose frames aligned):
+                            # this frame's alignment and its 0.5 m picture, so that no
+                            # frame is read again there (a few tens of KB)
+                            try:
+                                keep = DG.flight_keep(cfg, fr, mo)
+                                if keep:
+                                    res.extra["flight_keep"] = keep
+                            except Exception:
+                                logging.debug("[canopy_finder] flight_keep failed", exc_info=True)
                 dp = DG.dsm_prior(src.geo, tg, src.raw_pts, dcfg)
                 if dp is not None and tg.kind == "exif":
                     # how obliquely this frame sees the crown (camera tilt and roll

@@ -10,15 +10,29 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   a tree dying), is now aligned on the frames of the same flight around it that did align: they are
   laid on the orthomosaic by their own shifts, and the frame is registered on them with both
   engines. On Barro Colorado every frame holding tree28 failed on the November 2024 mosaic (the
-  engines 18-93 m apart on February 2026 frames); on the same-day frames all ten aligned, the
-  engines 0.3-1.9 m apart, and frames that also aligned on the mosaic came out within 0.2-1.3 m
-  of their mosaic shift. Up to 40 frames within 70 m are tried, nearest first; the result is used
-  only with at least 3 of them covering half the frame and a score of 0.15 or more (two frames once
-  agreed on a place 47 m off). It costs 25-80 s a frame (several minutes for the first one of an
-  area), so Find canopy runs it only for a crown none of whose frames aligned, after the other
-  searches: in the BCI flight that was one crown of 55. `flight_pass: False` switches it off.
+  engines 18-93 m apart on February 2026 frames); on the frames of its own flight all of them
+  align. Find canopy runs it only for a crown none of whose frames aligned, after the other
+  searches (in the BCI flight one crown of 55), and it reads no frame the run already read: every
+  alignment keeps its frame's 0.5 m picture (lossless, about 65 KB) and each search hands it back
+  with its result, worker processes included, so a frame is aligned on its flight in 0.2-0.4 s
+  (the first version read up to 40 frames again: 25-80 s a frame). A frame aligned this way
+  anchors the next ones of its crown. Frames of the flight the run never read are read only when
+  nothing covers a frame: at most 16 a crown, 6 at a time, the ones that overlap it most first and
+  the ones next to frames that already failed last (tree28 searched alone: 6 frames). The result
+  is used only when the aligned frames cover half the frame, the two engines agree within 5 m and
+  the score is 0.15 or more. Of 204 BCI frames that had aligned on the mosaic, 197 aligned on
+  their flight, at a median 0.9 m from their mosaic shift (90% within 1.9 m, 3 over 5 m); the two
+  alignments scoring under 0.15 in these tests were 42-50 m off. It needs the flight's overlap:
+  with the flight thinned to 18% forward and 24% side overlap the aligned frames rarely cover
+  half of a failed one (1 of 10 frames aligned; 9 of 22 in the lighter thinnings). The crown is
+  then searched again in the frames that aligned, from the decode its first search made.
+  `flight_pass: False` switches it off.
 
 ### Changed
+- **Raw frames: a search opens its frame less.** The band count of a frame was read four times a
+  search (0.6 s each from a cloud drive: 2.5 s of a 5.7 s search of a frame already read) and is
+  now read once. The reduced decodes of the frames now count in the decode budget (they were never
+  dropped: 6 MB a Phase One frame, every frame of a run).
 - **Crown annotator: death is computed, not asked.** A new built-in question, *crown present* (is
   the reference crown itself still in the outline: yes / partly / no / cannot tell), asked in a
   short call of its own with only the first image and the current one, and two computed fields:
