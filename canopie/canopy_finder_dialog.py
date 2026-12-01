@@ -87,6 +87,12 @@ def _norm(fp):
     return os.path.normcase(os.path.normpath(str(fp))) if fp else ""
 
 
+def _plain_record(rec):
+    """A polygon record as a plain dict (a lazy record pages its points in on .get)."""
+    return {k: rec.get(k) for k in ("points", "coord_space", "image_ref_size", "type", "name")
+            if rec.get(k) is not None}
+
+
 def existing_record(pt, group, fp):
     """(stored key, record) of `group` on image `fp` (either path spelling)."""
     gmap = (getattr(pt, "all_polygons", {}) or {}).get(group) or {}
@@ -522,12 +528,79 @@ class CanopyFindWorker(QtCore.QThread):
         self.source_fp, self.jobs, self.source_ax = source_fp, jobs, source_ax
         self.cfg, self.scan = dict(cfg), scan
         self._cancelled = False
+        #: fp -> [{"group", "src", "dst"}]: crowns of the project outlined on the
+        #: source and on that image (set by the dialog), for the neighbour fallback
+        self.neighbours_of = None
 
     def cancel(self):
         self._cancelled = True
 
+    def _neighbour_records(self, t, results, group_recs):
+        """Other crowns on the source and on t's image: this run's matches there
+        (found or low score) and the project's own outlines (set by the dialog)."""
+        out, seen = [], set()
+        for (r, tt) in results:
+            g = tt["group"]
+            if g == t["group"] or g in seen or _norm(tt["fp"]) != _norm(t["fp"]) or g not in group_recs:
+                continue
+            if r.status not in ("found", "low_score") or r.record_points is None:
+                continue
+            ref = r.image_ref_size
+            ref = dict(ref) if isinstance(ref, dict) else {"w": float(ref[0]), "h": float(ref[1])}
+            out.append({"group": g, "src": group_recs[g], "weight": 1.0 if r.status == "found" else 0.3,
+                        "dst": {"points": np.asarray(r.record_points, float).tolist(), "coord_space": "image",
+                                "image_ref_size": ref}})
+            seen.add(g)
+        if self.neighbours_of is not None:
+            try:
+                for item in self.neighbours_of(t["fp"]) or []:
+                    if item["group"] != t["group"] and item["group"] not in seen:
+                        out.append(dict(item, weight=item.get("weight", 1.0)))
+                        seen.add(item["group"])
+            except Exception:
+                logging.debug("[canopy_finder] project neighbours failed", exc_info=True)
+        return out
+
+    def _held(self, r, t):
+        """Hold a result back for the neighbour fallback? (two georeferenced
+        images, the image shift asked for and not measured)"""
+        sh = (r.extra or {}).get("ortho_shift")
+        return (bool(self.cfg.get("ortho_shift")) and (r.extra or {}).get("pair") == "geotiff"
+                and isinstance(sh, dict) and not sh.get("ok") and not (r.extra or {}).get("neighbours")
+                and not (t.get("cfg") or {}).get("prior_affine"))
+
+    def _flight_on(self):
+        return bool(self.cfg.get("dsm") and self.cfg.get("frame_align") and self.cfg.get("flight_pass", True))
+
+    def _check_on(self):
+        return bool(self.cfg.get("dsm") and self.cfg.get("frame_align") and self.cfg.get("flight_check", True))
+
+    def _confirm_on(self):
+        return bool(self.cfg.get("dsm") and self.cfg.get("frame_align")
+                    and self.cfg.get("frame_align_sr_flight", True))
+
+    @staticmethod
+    def _holds_crown(r):
+        return r.raw_pts is not None and not str(r.status).startswith("outside")
+
+    def _unaligned(self, r):
+        """A raw frame that holds the crown but did not align on the mosaic
+        (held back: the crown may need the flight pass)."""
+        if not (self._flight_on() or self._confirm_on()) or not self._holds_crown(r):
+            return False
+        return str((r.extra or {}).get("frame_align") or "").startswith("frame not aligned")
+
+    @staticmethod
+    def _aligned(r):
+        note = str((r.extra or {}).get("frame_align") or "")
+        return note.startswith(("frame aligned", "frame placed"))
+
     def run(self):
         work = []
+        group_recs = {}
+        for job in self.jobs:
+            if not job.get("source_fp") or _norm(job.get("source_fp")) == _norm(self.source_fp):
+                group_recs[job["group"]] = job["rec"]
         for job in self.jobs:
             if self._cancelled:
                 break
@@ -572,13 +645,49 @@ class CanopyFindWorker(QtCore.QThread):
         done = [0]
         lock = threading.Lock()
         self.used_processes = 0
+        # the image each crown was drawn on (the orthomosaic of its raw frames)
+        src_of = {job["group"]: (job.get("source_fp") or self.source_fp) for job in self.jobs}
+        if self._flight_on() or self._check_on() or self._confirm_on():
+            self.cfg["flight_keep"] = True       # each search hands back its frame's alignment and picture
+
+        results, held, unaligned = [], [], []
+        has_aligned = set()      # crowns with a frame aligned on the mosaic that holds them
 
         def report(r, t, how):
+            keep = (r.extra or {}).pop("flight_keep", None) if getattr(r, "extra", None) else None
+            if keep:
+                try:
+                    from . import dsm_geometry as DG
+                    DG.flight_remember(self.cfg, t["fp"], src_of.get(t["group"], self.source_fp), keep)
+                    CF.remember_reduced(t["fp"], keep.get("reduced"))
+                except Exception:
+                    logging.debug("[canopy_finder] flight_remember failed", exc_info=True)
+            flush = []
             with lock:
                 done[0] += 1
                 k = done[0]
+                results.append((r, t))
+                g = t["group"]
+                hold = self._held(r, t)
+                if hold:
+                    held.append((r, t))
+                elif self._unaligned(r) and (g not in has_aligned or self._confirm_on()):
+                    # held back: StackReg's answer may be confirmed by the frame's flight
+                    # (_confirm_pass); and if no frame of this crown aligns, the frame is
+                    # aligned on its flight and the crown searched again in it (_flight_pass)
+                    unaligned.append((r, t))
+                    hold = True
+                if g not in has_aligned and self._aligned(r) and self._holds_crown(r):
+                    # this crown has an aligned frame: no flight pass for it
+                    has_aligned.add(g)
+                    if not self._confirm_on():
+                        flush = [x for x in unaligned if x[1]["group"] == g]
+                        unaligned[:] = [x for x in unaligned if x[1]["group"] != g]
             self.progress.emit(k, n, f"{t['group']} · {os.path.basename(t['fp'])} · {workers} {how}")
-            self.result.emit(r, t)
+            if not hold:
+                self.result.emit(r, t)
+            for r_, t_ in flush:
+                self.result.emit(r_, t_)
 
         def one(item):
             ctx, t = item
@@ -621,6 +730,23 @@ class CanopyFindWorker(QtCore.QThread):
                 self.progress.emit(done[0], n, f"searching {len(rest)} image(s), {workers} in parallel")
                 with ThreadPoolExecutor(max_workers=workers) as ex:
                     list(ex.map(one, rest))
+            if held and not self._cancelled:
+                self._neighbour_pass(held, results, group_recs, work, workers)
+            if self._check_on() and not self._cancelled:
+                # before the flight pass: a frame the check sets right is an anchor for it
+                self._check_pass(results, work, workers, src_of)
+            # the crowns none of whose frames aligned on the mosaic get the flight pass,
+            # whatever the StackReg check then aligns for them (tree28: 3 of its frames
+            # by StackReg, all 8 on their flight)
+            need = {t["group"] for _r, t in unaligned} - {t["group"] for r, t in results
+                                                          if self._aligned(r) and self._holds_crown(r)}
+            if unaligned and self._confirm_on() and not self._cancelled:
+                unaligned = self._confirm_pass(unaligned, results, work, workers, src_of)
+            if unaligned and self._flight_on():
+                self._flight_pass(unaligned, results, work, workers, src_of, need=need)
+            else:
+                for r_, t_ in unaligned:
+                    self.result.emit(r_, t_)          # as the first search left them
         finally:
             if pool is not None:
                 pool.close(cancel=self._cancelled)
@@ -628,6 +754,242 @@ class CanopyFindWorker(QtCore.QThread):
             from . import canopy_finder_meta as _M
             _M.save()
         self.progress.emit(n, n, "")
+
+    def _check_pass(self, results, work, workers, src_of=None):
+        """Every raw frame that aligned on the mosaic is checked against the
+        aligned frames of its own flight (dsm_geometry.flight_check_frames,
+        on the pictures the searches handed back: no frame is read). Two
+        engines can agree on a wrong place on a mosaic of another year --
+        P0194077 at BCI, 39 m off, put tree46 on another crown -- and the
+        frames taken around it the same day tell. Where the flight overrules
+        the mosaic, the crowns searched in that frame are searched in it
+        again (one read each), and each new result takes the place of the
+        first one: its target carries "replaces": True. `flight_check: False`
+        in the settings switches it off."""
+        from . import dsm_geometry as DG
+
+        def note(r):
+            return str((getattr(r, "extra", None) or {}).get("frame_align") or "")
+        by_src = {}
+        for i, (r, t) in enumerate(results):
+            if note(r).startswith("frame aligned on the mosaic") and "you moved" not in note(r):
+                by_src.setdefault((src_of or {}).get(t["group"], self.source_fp), []).append(i)
+        n = len({_norm(results[i][1]["fp"]) for idx in by_src.values() for i in idx})
+        if not n:
+            return
+        self.progress.emit(0, n, f"checking {n} aligned frame(s) against their own flight")
+        try:
+            dsm = DG.open_dsm(self.cfg["dsm"], self.cfg.get("dsm_surface_offset") or 0.0)
+        except Exception as e:
+            logging.warning("[canopy_finder] flight check: %s", e)
+            return
+        redo = []
+        for src, idx in by_src.items():
+            if self._cancelled:
+                return
+            try:
+                got = DG.flight_check_frames([results[i][1]["fp"] for i in idx], src, dsm, self.cfg,
+                                             workers=workers, cancel=lambda: self._cancelled,
+                                             progress=lambda m: self.progress.emit(0, n, m))
+            except Exception as e:
+                logging.warning("[canopy_finder] flight check failed: %s", e)
+                continue
+            redo += [i for i in idx if (got.get(results[i][1]["fp"]) or {}).get("state") == "overruled"
+                     and "of the same flight" not in note(results[i][0])]
+        if not redo or self._cancelled:
+            return
+        ctx_by_group = {t["group"]: c for c, t in work}
+
+        def again(i):
+            r, t = results[i]
+            _low_priority()
+            ctx = ctx_by_group.get(t["group"])
+            if self._cancelled or ctx is None:
+                return
+            try:
+                r2 = CF.find_in_target(ctx, t["fp"], t.get("ax"),
+                                       dict(self.cfg, **dict(t.get("cfg") or {}, frame_align_flight=True,
+                                                             flight_keep=False)),
+                                       cancel=lambda: self._cancelled)
+            except Exception as e:
+                logging.warning("[canopy_finder] search after the flight check failed: %s", e)
+                return
+            if r2 is None or self._cancelled:
+                return
+            results[i] = (r2, t)
+            self.progress.emit(0, n, f"{t['group']} · {os.path.basename(t['fp'])} · placed by its flight, "
+                                     f"searched again")
+            self.result.emit(r2, dict(t, replaces=True))
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(redo)))) as ex:
+            list(ex.map(again, redo))
+
+    def _confirm_pass(self, unaligned, results, work, workers, src_of=None):
+        """The frames that hold a crown but did not align on the mosaic because
+        StackReg and the exhaustive search disagreed: StackReg's own answer is
+        checked against the frame's own flight (dsm_geometry.flight_confirm_frames,
+        on the pictures the searches handed back: no frame read), and where the
+        flight lands within 5 m of it the frame is aligned by StackReg and the
+        crown searched in it again (from the decode its first search made).
+        Where the canopy changed between the mosaic and the flight, StackReg is
+        right about half the time and the exhaustive search rarely (BCI run 2).
+        Returns the frames still unaligned (for the flight pass).
+        `frame_align_sr_flight: False` in the settings switches it off."""
+        from . import dsm_geometry as DG
+        by_src = {}
+        for r, t in unaligned:
+            by_src.setdefault((src_of or {}).get(t["group"], self.source_fp), set()).add(t["fp"])
+        n = sum(len(v) for v in by_src.values())
+        if not n:
+            return unaligned
+        try:
+            dsm = DG.open_dsm(self.cfg["dsm"], self.cfg.get("dsm_surface_offset") or 0.0)
+        except Exception as e:
+            logging.warning("[canopy_finder] StackReg check: %s", e)
+            return unaligned
+        self.progress.emit(0, n, f"checking StackReg on {n} unaligned frame(s) against their own flight")
+        ok = set()
+        for src, fps in by_src.items():
+            if self._cancelled:
+                return unaligned
+            try:
+                got = DG.flight_confirm_frames(sorted(fps), src, dsm, self.cfg, workers=workers,
+                                               cancel=lambda: self._cancelled,
+                                               progress=lambda m: self.progress.emit(0, n, m))
+            except Exception as e:
+                logging.warning("[canopy_finder] StackReg check failed: %s", e)
+                continue
+            ok |= {(_norm(src), _norm(fp)) for fp, v in got.items() if (v or {}).get("state") == "confirmed"}
+        redo = [(r, t) for r, t in unaligned
+                if (_norm((src_of or {}).get(t["group"], self.source_fp)), _norm(t["fp"])) in ok]
+        if not redo or self._cancelled:
+            return unaligned
+        ctx_by_group = {t["group"]: c for c, t in work}
+
+        def again(item):
+            r, t = item
+            _low_priority()
+            ctx = ctx_by_group.get(t["group"])
+            if self._cancelled or ctx is None:
+                return item, None
+            try:
+                return item, CF.find_in_target(ctx, t["fp"], t.get("ax"),
+                                               dict(self.cfg, **dict(t.get("cfg") or {}, flight_keep=False)),
+                                               cancel=lambda: self._cancelled)
+            except Exception as e:
+                logging.warning("[canopy_finder] search after the StackReg check failed: %s", e)
+                return item, None
+        done = set()
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(redo)))) as ex:
+            for (r, t), r2 in ex.map(again, redo):
+                r_ = r2 if r2 is not None else r
+                for k, (rr, _tt) in enumerate(results):
+                    if rr is r:
+                        results[k] = (r_, t)
+                        break
+                done.add(id(r))
+                self.progress.emit(0, n, f"{t['group']} · {os.path.basename(t['fp'])} · StackReg confirmed by "
+                                         f"its flight, searched again")
+                self.result.emit(r_, t)
+        return [(r, t) for r, t in unaligned if id(r) not in done]
+
+    def _flight_pass(self, unaligned, results, work, workers, src_of=None, need=None):
+        """A crown none of whose raw frames aligned on the mosaic (the canopy
+        changed between the mosaic and the flight: tree28 at BCI) has those
+        frames aligned on the frames of their own flight
+        (dsm_geometry.flight_align_frames: from the pictures the searches
+        handed back, no frame read for it), and the crown searched again in the
+        ones that aligned -- one read each, as a first search. A crown with an
+        aligned frame keeps its results as they are, at no cost. `need`: the
+        crowns to align anyway (no frame aligned before the StackReg check)."""
+        from . import dsm_geometry as DG
+        ok_groups = {t["group"] for r, t in results if self._aligned(r) and self._holds_crown(r)} - set(need or ())
+        by_group = {}
+        for r, t in unaligned:
+            if t["group"] in ok_groups or self._cancelled:
+                self.result.emit(r, t)
+            else:
+                by_group.setdefault(t["group"], []).append((r, t))
+        if not by_group:
+            return
+        ctx_by_group = {t["group"]: c for c, t in work}
+        n = sum(len(v) for v in by_group.values())
+        self.progress.emit(0, n, f"aligning {n} frame(s) on their own flight "
+                                 f"({len(by_group)} crown(s) with no aligned frame)")
+        redo = []
+        try:
+            dsm = DG.open_dsm(self.cfg["dsm"], self.cfg.get("dsm_surface_offset") or 0.0)
+        except Exception as e:
+            logging.warning("[canopy_finder] flight pass: %s", e)
+            dsm = None
+        for g, items in by_group.items():
+            got = {}
+            if dsm is not None and not self._cancelled:
+                try:
+                    got = DG.flight_align_frames(
+                        [t["fp"] for _r, t in items], (src_of or {}).get(g, self.source_fp), dsm, self.cfg,
+                        workers=workers, cancel=lambda: self._cancelled,
+                        progress=lambda m, g=g: self.progress.emit(0, n, f"{g}: {m}"))
+                except Exception as e:
+                    logging.warning("[canopy_finder] flight alignment of '%s' failed: %s", g, e)
+            for r, t in items:
+                if (got.get(t["fp"]) or {}).get("ok"):
+                    redo.append((r, t))
+                else:
+                    self.result.emit(r, t)        # as the first search left it
+        done = [0]
+        lock = threading.Lock()
+
+        def again(item):
+            r, t = item
+            _low_priority()
+            ctx = ctx_by_group.get(t["group"])
+            if not self._cancelled and ctx is not None:
+                try:
+                    r2 = CF.find_in_target(ctx, t["fp"], t.get("ax"),
+                                           dict(self.cfg, **dict(t.get("cfg") or {}, frame_align_flight=True,
+                                                                 flight_keep=False)),
+                                           cancel=lambda: self._cancelled)
+                    if r2 is not None:
+                        r = r2
+                except Exception as e:
+                    logging.warning("[canopy_finder] flight alignment search failed: %s", e)
+            with lock:
+                done[0] += 1
+                k = done[0]
+            self.progress.emit(k, len(redo), f"{t['group']} · {os.path.basename(t['fp'])} · aligned on its flight")
+            self.result.emit(r, t)
+        if redo:
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+                list(ex.map(again, redo))
+
+    def _neighbour_pass(self, held, results, group_recs, work, workers):
+        """The crowns whose image shift could not be measured, searched again
+        from where the OTHER crowns put them (CF._neighbour_prior); with fewer
+        than three of them the first (free) result stands."""
+        ctx_of = {(id(t), t["group"]): c for c, t in work}
+        ctx_by_group = {t["group"]: c for c, t in work}
+        n = len(held)
+        self.progress.emit(0, n, f"placing {n} crown(s) by the other crowns")
+
+        def again(item):
+            r, t = item
+            _low_priority()
+            if self._cancelled:
+                return
+            neigh = self._neighbour_records(t, results, group_recs)
+            ctx = ctx_of.get((id(t), t["group"])) or ctx_by_group.get(t["group"])
+            if len(neigh) >= 3 and ctx is not None:
+                try:
+                    r2 = CF.find_in_target(ctx, t["fp"], t.get("ax"),
+                                           dict(self.cfg, **dict(t.get("cfg") or {}, neighbour_records=neigh)),
+                                           cancel=lambda: self._cancelled)
+                    if r2 is not None:
+                        r = r2
+                except Exception as e:
+                    logging.warning("[canopy_finder] neighbour search failed: %s", e)
+            self.result.emit(r, t)
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            list(ex.map(again, held))
 
     def _locate(self, work, workers, pair_shifts=None):
         """Locate every target before any search. A GPS-only frame borrows the
@@ -1584,6 +1946,23 @@ class CanopyFinderDialog(QtWidgets.QDialog):
             "saved is the high-resolution one; if the refinement is not confident the coarse match is kept "
             "and the result says so. Untick for the single full-resolution search.")
         g2.addWidget(self.cb_fast, 3, 0, 1, 4)
+        # Two orthomosaics: search near the image's own shift (see CF.DEFAULTS["ortho_shift"])
+        self.cb_ortho_shift = QtWidgets.QCheckBox("Between orthomosaics: search only within")
+        self.cb_ortho_shift.setChecked(True)
+        self.ortho_shift_radius = _dspin(1, 50, D["ortho_shift_radius_m"], suffix=" m")
+        self.ortho_shift_radius.setMaximumWidth(90)
+        _tip = ("When the source and the target are both orthomosaics (or other georeferenced images), the "
+                "target's own shift against the source is measured around the crown first (a wide window, two "
+                "methods that must agree), and the crown is searched only this close to where that shift puts "
+                "it. Orthomosaics of different surveys often sit metres apart, and a wide free search can land "
+                "on a neighbouring crown that looks alike, with a good score. If the shift cannot be measured, "
+                "the usual search radius is used and the result says so. Raw frames are not affected.")
+        self.cb_ortho_shift.setToolTip(_tip); self.ortho_shift_radius.setToolTip(_tip)
+        _os = QtWidgets.QHBoxLayout(); _os.setContentsMargins(0, 0, 0, 0)
+        _os.addWidget(self.cb_ortho_shift); _os.addWidget(self.ortho_shift_radius)
+        _os.addWidget(QtWidgets.QLabel("of the image's own shift")); _os.addStretch(1)
+        g2.addLayout(_os, 4, 0, 1, 5)
+        self.cb_ortho_shift.toggled.connect(self.ortho_shift_radius.setEnabled)
         g2.setColumnStretch(4, 1)
         f.addRow(g2)
         self.method.currentIndexChanged.connect(self._method_changed)
@@ -2730,6 +3109,8 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                 "min_ncc": self.min_score.value(), "frames": self.frames, "workers": self.workers.value(),
                 "source_factor": self.src_res.currentData(), "hist_match_source": self.cb_hist.isChecked(),
                 "coarse_to_fine": self.cb_fast.isChecked(),
+                "ortho_shift": self.cb_ortho_shift.isChecked(),
+                "ortho_shift_radius_m": self.ortho_shift_radius.value(),
                 "dsm": self.dsm_file(), "dsm_z_offset": self.dsm_offset.value(),
                 "dsm_surface_offset": self.dsm_canopy.value(), "frame_align": self.cb_frame_align.isChecked(),
                 # a frame that will not align on the image the crown was drawn on is
@@ -2809,6 +3190,8 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self._src_rec = jobs[0]["rec"]
         self._src_recs = {j["group"]: j["rec"] for j in jobs}
         self.worker = CanopyFindWorker(sfp, jobs, src_ax, cfg, scan, self)
+        if cfg.get("ortho_shift"):
+            self.worker.neighbours_of = self._project_neighbours(sfp)
         self.worker.progress.connect(self._on_progress)
         self.worker.source_ready.connect(self._on_source)
         self.worker.result.connect(self._on_result)
@@ -2822,6 +3205,37 @@ class CanopyFinderDialog(QtWidgets.QDialog):
     def stop(self):
         if self.worker is not None:
             self.worker.cancel()
+
+    def _project_neighbours(self, sfp):
+        """fp -> the project's crowns outlined on the source `sfp` and on that
+        image (point and mask polygons left out): read here, on the GUI thread,
+        and handed to the worker as plain records."""
+        allp = getattr(self.pt, "all_polygons", {}) or {}
+        on_src = {}
+        for g in list(allp):
+            _k, r = existing_record(self.pt, g, sfp)
+            if isinstance(r, dict) and (r.get("type") or "polygon") == "polygon" and len(r.get("points") or []) >= 3                     and not dict.get(r, "is_mask_polygon", False):
+                on_src[g] = _plain_record(r)
+        cache = {}
+
+        def of(fp):
+            key = _norm(fp)
+            if key not in cache:
+                out = []
+                for g, srec in on_src.items():
+                    gmap = allp.get(g) or {}
+                    rec = next((v for k, v in gmap.items() if _norm(k) == key), None)
+                    if isinstance(rec, dict) and len(rec.get("points") or []) >= 3:
+                        out.append({"group": g, "src": srec, "dst": _plain_record(rec), "weight": 1.0})
+                cache[key] = out
+            return cache[key]
+        # the records are read now, not from the worker's thread
+        for t in self._candidate_targets():
+            try:
+                of(t["fp"])
+            except Exception:
+                pass
+        return lambda fp: cache.get(_norm(fp), [])
 
     def _activity(self, text):
         """A worker's progress text -> `activity`, its "(k of n)" as the count."""
@@ -2865,6 +3279,14 @@ class CanopyFinderDialog(QtWidgets.QDialog):
     def _on_result(self, r, t):
         saved = ""
         g = t.get("group", self.group)
+        if t.get("replaces"):
+            # a frame whose alignment on the mosaic its flight set aside, searched again
+            # (CanopyFindWorker._check_pass): this result takes the place of the first
+            t = {k: v for k, v in t.items() if k != "replaces"}
+            for i, (_r0, t0, _s0) in enumerate(self.results):
+                if str(t0.get("group", self.group)) == str(g) and _norm(t0["fp"]) == _norm(t["fp"]):
+                    self._replace_result(i, r)
+                    return
         defer = self._is_raw_frame_result(r) and self.cb_best_frame.isChecked()
         if (r.has_polygon and not t.get("external") and self.cb_save.isChecked() and r.status in SAVABLE
                 and not defer):
@@ -2879,10 +3301,30 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self._add_row(len(self.results) - 1)
         self._set_result_buttons()
 
-    def _add_row(self, i):
+    def _replace_result(self, i, r):
+        """Row i gets a new result for the same crown and image. An outline
+        the first result saved is saved again from the new one; when the new
+        one is not saved by itself (not found), the saved outline stays, as
+        for a rejected row."""
+        _r0, t, saved = self.results[i]
+        g = t.get("group", self.group)
+        if saved in ("saved", "replaced") and r.has_polygon and r.status in SAVABLE:
+            saved = save_found_record(self.pt, g, t["fp"], r.record_points, r.image_ref_size,
+                                      getattr(self.ctxs.get(g, self.ctx), "shape_type", "polygon"), True)
+            if saved in ("saved", "replaced") and t["fp"] not in self._saved_fps:
+                self._saved_fps.append(t["fp"])
+        self.results[i] = [r, t, saved]
+        self._drop_temp_outline(i)
+        self._add_row(i, row=i)
+        self._update_row(i)
+        if self.browser is not None and self.browser.isVisible():
+            self.browser.result_changed(i)
+
+    def _add_row(self, i, row=None):
         r, t, saved = self.results[i]
-        row = self.table.rowCount()
-        self.table.insertRow(row)
+        if row is None:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
         vals = (str(t.get("group", self.group)), os.path.basename(r.target_fp), t.get("root", ""),
                 self._status_text(r)
                 + (f" — {r.message}" if r.message and r.status == "error" else ""),
@@ -3635,10 +4077,12 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                 tg = CF.frame_for(r.target_fp, fetch_missing=False, ax=t.get("ax") or {})
                 if tg is None or tg.kind != "exif":
                     continue
-                aligned = str(r.extra.get("frame_align") or "").startswith("frame aligned")
+                note = str(r.extra.get("frame_align") or "")
+                aligned = note.startswith("frame aligned")
+                moved = bool(r.extra.get("moved")) or "placed by the crown you moved" in note
                 frames.append({"fp": r.target_fp, "tg": tg, "pts": np.array(r.raw_pts, np.float64),
-                               "view_deg": r.extra.get("view_deg"),
-                               "matched": aligned or r.status == "found" or bool(r.extra.get("moved"))})
+                               "view_deg": r.extra.get("view_deg"), "aligned": aligned and not moved,
+                               "moved": moved, "matched": aligned or r.status == "found" or moved})
             if len(frames) < (1 if force else 2):
                 notes.append(f"{g}: only one frame shows it")
                 continue
@@ -3746,12 +4190,14 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                + (f" (whole in no single frame: at most {best * 100:.0f}% inside one)" if best is not None else "")
                + f", {res['seconds']:.1f} s"
                + (f" -> {os.path.basename(out_fp)}" if d.get("written", True) else ""))
+        by = {"user": "placed by the crown you moved", "alignment": "placed by its alignment",
+              "crown": "placed by its crown match only, confirmed by the frames before it"}
         detail = "\n".join(
-            [msg, ""] + [f"{os.path.basename(str(u['fp']))}: view {u['view_deg']:.1f}°, "
-                         f"moved {u['shift_m']:.2f} m by StackReg, {u['covers'] * 100:.0f}% of the crown"
-                         if u.get("view_deg") is not None else
-                         f"{os.path.basename(str(u['fp']))}: moved {u['shift_m']:.2f} m, "
-                         f"{u['covers'] * 100:.0f}% of the crown" for u in res["used"]]
+            [msg, ""] + [f"{os.path.basename(str(u['fp']))}: "
+                         + (f"{by[u['placed_by']]}, " if u.get("placed_by") in by else "")
+                         + (f"view {u['view_deg']:.1f}°, " if u.get("view_deg") is not None else "")
+                         + f"moved {u['shift_m']:.2f} m by StackReg, {u['covers'] * 100:.0f}% of the crown"
+                         for u in res["used"]]
             + [f"{os.path.basename(str(fp))}: left out ({why})" for fp, why in res["skipped"]])
         logging.info("[canopy_finder] %s", detail.replace("\n", " | "))
         self._stitched[g] = {"out_fp": out_fp if d.get("written", True) else None, "coverage": res["coverage"],

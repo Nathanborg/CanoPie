@@ -2826,10 +2826,39 @@ class Annotator(PolygonManager):
         self.stats_tree.setUpdatesEnabled(True)
 
     def _on_tree_clicked(self, item, _col):
-        if item.data(0, self.ROLE_KIND) != "polygon":
+        kind = item.data(0, self.ROLE_KIND)
+        if kind == "label":
+            # a crown's own row: go to it as the Polygon Manager does -- on the
+            # root shown now when the crown is there, else its first image
+            job = self._label_target(item.data(0, self.ROLE_KEY))
+            if job is not None:
+                self.open_polygon(*job, navigate=True)
+            return
+        if kind != "polygon":
             return
         group, fp = item.data(0, self.ROLE_KEY)
         self.open_polygon(group, fp, navigate=True)
+
+    def _label_target(self, label):
+        """(group, filepath) to open for a click on a crown's row."""
+        members = list((getattr(self, "_label_members", None) or {}).get(label) or [])
+        if not members:
+            return None
+        pt = self._project()
+        names = list(getattr(pt, "multispectral_root_names", None) or getattr(pt, "root_names", None) or [])
+        idx = getattr(pt, "current_root_index", None)
+        here = str(names[idx]) if isinstance(idx, int) and 0 <= idx < len(names) else None
+        panel = getattr(self, "panel", None)
+        open_fp = norm_fp(getattr(panel, "filepath", None)) if panel is not None else None
+        order = self._root_order()
+        members.sort(key=lambda t: (order.get(str(t[2]), 10 ** 9), os.path.basename(str(t[1])).lower()))
+        for test in (lambda t: norm_fp(t[1]) == open_fp,          # the image already open
+                     lambda t: here is not None and str(t[2]) == here,   # the root on screen
+                     lambda t: True):                                  # its first image
+            hit = next((t for t in members if test(t)), None)
+            if hit is not None:
+                return hit[0], hit[1]
+        return None
 
     # PolygonManager hooks ProjectTab may call on any polygon manager.
     def set_polygons(self, polygon_groups):

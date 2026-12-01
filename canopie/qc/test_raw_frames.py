@@ -352,6 +352,8 @@ def test_the_annotator_engine_takes_a_raw_frame_date_between_mosaic_dates(tmp_pa
     calls = []
 
     def fake(client, jpg, ctx, model, cache_dir, rubric=None, history=None, current_date=""):
+        if rubric is not None and rubric.focused:      # 'crown present', asked alone
+            return {"crown present": "yes"}, False
         calls.append((current_date, [lab for lab, _j in ctx], jpg))
         return {"leaf_cover": 50.0}, False
     monkeypatch.setattr(ca, "annotate_crown", fake)

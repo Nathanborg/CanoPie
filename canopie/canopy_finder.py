@@ -45,6 +45,25 @@ DEFAULTS = {
                                      # real FLIR / mosaic tests, 2-4x faster; exhaustive is used anyway when
                                      # a frame's heading is unknown (a rotation search StackReg can't do)
     "search_radius_m": 15.0,         # translation searched around the geo-projected crown (GeoTIFF pairs)
+    # Two orthomosaics: the image's own shift around the crown (dsm_geometry.ortho_offset,
+    # two engines that must agree) is measured first, and the crown is searched only
+    # within ortho_shift_radius_m of where that shift puts it. Mosaics of different
+    # surveys sat 2.5 m apart (median, up to 11 m), and a free +-30 m search put 16 %
+    # of the crowns more than 5 m off, on a look-alike neighbour, with a score no
+    # lower than a good match; searched within 5 m of the shift, all 229 came back
+    # (median 1.1 m) and good matches moved 0.3 m (BCI orthomosaics 2014-2025,
+    # 2026-11-28). Off by default; Find canopy turns it on.
+    "ortho_shift": False,
+    "ortho_shift_radius_m": 5.0,
+    # ... and where that shift cannot be measured: the crown is placed by the OTHER
+    # crowns matched on the same pair of images (viewer alignment's local fit of
+    # their outlines, mismatches rejected), then searched within the same radius.
+    # neighbour_records = [{"src": record on the source, "dst": record on the
+    # target, "weight": w}, ...] -- never the crown itself. On the BCI
+    # orthomosaics this fallback put 4 % of the crowns more than 5 m off, as the
+    # image shift did, against 22 % for the free search and 53 % for an automatic
+    # viewer alignment of 12 picked spots (2026-11-29).
+    "neighbour_records": None,
     "angle_range": 5.0,              # +/- degrees (exhaustive), GeoTIFF pairs
     "search_radius_exif_m": 40.0,    # an EXIF-estimated frame on either side (GPS error + camera tilt)
     "angle_range_exif": 20.0,        # (180 when a frame has no heading)
@@ -718,9 +737,41 @@ def _decode_reduced(path, k):
     if arr is None:
         raise ValueError(f"cannot decode {os.path.basename(path)}")
     arr = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB) if arr.ndim == 3 else arr[:, :, None]
-    with _FULL_LOCK:
-        _FULL_CACHE[key] = arr
+    _full_put(key, arr)
     return arr
+
+
+def _full_put(key, arr):
+    """Keep a decoded image, the oldest ones dropped past _FULL_BYTES (the
+    reduced decodes were never dropped: 6 MB a Phase One frame, every frame of
+    a run)."""
+    with _FULL_LOCK:
+        _FULL_CACHE.pop(key, None)
+        _FULL_CACHE[key] = arr
+        total = sum(int(getattr(a, "nbytes", 0)) for a in _FULL_CACHE.values())
+        while len(_FULL_CACHE) > 1 and total > _FULL_BYTES:
+            old = _FULL_CACHE.pop(next(iter(_FULL_CACHE)))
+            total -= int(getattr(old, "nbytes", 0))
+
+
+def reduced_kept(path, max_bytes=16 * 1024 * 1024):
+    """The reduced decodes of a JPEG this process holds ({k: array}; the small
+    ones only), to hand to another process -- or None."""
+    base = (os.path.normcase(os.path.abspath(path)), _mtime(path), "reduced")
+    with _FULL_LOCK:
+        out = {key[3]: a for key, a in _FULL_CACHE.items()
+               if isinstance(key, tuple) and len(key) == 4 and key[:3] == base and a.nbytes <= max_bytes}
+    return out or None
+
+
+def remember_reduced(path, kept):
+    """Take in reduced decodes another process made (reduced_kept): the file is
+    then not read again here."""
+    for k, a in (kept or {}).items():
+        try:
+            _full_put((os.path.normcase(os.path.abspath(path)), _mtime(path), "reduced", int(k)), np.asarray(a))
+        except Exception:
+            logging.debug("[canopy_finder] remember_reduced failed", exc_info=True)
 
 
 def _is_jpeg(path):
@@ -791,17 +842,31 @@ def _probe(path):
         return None
 
 
+_BAND_COUNT = {}              # (path, mtime) -> bands of a non-TIFF file
+
+
 def file_band_count(path):
     p = _probe(path)
     if p is not None and p.count:
         return int(p.count)
     if not _is_tiff(path):
+        # asked four times a search: opening a 52 MB Phase One JPEG on a cloud
+        # drive took 0.6 s each time (2.5 s of a 5.7 s search, 2026-11-30)
+        key = (os.path.normcase(os.path.abspath(str(path))), _mtime(path))
+        n = _BAND_COUNT.get(key)
+        if n is not None:
+            return n
         try:
             from PIL import Image
             with Image.open(path) as im:
-                return len(im.getbands())
+                n = len(im.getbands())
         except Exception:
-            pass
+            n = None
+        if n is not None:
+            if len(_BAND_COUNT) > 20000:
+                _BAND_COUNT.clear()
+            _BAND_COUNT[key] = n
+            return n
     return int(_decode(path).shape[2])
 
 
@@ -1653,6 +1718,17 @@ def find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
             and not res.extra.get("dsm_kept") and str(mcfg.get("method", "")).lower() != "geo"):
         res.extra.setdefault("registered_pts", np.asarray(res.raw_pts, np.float64).reshape(-1, 2).copy())
         res.extra.setdefault("registered_status", res.status)
+    keep = res.extra.get("flight_keep")
+    if (isinstance(keep, dict) and res.raw_pts is not None and not str(res.status).startswith("outside")
+            and str(res.extra.get("frame_align") or "").startswith("frame not aligned")):
+        # a frame that holds the crown but did not align: if the crown turns out
+        # to have no aligned frame it is searched again in this one, aligned on
+        # its flight -- with the decode made here, not read a second time (6-8 s
+        # from a cloud drive)
+        try:
+            keep["reduced"] = reduced_kept(target_fp)
+        except Exception:
+            logging.debug("[canopy_finder] reduced_kept failed", exc_info=True)
     try:
         return _aligned_projection(src, res, mcfg)
     except Exception:
@@ -1736,6 +1812,75 @@ def _aligned_projection(src, res, cfg):
     return res
 
 
+def _ortho_shift(src, tg, target_fp, geo_pts, cfg):
+    """The target orthomosaic's own shift against the source around the crown
+    (dsm_geometry.ortho_offset, measured at the crown itself): {"ok", "dE",
+    "dN" (m), "px" (the shift in target raw px), "agree_m", "why"}."""
+    out = {"ok": False, "why": ""}
+    try:
+        from . import dsm_geometry as DG
+        ll = crown_latlon(src.geo, np.asarray(src.raw_pts, np.float64).mean(axis=0))
+        if ll is None:
+            out["why"] = "the source has no geographic position"
+            return out
+        oo = DG.ortho_offset(src.fp, target_fp, ll[0], ll[1], dict(cfg or {}, ortho_offset_round=5))
+        out.update({k: oo.get(k) for k in ("dE", "dN", "agree_m", "score", "why")}, ok=bool(oo.get("ok")))
+        if out["ok"]:
+            # metres east / north -> target raw px, through lat/lon (any CRS, any
+            # crop or rotation of the target)
+            c = np.asarray(geo_pts, np.float64).mean(axis=0)
+            ll_t = crown_latlon(tg, c)
+            lat2 = ll_t[0] + oo["dN"] / 110574.0
+            lon2 = ll_t[1] + oo["dE"] / (111320.0 * math.cos(math.radians(ll_t[0])))
+            if tg.epsg and int(tg.epsg) != 4326:
+                x, y = _transformer(4326, int(tg.epsg)).transform(lon2, lat2)
+            else:
+                x, y = lon2, lat2
+            q = np.asarray(tg.world_to_px([(float(x), float(y))]), np.float64)[0]
+            out["px"] = [float(q[0] - c[0]), float(q[1] - c[1])]
+    except Exception as exc:
+        logging.info("[canopy_finder] image shift failed: %s", exc)
+        out["why"] = type(exc).__name__
+    return out
+
+
+def _neighbour_prior(src, tg, records, min_pairs=3):
+    """Source raw px -> target raw px around this crown, from other crowns
+    outlined on both images (view_alignment.fit_alignment, local, mismatched
+    pairs rejected): {"A" (2x3), "used", "given"}, or None with fewer than
+    `min_pairs` usable pairs."""
+    if not records:
+        return None
+    from . import view_alignment as VA
+    pairs = []
+    for k, item in enumerate(records):
+        try:
+            a = np.asarray(src.geo.from_record(item["src"]), np.float64).reshape(-1, 2)
+            b = np.asarray(tg.from_record(item["dst"]), np.float64).reshape(-1, 2)
+        except Exception:
+            continue
+        if len(a) != len(b) or len(a) < 3 or not (np.isfinite(a).all() and np.isfinite(b).all()):
+            continue
+        pairs.append({"group": str(item.get("group", k)), "src": a, "dst": b, "status": "found",
+                      "weight": float(item.get("weight", 1.0) or 1.0)})
+    if len(pairs) < min_pairs:
+        return None
+    side = float(np.median([np.ptp(p["src"], axis=0).max() for p in pairs]))
+    try:
+        fit = VA.fit_alignment(pairs, mode="local", min_spots=2, side_px=side)
+    except Exception:
+        logging.info("[canopy_finder] neighbour fit failed", exc_info=True)
+        return None
+    if fit is None:
+        return None
+    c = np.asarray(src.raw_pts, np.float64).mean(axis=0)
+    d = max(8.0, side)
+    P = np.array([c, c + (d, 0.0), c + (0.0, d)])
+    Q = np.asarray(VA.warp_forward(fit["warp"], P), np.float64)
+    A = np.linalg.solve(np.column_stack((P, np.ones(3))), Q).T
+    return {"A": A, "used": int(fit.get("n_used") or len(pairs)), "given": len(pairs)}
+
+
 def _find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
     mcfg = merged_cfg(cfg)
     if not mcfg.get("coarse_to_fine") or mcfg.get("prior_affine") is not None or \
@@ -1769,7 +1914,7 @@ def _find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
     # projection / georeference): offsets, anchoring and the best-frame choice
     # keep working on it
     fine.geo_pts = coarse.geo_pts
-    for k in ("dsm", "frame_align", "pair", "frame", "ax"):
+    for k in ("dsm", "frame_align", "pair", "frame", "ax", "ortho_shift", "neighbours"):
         if k in coarse.extra:
             fine.extra[k] = coarse.extra[k]
     d = np.asarray(fine.raw_pts).mean(axis=0) - np.asarray(coarse.geo_pts).mean(axis=0)
@@ -1895,6 +2040,16 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
                         if fnote:
                             res.extra["frame_align"] = fnote
                             res.message = (res.message + "; " if res.message else "") + fnote
+                        if cfg.get("flight_keep"):
+                            # for the flight pass (a crown none of whose frames aligned):
+                            # this frame's alignment and its 0.5 m picture, so that no
+                            # frame is read again there (a few tens of KB)
+                            try:
+                                keep = DG.flight_keep(cfg, fr, mo)
+                                if keep:
+                                    res.extra["flight_keep"] = keep
+                            except Exception:
+                                logging.debug("[canopy_finder] flight_keep failed", exc_info=True)
                 dp = DG.dsm_prior(src.geo, tg, src.raw_pts, dcfg)
                 if dp is not None and tg.kind == "exif":
                     # how obliquely this frame sees the crown (camera tilt and roll
@@ -1921,6 +2076,29 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
                 geo_pts = map_px(src.geo, tg, src.raw_pts)
                 if cfg.get("dsm") and kind == "exif":
                     res.message = (res.message + "; " if res.message else "") + "DSM not used here (flat model)"
+                if kind == "geotiff" and cfg.get("ortho_shift"):
+                    sh = _ortho_shift(src, tg, target_fp, geo_pts, cfg)
+                    res.extra["ortho_shift"] = sh
+                    if sh.get("ok"):
+                        A0 = A0.copy()
+                        A0[:, 2] += sh["px"]
+                        geo_pts = geo_pts + np.asarray(sh["px"], np.float64)
+                        Rsrc = min(Rsrc, float(cfg.get("ortho_shift_radius_m", 5.0)) / max(1e-6, min(src.gsd)))
+                        note = (f"image shift {math.hypot(sh['dE'], sh['dN']):.1f} m: searched within "
+                                f"{float(cfg.get('ortho_shift_radius_m', 5.0)):g} m of it")
+                    else:
+                        note = f"image shift not measured ({sh.get('why') or 'no agreement'})"
+                        nb = _neighbour_prior(src, tg, cfg.get("neighbour_records"))
+                        if nb is not None:
+                            A0 = nb["A"]
+                            geo_pts = src.raw_pts @ A0[:, :2].T + A0[:, 2]
+                            Rsrc = min(Rsrc, float(cfg.get("ortho_shift_radius_m", 5.0)) / max(1e-6, min(src.gsd)))
+                            res.extra["neighbours"] = {"used": nb["used"], "given": nb["given"]}
+                            note += (f": placed by {nb['used']} other crowns, searched within "
+                                     f"{float(cfg.get('ortho_shift_radius_m', 5.0)):g} m")
+                        else:
+                            note += ": free search"
+                    res.message = (res.message + "; " if res.message else "") + note
         res.geo_pts = geo_pts
         res.extra["ax"], res.extra["frame"] = target_ax, tg
         gcx, gcy = geo_pts.mean(axis=0)

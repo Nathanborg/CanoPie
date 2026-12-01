@@ -261,6 +261,8 @@ def stitch_for_annotator(pt, settings, group, source_fp, frames, max_side=1024, 
             known[_norm(fp)] = (float(m.group(1)), float(m.group(2)))
     rows.sort(key=CanopyFinderDialog._frame_rank, reverse=True)
     spec = [{"fp": r.target_fp, "tg": r.extra["frame"], "pts": r.raw_pts, "view_deg": r.extra.get("view_deg"),
+             "aligned": _norm(r.target_fp) in known and _norm(r.target_fp) not in user,
+             "moved": _norm(r.target_fp) in user or bool(r.extra.get("moved")),
              "matched": _norm(r.target_fp) in known or r.status == "found" or bool(r.extra.get("moved"))}
             for r in rows]
     if not spec:

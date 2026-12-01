@@ -12,6 +12,7 @@ crown; ground behind the box's edges is hidden from the camera.
 """
 import math
 import os
+import re
 
 import cv2
 import numpy as np
@@ -1063,13 +1064,16 @@ def test_a_frame_that_fails_to_read_is_read_again_and_never_reported_as_off_the_
         return real(*a, **k)
     monkeypatch.setattr(DG, "overlay_on", flaky)
     monkeypatch.setattr(DG.time, "sleep", lambda s: None)
-    DG._FC_CACHE.clear()
+    _flight_reset()                              # no picture of the frame kept from an earlier test
     dsm = DG.open_dsm(dsm_scene.dsm)
     fc = DG.frame_correction(dsm_scene.frame, dsm_scene.ortho, dsm, {})
     assert len(calls) == 2 and fc["ok"], fc
+    # once read, its picture is kept: measured again, the frame is not read again
+    DG._FC_CACHE.clear()
+    assert DG.frame_correction(dsm_scene.frame, dsm_scene.ortho, dsm, {})["ok"] and len(calls) == 2
     # never readable: said so, not cached
     monkeypatch.setattr(DG, "overlay_on", lambda *a, **k: (_ for _ in ()).throw(ValueError("cannot decode frame.jpg")))
-    DG._FC_CACHE.clear()
+    _flight_reset()
     fc = DG.frame_correction(dsm_scene.frame, dsm_scene.ortho, dsm, {})
     assert not fc["ok"] and "could not be read" in fc["why"] and fc.get("transient")
     assert not DG._FC_CACHE
@@ -1383,6 +1387,110 @@ def test_a_crown_cut_by_two_frames_is_stitched_whole_and_seamless(dsm_scene, mon
     assert err0 > 2 * err
 
 
+def _stitch_texture_scene(monkeypatch, where):
+    """A canopy texture over the crown's window; overlay_on is faked: frame
+    `fp` shows the texture moved by where[fp][0] (px) where where[fp][1](X) is
+    true."""
+    rng = np.random.default_rng(5)
+    T = cv2.GaussianBlur(rng.uniform(0, 255, (1400, 1400, 3)).astype(np.float32), (0, 0), 3)
+    T = cv2.normalize(T, None, 20, 235, cv2.NORM_MINMAX).astype(np.uint8)
+
+    def fake(ortho_geo, fp, dsm, cfg=None, step=None, window=None, cancel=None, **k):
+        x0, y0 = math.floor(window[0] / step) * step, math.floor(window[1] / step) * step
+        w, h = int(math.ceil((window[2] - x0) / step)), int(math.ceil((window[3] - y0) / step))
+        yy, xx = np.mgrid[0:h, 0:w]
+        X, Y = x0 + xx * step, y0 + yy * step
+        sh, seen = where[fp]
+        img = cv2.remap(T, (X + sh[0]).astype(np.float32), (Y + sh[1]).astype(np.float32), cv2.INTER_LINEAR)
+        a = np.where(seen(X), 255, 0).astype(np.uint8)
+        return np.dstack((img, a)), (float(x0), float(y0)), float(step)
+    monkeypatch.setattr(DG, "overlay_on", fake)
+    return T
+
+
+def test_a_frame_placed_only_by_its_crown_match_is_stitched_only_where_the_others_confirm_it(dsm_scene,
+                                                                                             monkeypatch):
+    """A frame that did not align, placed by a crown matched in it: laid when
+    the aligned frame laid before it shows the same canopy where they overlap
+    (even 3 px off: StackReg moves it back), left out when its match put
+    another place of the canopy there (BCI tree2, 2026-12-01: blocks of a
+    neighbour's crown in the stitch) -- or when it overlaps too little of the
+    others to be checked."""
+    og = CF.frame_for(dsm_scene.ortho, ax={})
+    P = np.array([[400, 400], [600, 400], [600, 560], [400, 560]], np.float64)
+    _stitch_texture_scene(monkeypatch, {
+        "aligned": ((0.0, 0.0), lambda X: X < 540),
+        "right": ((3.0, -2.0), lambda X: X > 440),           # the same canopy, 3 px off
+        "wrong": ((260.0, 190.0), lambda X: X > 440),        # its match is a neighbour
+        "apart": ((0.0, 0.0), lambda X: X > 530)})           # sees little of what is laid
+    kw = dict(dsm=None, res_m=GSD, order="given")
+    good = DG.stitch_crown(og, P, [{"fp": "right", "cfg": {}, "placed_by": "crown"},
+                                   {"fp": "aligned", "cfg": {}, "placed_by": "alignment"}], **kw)
+    assert [u["fp"] for u in good["used"]] == ["aligned", "right"]   # the aligned frame first
+    assert good["used"][1]["placed_by"] == "crown" and good["used"][1]["ncc"] > DG.STITCH_CHECK_NCC + 0.2
+    assert good["coverage"] > 0.99
+    bad = DG.stitch_crown(og, P, [{"fp": "aligned", "cfg": {}, "placed_by": "alignment"},
+                                  {"fp": "wrong", "cfg": {}, "placed_by": "crown"}], **kw)
+    assert [u["fp"] for u in bad["used"]] == ["aligned"] and bad["coverage"] < 0.8
+    assert bad["skipped"][0][0] == "wrong" and "crown match" in bad["skipped"][0][1], bad["skipped"]
+    far = DG.stitch_crown(og, P, [{"fp": "aligned", "cfg": {}, "placed_by": "alignment"},
+                                  {"fp": "apart", "cfg": {}, "placed_by": "crown"}], **kw)
+    assert [u["fp"] for u in far["used"]] == ["aligned"] and "too little" in far["skipped"][0][1]
+    # an aligned frame is not checked: laid as before, its texture correlation reported
+    trusted = DG.stitch_crown(og, P, [{"fp": "aligned", "cfg": {}, "placed_by": "alignment"},
+                                      {"fp": "wrong", "cfg": {}, "placed_by": "alignment"}], **kw)
+    assert [u["fp"] for u in trusted["used"]] == ["aligned", "wrong"]
+    assert abs(trusted["used"][1]["ncc"]) < 0.3
+
+
+def test_a_crown_no_frame_aligned_for_is_still_stitched_from_its_matches(dsm_scene, monkeypatch):
+    """No frame aligned: the best-ranked match is laid first, and the next one
+    is checked against it."""
+    og = CF.frame_for(dsm_scene.ortho, ax={})
+    P = np.array([[400, 400], [600, 400], [600, 560], [400, 560]], np.float64)
+    _stitch_texture_scene(monkeypatch, {
+        "first": ((0.0, 0.0), lambda X: X < 540),
+        "second": ((2.0, 1.0), lambda X: X > 440),
+        "wrong": ((260.0, 190.0), lambda X: X > 440)})
+    res = DG.stitch_crown(og, P, [{"fp": "first", "cfg": {}, "placed_by": "crown"},
+                                  {"fp": "wrong", "cfg": {}, "placed_by": "crown"},
+                                  {"fp": "second", "cfg": {}, "placed_by": "crown"}],
+                          dsm=None, res_m=GSD, order="given")
+    assert [u["fp"] for u in res["used"]] == ["first", "second"] and res["coverage"] > 0.99
+    assert [fp for fp, _w in res["skipped"]] == ["wrong"]
+
+
+def test_placing_frames_for_a_stitch_says_how_each_is_placed(monkeypatch):
+    """An aligned frame is placed by its alignment, refined by its matched
+    crown ("alignment"); a frame that did not align is placed by its match
+    alone ("crown"); a crown the user moved places its frame ("user"); a frame
+    with neither is left out."""
+    al = {"a_near": (10.0, 5.0), "a_far": (-12.0, 3.0), "user": (4.0, 4.0)}
+
+    def shift_cfg(cfg, fp, ortho_fp):
+        cfg = dict(cfg)
+        if fp in al:
+            k = os.path.normcase(os.path.abspath(fp))
+            cfg["camera_shift"] = dict(cfg.get("camera_shift") or {}, **{k: al[fp]})
+            if fp == "user":
+                return cfg, "frame aligned on the mosaic (+4.0 m E, +4.0 m N; placed by the crown you moved)"
+            return cfg, f"frame aligned on the mosaic ({al[fp][0]:+.1f} m E, {al[fp][1]:+.1f} m N; two methods 0.4 m apart, score 0.25)"
+        return cfg, "frame not aligned on the mosaic (StackReg and the exhaustive search disagree by 40.0 m)"
+    by_match = {"a_near": (11.5, 6.0), "a_far": (-12.0, 9.5), "user": (9.0, 4.0), "only": (20.0, -7.0)}
+    monkeypatch.setattr(DG, "frame_shift_cfg", shift_cfg)
+    monkeypatch.setattr(DG, "crown_camera_shift", lambda fp, *a: by_match.get(fp))
+    frames = [{"fp": n, "tg": None, "pts": None, "matched": n != "gps", "moved": n == "user"}
+              for n in ("a_near", "a_far", "user", "only", "gps")]
+    placed, left = DG.place_frames(frames, "ortho.tif", None, None, None, "dsm.tif", {})
+    got = {p["fp"]: (p["placed_by"], p["cfg"]["camera_shift"][os.path.normcase(os.path.abspath(p["fp"]))])
+           for p in placed}
+    assert got["a_near"] == ("alignment", (11.5, 6.0))             # the match refines it
+    assert got["a_far"] == ("alignment", (-12.0, 9.5))
+    assert got["user"] == ("user", (9.0, 4.0))
+    assert got["only"] == ("crown", (20.0, -7.0))
+    assert [fp for fp, _w in left] == ["gps"]
+
+
 def test_a_stitched_crown_is_written_on_the_mosaics_grid(dsm_scene, tmp_path):
     """The real frame over the DSM: its crown at 2 cm is written as a GeoTIFF
     whose pixels sit where the orthomosaic says the crown is."""
@@ -1508,3 +1616,516 @@ def test_an_exported_overlay_keeps_each_crown_at_the_frames_own_pixel(dsm_projec
     assert np.allclose(w, geo.px_to_world([[10.0, 20.0]])[0])
     for p_ in dlg._live_previews():
         p_.close()
+
+
+def _flight_reset():
+    DG._FC_CACHE.clear()
+    with DG._OV_LOCK:
+        DG._OV_STASH.clear()
+        DG._OV_SIZE[0] = 0
+    DG._FLIGHT_POS.clear()
+    DG._FLIGHT_SEEN.clear()
+    DG._FLIGHT_IDX.clear()
+
+
+def _flight_of(dsm_scene, tmp_path, monkeypatch, frames, bad, wrong=None, sr=None):
+    """Copies of the scene's frame with other GPS errors, as one flight: {name:
+    path}. The ones named in `bad` will not align on the mosaic (their picture
+    is made and kept all the same, as for a real failure). The ones in `wrong`
+    ({name: (dE, dN, score)}) align, the engines agreeing, that far from their
+    true place and with that score -- a second maximum on a mosaic of another
+    year. The ones in `sr` ({name: (dE, dN)}, all in `bad`) keep StackReg's own
+    answer that far from their true place, as _align_on keeps it when the two
+    engines disagree."""
+    import shutil
+    from .. import canopy_finder_meta as M
+    d = tmp_path / "flight"
+    d.mkdir()
+    m0 = dict(M.get_meta(dsm_scene.frame))
+    out = {}
+    for name, (err_e, err_n) in frames.items():
+        fp = str(d / name)
+        shutil.copyfile(dsm_scene.frame, fp)
+        m = dict(m0)
+        m["lat"] += err_n / 110540.0
+        m["lon"] += err_e / (111320.0 * math.cos(math.radians(m["lat"])))
+        M._put(fp, m)
+        out[name] = fp
+    real = DG.frame_correction
+
+    def fc(fp, ortho, dsm_, cfg=None):
+        res = real(fp, ortho, dsm_, cfg)
+        name = os.path.basename(str(fp))
+        if name in bad and "StackReg alone" not in str(res.get("source") or ""):
+            true_ = dict(res)
+            res = dict(res, ok=False, why="StackReg and the exhaustive search disagree by 58.5 m")
+            if name in (sr or {}) and true_.get("ok"):
+                res["sr"] = {"dE": true_["dE"] + sr[name][0], "dN": true_["dN"] + sr[name][1], "score": 0.12}
+            with DG._FC_LOCK:
+                DG._FC_CACHE[DG._fc_key(fp, ortho, dsm_, cfg or {})] = dict(res)
+        elif name in (wrong or {}) and res.get("ok") and not res.get("moved_for_the_test"):
+            e, n, score = wrong[name]
+            res = dict(res, dE=res["dE"] + e, dN=res["dN"] + n, score=score, moved_for_the_test=True)
+            with DG._FC_LOCK:
+                DG._FC_CACHE[DG._fc_key(fp, ortho, dsm_, cfg or {})] = dict(res)
+        return res
+    monkeypatch.setattr(DG, "frame_correction", fc)
+    _flight_reset()
+    return out
+
+
+FLIGHT = {"P0000001.jpg": (-1.5, 1.0), "P0000002.jpg": (3.0, -2.0), "P0000003.jpg": (2.0, 2.5),
+          "P0000004.jpg": (-2.5, -1.0), "P0000005.jpg": (1.0, -3.0)}
+
+
+def test_a_frame_that_will_not_align_on_the_mosaic_is_aligned_on_its_own_flight(dsm_scene, tmp_path, monkeypatch):
+    """The canopy changed between the mosaic and the flight (tree28 at BCI:
+    every frame holding it failed on the Nov 2024 mosaic): the frame is
+    registered on the frames of the same flight around it that did align,
+    laid on the mosaic by their own shifts, and its GPS error is found."""
+    f = _flight_of(dsm_scene, tmp_path, monkeypatch, {k: FLIGHT[k] for k in list(FLIGHT)[:4]}, bad={"P0000002.jpg"})
+    bad = f["P0000002.jpg"]
+    dsm = DG.open_dsm(dsm_scene.dsm)
+    try:
+        assert set(DG.flight_neighbours(bad)) == {f["P0000001.jpg"], f["P0000003.jpg"], f["P0000004.jpg"]}
+        # nothing known yet: its neighbours are read (the only frames read), then it aligns on them
+        fl = DG.flight_correction(bad, dsm_scene.ortho, dsm, {})
+        assert fl["ok"], (fl["why"], fl["anchors"])
+        assert fl["dE"] == pytest.approx(-3.0, abs=0.35) and fl["dN"] == pytest.approx(2.0, abs=0.35)
+        assert sorted(fl["anchors"]) == ["P0000001.jpg", "P0000003.jpg", "P0000004.jpg"] and fl["cover"] > 0.9
+        cfg2, note = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True, "frame_align_flight": True},
+                                        bad, dsm_scene.ortho)
+        (shift,) = cfg2["camera_shift"].values()
+        assert shift == pytest.approx((-3.0, 2.0), abs=0.35)
+        assert note.startswith("frame aligned on the mosaic") and "on 3 frames of the same flight" in note
+        # once known, that alignment places the frame wherever it is placed next (an
+        # overlay, a stitch, another crown's search), asked for or not
+        cfg3, note3 = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True}, bad, dsm_scene.ortho)
+        assert tuple(cfg3["camera_shift"].values()) == (shift,) and "on 3 frames of the same flight" in note3
+        # not asked for and not known (the default: Find canopy asks only for a crown
+        # with no aligned frame): nothing is measured, the frame stays not aligned
+        with DG._FC_LOCK:
+            del DG._FC_CACHE[DG._fl_key(bad, dsm_scene.ortho, dsm, {})]
+        cfg4, note4 = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True}, bad, dsm_scene.ortho)
+        assert "camera_shift" not in cfg4 and note4.startswith("frame not aligned")
+        # a weak match is refused even when the engines agree, and so is a frame
+        # the aligned ones hardly cover; what was refused is not tried again
+        DG._FC_CACHE.clear()
+        weak = {"frame_align_flight_min_score": 1.01}
+        fl2 = DG.flight_correction(bad, dsm_scene.ortho, dsm, weak)
+        assert not fl2["ok"] and "score only" in fl2["why"]
+        assert DG.flight_correction(bad, dsm_scene.ortho, dsm, weak)["final"]
+        DG._FC_CACHE.clear()
+        fl3 = DG.flight_correction(bad, dsm_scene.ortho, dsm, {"frame_align_flight_min_cover": 1.01})
+        assert not fl3["ok"] and "cover" in fl3["why"] and fl3["anchors"]
+    finally:
+        _flight_reset()
+
+
+def test_the_flight_alignment_reads_no_frame_the_search_already_read(dsm_scene, tmp_path, monkeypatch):
+    """What each search hands back about its frame (flight_keep: its alignment
+    and its 0.5 m picture, plain data) is all the flight pass needs: taken in
+    by another process (flight_remember), the failed frames align with no
+    frame read, and a frame aligned on its flight anchors the next one."""
+    import pickle
+    f = _flight_of(dsm_scene, tmp_path, monkeypatch, FLIGHT, bad={"P0000002.jpg", "P0000005.jpg"})
+    bad1, bad2 = f["P0000002.jpg"], f["P0000005.jpg"]
+    cfg = {"dsm": dsm_scene.dsm, "frame_align": True}
+    dsm = DG.open_dsm(dsm_scene.dsm)
+    try:
+        keeps = {}
+        for fp in f.values():                                  # the searches, each in its own process
+            DG.frame_shift_cfg(cfg, fp, dsm_scene.ortho)
+            keeps[fp] = DG.flight_keep(cfg, fp, dsm_scene.ortho)
+        assert keeps[bad1]["fc"]["ok"] is False and keeps[f["P0000001.jpg"]]["fc"]["ok"]
+        assert all(k["overlay"] and len(k["overlay"][0]) < 300_000 for k in keeps.values())
+        keeps = pickle.loads(pickle.dumps(keeps))              # handed to the dialog's process
+        _flight_reset()                                        # which has measured nothing itself
+        for fp, k in keeps.items():
+            DG.flight_remember(cfg, fp, dsm_scene.ortho, k)
+        kept = DG.stashed_overlay(bad1, dsm_scene.ortho, dsm, cfg)
+        assert kept is not None and kept[0].shape[2] == 4
+
+        def no_read(*a, **k):
+            raise AssertionError("a frame was read again")
+        monkeypatch.setattr(DG, "overlay_on", no_read)
+        got = DG.flight_align_frames([bad1, bad2], dsm_scene.ortho, dsm, cfg)
+        for fp, (e, n) in ((bad1, FLIGHT["P0000002.jpg"]), (bad2, FLIGHT["P0000005.jpg"])):
+            assert got[fp]["ok"], got[fp]
+            assert got[fp]["dE"] == pytest.approx(-e, abs=0.4) and got[fp]["dN"] == pytest.approx(-n, abs=0.4)
+        # the second one had the first among its anchors
+        assert any(os.path.basename(b) in got[a]["anchors"] for a, b in ((bad1, bad2), (bad2, bad1)))
+        # with the frames aligned on the mosaic hidden, a frame aligned on its flight is anchor enough
+        for name in ("P0000001.jpg", "P0000003.jpg", "P0000004.jpg"):
+            with DG._FC_LOCK:
+                DG._FC_CACHE[DG._fc_key(f[name], dsm_scene.ortho, dsm, cfg)] = {"ok": False, "why": "hidden"}
+        with DG._FC_LOCK:
+            del DG._FC_CACHE[DG._fl_key(bad2, dsm_scene.ortho, dsm, cfg)]
+        again = DG.flight_align_frames([bad2], dsm_scene.ortho, dsm, cfg)[bad2]
+        assert again["ok"] and again["anchors"] == ["P0000002.jpg"]
+        assert again["dE"] == pytest.approx(-FLIGHT["P0000005.jpg"][0], abs=0.6)
+    finally:
+        _flight_reset()
+
+
+def test_frame_pictures_are_kept_lossless_within_a_budget(monkeypatch):
+    from types import SimpleNamespace
+    dsm = SimpleNamespace(path="dsm.tif", offset=0.0)
+    rng = np.random.default_rng(4)
+    pics = [rng.integers(0, 255, (60, 50, 4), dtype=np.uint8) for _ in range(4)]
+    _flight_reset()
+    try:
+        DG.stash_overlay("f0.jpg", "o.tif", dsm, {}, pics[0], (10.5, 20.25), 3.5)
+        rgba, xy, step = DG.stashed_overlay("f0.jpg", "o.tif", dsm, {})
+        assert np.array_equal(rgba, pics[0]) and xy == (10.5, 20.25) and step == 3.5
+        assert DG.stashed_overlay("f0.jpg", "other.tif", dsm, {}) is None
+        blob = DG.export_overlay("f0.jpg", "o.tif", dsm, {})
+        DG.import_overlay("g0.jpg", "o.tif", dsm, {}, blob)
+        assert np.array_equal(DG.stashed_overlay("g0.jpg", "o.tif", dsm, {})[0], pics[0])
+        # the oldest go first once the budget is passed; one just used stays
+        monkeypatch.setattr(DG, "FLIGHT_OVERLAY_BYTES", 3 * len(blob[0]) + 100)
+        assert DG.stashed_overlay("f0.jpg", "o.tif", dsm, {}) is not None            # f0 used: newest
+        for i in (1, 2):
+            DG.stash_overlay("f%d.jpg" % i, "o.tif", dsm, {}, pics[i], (0.0, 0.0), 3.5)
+        assert DG.stashed_overlay("g0.jpg", "o.tif", dsm, {}) is None
+        assert DG.stashed_overlay("f0.jpg", "o.tif", dsm, {}) is not None
+        assert DG._OV_SIZE[0] == sum(len(v[0]) for v in DG._OV_STASH.values()) <= DG.FLIGHT_OVERLAY_BYTES
+    finally:
+        _flight_reset()
+
+
+def test_the_search_worker_aligns_a_crown_with_no_aligned_frame_on_its_flight(dsm_scene, tmp_path, monkeypatch, qapp):
+    """Find canopy's own worker, end to end, on a flight of five frames two of
+    which will not align on the mosaic. A crown searched in those two alone:
+    they are held back, the flight pass reads frames of the flight never read
+    (each once) to anchor them, and the crown is searched again in both with no
+    frame read a second time. With the other three frames searched for another
+    crown in the same run, the pass reads no frame at all."""
+    from .. import canopy_finder_dialog as D
+    f = _flight_of(dsm_scene, tmp_path, monkeypatch, FLIGHT, bad={"P0000002.jpg", "P0000005.jpg"})
+    bad = [f["P0000002.jpg"], f["P0000005.jpg"]]
+    good = [f[k] for k in ("P0000001.jpg", "P0000003.jpg", "P0000004.jpg")]
+    made = []                                    # every frame picture made (a frame read for its alignment)
+    real = DG.overlay_on
+
+    def counting(ortho_geo, frame_fp, *a, **k):
+        made.append(os.path.basename(str(frame_fp)))
+        return real(ortho_geo, frame_fp, *a, **k)
+    monkeypatch.setattr(DG, "overlay_on", counting)
+    cfg = {"dsm": dsm_scene.dsm, "frame_align": True, "workers": 2, "processes": False}
+    gsd_top = (AGL - (Z_TOP - Z_GROUND)) / F_PX
+    truth = dsm_scene.truth_raw()
+
+    def target(fp):
+        return {"fp": fp, "ax": {}, "root": "flight", "project": None, "external": True}
+
+    def run(jobs):
+        w = D.CanopyFindWorker(dsm_scene.ortho, jobs, {}, cfg)
+        out, msgs, at = [], [], []
+        w.result.connect(lambda r, t: out.append((r, t)))
+        w.failed.connect(lambda m: msgs.append("FAILED " + m))
+
+        def on_progress(k, n, m):
+            if m.startswith("aligning"):
+                msgs.append(m)
+                at.append(len(made))             # pictures made before the flight pass starts
+        w.progress.connect(on_progress)
+        w.run()
+        qapp.processEvents()                     # results emitted from the search threads are queued
+        return out, msgs, (at[0] if at else None)
+
+    def checked(out, group):
+        got = {os.path.basename(t["fp"]): r for r, t in out if t["group"] == group}
+        assert sorted(got) == ["P0000002.jpg", "P0000005.jpg"]
+        for name, r in got.items():
+            note = str(r.extra.get("frame_align") or "")
+            assert note.startswith("frame aligned on the mosaic") and "of the same flight" in note, note
+            assert "flight_keep" not in r.extra
+            # the copies show the scene from its true place: the crown is where the scene has it,
+            # whatever GPS error the frame was given
+            assert _err_m(r.raw_pts, truth, gsd_top) < 0.8, (name, _err_m(r.raw_pts, truth, gsd_top))
+        return got
+    try:
+        # ---- the crown alone: its two frames are all the run has read
+        out, msgs, at = run([{"group": "crown", "rec": dsm_scene.rec, "targets": [target(p) for p in bad]}])
+        assert msgs == ["aligning 2 frame(s) on their own flight (1 crown(s) with no aligned frame)"], msgs
+        assert sorted(made[:at]) == ["P0000002.jpg", "P0000005.jpg"]
+        new = made[at:]
+        assert 1 <= len(new) <= 3 and set(new) <= {os.path.basename(p) for p in good}, new
+        assert len(made) == len(set(made))       # no frame read twice for its alignment
+        assert len(out) == 2                     # each frame reported once: the search on its flight
+        checked(out, "crown")
+        # ---- the same crown with another one whose frames aligned: nothing to read
+        _flight_reset()
+        del made[:]
+        out, msgs, at = run([{"group": "other", "rec": dsm_scene.rec, "targets": [target(p) for p in good]},
+                             {"group": "crown", "rec": dsm_scene.rec, "targets": [target(p) for p in bad]}])
+        assert len(msgs) == 1 and msgs[0].startswith("aligning 2 frame(s) on their own flight"), msgs
+        assert sorted(made) == sorted(FLIGHT) and at == 5, (made, at)
+        assert len(out) == 5
+        got = checked(out, "crown")
+        assert any("on 3 frames of the same flight" in str(r.extra["frame_align"]) for r in got.values())
+        for r, t in out:
+            if t["group"] == "other":
+                note = str(r.extra.get("frame_align") or "")
+                assert note.startswith("frame aligned on the mosaic") and "same flight" not in note
+    finally:
+        _flight_reset()
+
+
+#: one frame of the flight aligned on the mosaic 17 m from its place, the engines
+#: agreeing and with the best score of all -- its picture ends on top of the others'
+WRONG = {"P0000003.jpg": (14.0, -9.0, 0.99)}
+
+
+def test_an_alignment_on_the_mosaic_that_its_flight_contradicts_is_set_aside(dsm_scene, tmp_path, monkeypatch):
+    """Two engines can agree on a wrong place on a mosaic of another year
+    (P0194077 at BCI: 39 m off, tree46 put on another crown). The frames of
+    the same flight around it, each placed by its own alignment, show where it
+    is: its alignment on the mosaic is set aside and the flight's stands in
+    its place, with no frame read for it. The frames that are right stay as
+    they are -- even with the wrong one on top of their canvas, which first
+    makes each of them look 17 m off as well."""
+    f = _flight_of(dsm_scene, tmp_path, monkeypatch, FLIGHT, bad=set(), wrong=WRONG)
+    dsm = DG.open_dsm(dsm_scene.dsm)
+    made = []
+    real = DG.overlay_on
+
+    def counting(ortho_geo, frame_fp, *a, **k):
+        made.append(os.path.basename(str(frame_fp)))
+        return real(ortho_geo, frame_fp, *a, **k)
+    monkeypatch.setattr(DG, "overlay_on", counting)
+
+    def aligned():
+        _flight_reset()
+        del made[:]
+        own = {n: DG.frame_correction(p, dsm_scene.ortho, dsm, {}) for n, p in f.items()}
+        assert all(v["ok"] for v in own.values()) and sorted(made) == sorted(FLIGHT)
+        del made[:]
+
+    def states(got):
+        return {os.path.basename(k): v["state"] for k, v in got.items()}
+    wrong = f["P0000003.jpg"]
+    e, n = FLIGHT["P0000003.jpg"]
+    try:
+        aligned()
+        said = []
+        got = DG.flight_check_frames(list(f.values()), dsm_scene.ortho, dsm, {}, workers=2, progress=said.append)
+        assert made == []                              # on the pictures the alignments kept
+        assert states(got) == {k: ("overruled" if k in WRONG else "confirmed") for k in FLIGHT}, got
+        assert got[wrong]["apart_m"] == pytest.approx(math.hypot(14.0, 9.0), abs=1.0) and got[wrong]["anchors"] == 4
+        assert len(said) == 1 and said[0].startswith("P0000003.jpg: 4 frames of its flight place it")
+        # its own alignment no longer stands, and it is placed by its flight wherever it
+        # is placed next (a search, an overlay, a stitch), asked for or not
+        fc = DG.frame_correction(wrong, dsm_scene.ortho, dsm, {})
+        assert not fc["ok"] and fc["overruled"] and "set aside" in fc["why"]
+        cfg2, note = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True}, wrong, dsm_scene.ortho)
+        (shift,) = cfg2["camera_shift"].values()
+        assert shift == pytest.approx((-e, -n), abs=0.5)
+        assert note.startswith("frame aligned on the mosaic") and "on 4 frames of the same flight" in note
+        assert re.search(r"its own alignment on the mosaic, 1[67] m away, set aside\)$", note), note
+        # a right frame keeps its own alignment
+        cfg3, note3 = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True}, f["P0000001.jpg"],
+                                         dsm_scene.ortho)
+        assert note3.startswith("frame aligned on the mosaic") and "same flight" not in note3
+        # asked again: remembered, nothing registered twice
+        again = DG.flight_check_frames(list(f.values()), dsm_scene.ortho, dsm, {})
+        assert states(again) == states(got) and made == []
+        # the flight overrules only beyond frame_align_check_m
+        aligned()
+        far = DG.flight_check_frames(list(f.values()), dsm_scene.ortho, dsm, {"frame_align_check_m": 50.0})
+        assert set(states(far).values()) == {"confirmed"}
+        assert DG.frame_correction(wrong, dsm_scene.ortho, dsm, {})["ok"]
+    finally:
+        _flight_reset()
+
+
+def test_two_frames_that_contradict_each_other_are_both_left_as_they_are(dsm_scene, tmp_path, monkeypatch):
+    """One frame against one: nothing says which of the two is in the wrong
+    place, so neither is evidence against the other and nothing is set aside."""
+    two = {k: FLIGHT[k] for k in ("P0000001.jpg", "P0000003.jpg")}
+    f = _flight_of(dsm_scene, tmp_path, monkeypatch, two, bad=set(), wrong=WRONG)
+    dsm = DG.open_dsm(dsm_scene.dsm)
+    try:
+        for p in f.values():
+            assert DG.frame_correction(p, dsm_scene.ortho, dsm, {})["ok"]
+        got = DG.flight_check_frames(list(f.values()), dsm_scene.ortho, dsm, {})
+        assert {v["state"] for v in got.values()} == {"unchecked"}, got
+        for p in f.values():
+            assert DG.frame_correction(p, dsm_scene.ortho, dsm, {})["ok"]
+    finally:
+        _flight_reset()
+
+
+def test_the_search_worker_searches_a_crown_again_in_a_frame_its_flight_placed_elsewhere(dsm_scene, tmp_path,
+                                                                                        monkeypatch, qapp):
+    """Find canopy's own worker on a flight of five frames, one of them aligned
+    on the mosaic 17 m from its place: its crown comes out on the wrong spot,
+    the check that follows the searches sets that alignment aside, and the
+    crown is searched again in that frame alone -- a result marked as
+    replacing the first, now on the crown."""
+    from .. import canopy_finder_dialog as D
+    f = _flight_of(dsm_scene, tmp_path, monkeypatch, FLIGHT, bad=set(), wrong=WRONG)
+    gsd_top = (AGL - (Z_TOP - Z_GROUND)) / F_PX
+    truth = dsm_scene.truth_raw()
+    jobs = [{"group": "crown", "rec": dsm_scene.rec,
+             "targets": [{"fp": p, "ax": {}, "root": "flight", "project": None, "external": True}
+                         for p in f.values()]}]
+
+    def run(**more):
+        _flight_reset()
+        w = D.CanopyFindWorker(dsm_scene.ortho, jobs, {},
+                               dict({"dsm": dsm_scene.dsm, "frame_align": True, "workers": 2, "processes": False},
+                                    **more))
+        out, msgs = [], []
+        w.result.connect(lambda r, t: out.append((r, t)))
+        w.failed.connect(lambda m: msgs.append("FAILED " + m))
+        w.progress.connect(lambda k, n, m: msgs.append(m))
+        w.run()
+        qapp.processEvents()                     # results emitted from the search threads are queued
+        return out, msgs
+    try:
+        out, msgs = run()
+        first = {os.path.basename(t["fp"]): r for r, t in out if not t.get("replaces")}
+        again = [(r, t) for r, t in out if t.get("replaces")]
+        assert sorted(first) == sorted(FLIGHT) and len(again) == 1, msgs
+        assert "checking 5 aligned frame(s) against their own flight" in msgs
+        assert not any(m.startswith("aligning") for m in msgs)          # no crown without an aligned frame
+        r2, t2 = again[0]
+        assert os.path.basename(t2["fp"]) == "P0000003.jpg" and t2["group"] == "crown"
+        note = str(r2.extra.get("frame_align") or "")
+        assert note.startswith("frame aligned on the mosaic") and "of the same flight" in note and "set aside" in note
+        assert _err_m(r2.raw_pts, truth, gsd_top) < 0.8, _err_m(r2.raw_pts, truth, gsd_top)
+        r1 = first["P0000003.jpg"]
+        assert "same flight" not in str(r1.extra.get("frame_align") or "")
+        assert r1.raw_pts is None or _err_m(r1.raw_pts, truth, gsd_top) > 5.0     # the first one: on the wrong spot
+        for name, r in first.items():
+            if name != "P0000003.jpg":
+                assert _err_m(r.raw_pts, truth, gsd_top) < 0.8, name
+        # switched off: the results stay as the searches left them
+        out, msgs = run(flight_check=False)
+        assert len(out) == 5 and not any(t.get("replaces") for _r, t in out)
+        assert not any(m.startswith("checking") for m in msgs)
+    finally:
+        _flight_reset()
+
+
+SR = {"P0000002.jpg": (0.6, -0.4), "P0000004.jpg": (22.0, 9.0)}
+
+
+def test_a_frame_whose_engines_disagree_is_aligned_by_stackreg_when_its_flight_agrees(dsm_scene, tmp_path,
+                                                                                       monkeypatch):
+    """Where the canopy changed between the mosaic and the flight, StackReg and
+    the exhaustive search disagree and the frame did not align -- although
+    StackReg is right about half the time (BCI run 2). StackReg's answer is
+    kept, and the frame's own flight is the second opinion: P0000002, StackReg
+    0.7 m from where its flight puts it, is aligned by StackReg; P0000004,
+    StackReg 24 m off, stays unaligned. No frame is read for it."""
+    f = _flight_of(dsm_scene, tmp_path, monkeypatch, FLIGHT, bad=set(SR), sr=SR)
+    dsm = DG.open_dsm(dsm_scene.dsm)
+    made = []
+    real = DG.overlay_on
+
+    def counting(ortho_geo, frame_fp, *a, **k):
+        made.append(os.path.basename(str(frame_fp)))
+        return real(ortho_geo, frame_fp, *a, **k)
+    monkeypatch.setattr(DG, "overlay_on", counting)
+    try:
+        own = {n: DG.frame_correction(p, dsm_scene.ortho, dsm, {}) for n, p in f.items()}
+        assert [n for n, v in own.items() if not v["ok"]] == sorted(SR)
+        assert own["P0000002.jpg"]["sr"]["dE"] == pytest.approx(own["P0000002.jpg"]["dE"] + 0.6)
+        del made[:]
+        said = []
+        got = DG.flight_confirm_frames([f[n] for n in SR] + [f["P0000001.jpg"]], dsm_scene.ortho, dsm, {},
+                                       workers=2, progress=said.append)
+        assert made == []                                       # the pictures the alignments kept
+        st = {os.path.basename(k): v["state"] for k, v in got.items()}
+        assert st == {"P0000002.jpg": "confirmed", "P0000004.jpg": "not confirmed", "P0000001.jpg": "unchecked"}, got
+        assert got[f["P0000002.jpg"]]["apart_m"] < 1.5 and got[f["P0000004.jpg"]]["apart_m"] > 15.0
+        assert said == ["checking StackReg on 2 frame(s) against their own flight"]
+        fc = DG.frame_correction(f["P0000002.jpg"], dsm_scene.ortho, dsm, {})
+        assert fc["ok"] and fc["dE"] == pytest.approx(own["P0000002.jpg"]["sr"]["dE"])
+        assert "StackReg alone" in fc["source"]
+        _c, note = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True}, f["P0000002.jpg"], dsm_scene.ortho)
+        assert note.startswith("frame aligned on the mosaic") and "StackReg alone" in note
+        assert not DG.frame_correction(f["P0000004.jpg"], dsm_scene.ortho, dsm, {})["ok"]
+        # and not placed by its flight either: the flight was only a second opinion
+        _c, note4 = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True}, f["P0000004.jpg"], dsm_scene.ortho)
+        assert note4.startswith("frame not aligned"), note4
+        # switched off: nothing is checked
+        got = DG.flight_confirm_frames([f["P0000004.jpg"]], dsm_scene.ortho, dsm, {"frame_align_sr_flight": False})
+        assert got[f["P0000004.jpg"]]["state"] == "unchecked"
+    finally:
+        _flight_reset()
+
+
+def test_the_search_worker_aligns_a_frame_by_stackreg_its_flight_confirms(dsm_scene, tmp_path, monkeypatch, qapp):
+    """Find canopy's own worker: a crown whose other frames aligned, and one
+    frame where the two engines disagreed. That frame is held back, StackReg's
+    answer is confirmed by its flight, and the crown is searched in it again:
+    it comes out aligned and on the crown. Switched off, it stays unaligned."""
+    from .. import canopy_finder_dialog as D
+    sr = {"P0000002.jpg": (0.5, -0.3)}
+    f = _flight_of(dsm_scene, tmp_path, monkeypatch, FLIGHT, bad=set(sr), sr=sr)
+    gsd_top = (AGL - (Z_TOP - Z_GROUND)) / F_PX
+    truth = dsm_scene.truth_raw()
+    jobs = [{"group": "crown", "rec": dsm_scene.rec,
+             "targets": [{"fp": p, "ax": {}, "root": "flight", "project": None, "external": True}
+                         for p in f.values()]}]
+
+    def run(**more):
+        _flight_reset()
+        w = D.CanopyFindWorker(dsm_scene.ortho, jobs, {},
+                               dict({"dsm": dsm_scene.dsm, "frame_align": True, "workers": 2, "processes": False},
+                                    **more))
+        out, msgs = [], []
+        w.result.connect(lambda r, t: out.append((r, t)))
+        w.failed.connect(lambda m: msgs.append("FAILED " + m))
+        w.progress.connect(lambda k, n, m: msgs.append(m))
+        w.run()
+        qapp.processEvents()
+        return {os.path.basename(t["fp"]): r for r, t in out}, out, msgs
+    try:
+        by, out, msgs = run()
+        assert sorted(by) == sorted(FLIGHT) and len(out) == 5, msgs
+        assert any(m.startswith("checking StackReg on 1 unaligned frame(s)") for m in msgs), msgs
+        assert not any(m.startswith("aligning") for m in msgs)            # the crown has aligned frames
+        r = by["P0000002.jpg"]
+        note = str(r.extra.get("frame_align") or "")
+        assert note.startswith("frame aligned on the mosaic") and "StackReg alone" in note, note
+        assert _err_m(r.raw_pts, truth, gsd_top) < 0.8, _err_m(r.raw_pts, truth, gsd_top)
+        by, out, msgs = run(frame_align_sr_flight=False)
+        assert len(out) == 5 and str(by["P0000002.jpg"].extra.get("frame_align") or "").startswith("frame not aligned")
+        assert not any(m.startswith("checking StackReg") for m in msgs)
+    finally:
+        _flight_reset()
+
+
+def test_a_result_that_replaces_another_takes_its_row(dsm_project, dsm_scene, qapp):
+    """The worker reports a frame a second time when its flight placed it
+    elsewhere (target "replaces"): the dialog keeps one row for that crown and
+    image, holding the new result."""
+    import dataclasses
+    from .test_canopy_finder import _run
+    pt, ortho, frame = dsm_project
+    pt.polygon_manager.find_canopy_for_group("crown")
+    dlg = pt._canopy_finder_dialog
+    dlg.cb_browser.setChecked(False)
+    dlg.cb_review.setChecked(False)
+    dlg.dsm_path.setText(dsm_scene.dsm)
+    dlg._save_dsm_settings()
+    _run(qapp, dlg)
+    (r, t, _s), = dlg.results
+    assert dlg.table.rowCount() == 1
+    r2 = dataclasses.replace(r, score=0.123, extra=dict(r.extra, frame_align=(
+        "frame aligned on the mosaic (+1.0 m E, +2.0 m N; two methods 0.4 m apart, score 0.20, on 4 frames of the "
+        "same flight; its own alignment on the mosaic, 17 m away, set aside)")))
+    dlg._on_result(r2, dict(t, replaces=True))
+    assert len(dlg.results) == 1 and dlg.table.rowCount() == 1
+    assert dlg.results[0][0] is r2 and "replaces" not in dlg.results[0][1]
+    assert dlg.table.item(0, 4).text() == "0.123"
+    # nothing to replace (another image, outside the project: nothing is saved): it is
+    # a result like any other
+    dlg._on_result(r2, dict(t, fp=str(frame) + ".other", external=True, replaces=True))
+    assert len(dlg.results) == 2 and dlg.table.rowCount() == 2
+    assert dlg.results[1][2] == "external" and "replaces" not in dlg.results[1][1]

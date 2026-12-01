@@ -43,12 +43,20 @@ import numpy as np
 
 MODEL = "claude-haiku-5-5"
 MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
-RUBRIC_VERSION = 8
+RUBRIC_VERSION = 11
 #: bump when the built-in definitions change: saved projects then get the new ones
-DEFAULTS_VERSION = 4
+DEFAULTS_VERSION = 8
 MAX_SIDE = 1024          # longest side of a crop sent to the API, pixels
-PAD_FRACTION = 0.25      # context around the crown's bounding box, in the crop sent
-MATCH_PAD = 0.75         # wider window whose surroundings fit the colour match
+# Context around the crown's bounding box, in the crop sent. 50 %, not 25 %: with
+# a quarter the neighbours that show whether the crown is still the same one are
+# mostly cut off (BCI orthomosaics 2014-2025, 2026-11-29: with 50 %, enlarged
+# crops and the reference at the current pixel size, the death dates of 7 of the
+# 8 dead trees came out on the right image, against a median of 643 days off).
+PAD_FRACTION = 0.5
+MATCH_PAD = 1.0          # wider window whose surroundings fit the colour match
+#: a crop smaller than this (longest side, pixels) is enlarged before it is sent:
+#: a 15 m crown at 15 cm is ~100 px, too few for the model to read its shape
+MIN_SIDE = 512
 OUTLINE_RGB = (255, 235, 0)
 
 KIND_NUMBER = "number"
@@ -60,9 +68,77 @@ KINDS = (KIND_NUMBER, KIND_CHOICE, KIND_BOOL)
 DEFAULT_SITE = ("RGB orthophotos from UAV surveys of a tropical forest. The images come "
                 "from different surveys and dates.")
 
+#: The classes of the built-in "crown status" field (the tested dead3 rubric).
+#: (no commas in a category: the dialog's field table separates categories with commas)
+CROWN_STATUS = ["leafy", "leafless (fine twigs intact)", "dying", "dead snag", "gone"]
+#: the answers of the built-in "crown present" field
+CROWN_PRESENT = ["yes", "partly", "no", "cannot tell"]
+#: the answers of the built-in "image quality" field
+IMAGE_QUALITY = ["good", "poor", "unusable"]
+
 #: The built-in fields. ``name`` is the Annotator property the value goes to.
 #: For a yes/no field ``choices`` are the labels written for [no, yes].
+#: Optional keys: ``permanent`` (yes/no: a yes stays yes), ``permanent_values``
+#: (categories: these answers are final, e.g. a tree that is gone), ``nullable``
+#: (number: an empty answer is allowed and kept), ``remind_last`` (the model is
+#: told the tree's last recorded value, its date and the days since), ``unit``
+#: and ``since_text`` (a count of ``days``: the reminder adds the value it would
+#: have now, after ``since_text``), ``no_history`` (left out of the earlier
+#: answer the model is shown, so it judges the field afresh), ``compute``
+#: (CanoPie computes it from other fields: ``from_field``, ``dead_field``,
+#: ``flush_field``, ``age_field`` name them).
+#:
+#: Death is computed, not asked. Asked for a status per date, Haiku saw most
+#: deaths when they happened but answered "leafy" again once neighbours or
+#: regrowth filled the gap, and called bare living crowns dead in the dry
+#: season. Asked only whether the reference crown itself is still in the
+#: outline, after writing what it sees, and with a tree counted dead from the
+#: first of two such "no" answers in a row, it found 7-8 of the 8 trees that
+#: died among 55, with no false alarm (BCI orthomosaics 2014-2025, 2026-11-29).
 DEFAULT_FIELDS = [
+    # a flag on the picture itself, so bad images can be filtered out in the
+    # Annotator, and the death rule skips the unusable ones
+    {"name": "image quality", "kind": KIND_CHOICE, "use": True, "choices": IMAGE_QUALITY,
+     "no_history": True,
+     "description": (
+         "The quality of the CURRENT image around the outline, not the state of the tree. "
+         "good: crowns, gaps and branches are sharp enough to judge. "
+         "poor: usable but limited: coarse pixels, slight blur, haze or a colour cast, the crown's "
+         "shape still readable. "
+         "unusable: the crown cannot be judged from this image: smeared or stretched pixels (an "
+         "orthomosaic artefact), ghosting or a seamline across the crown, cloud, thick haze or a "
+         "cloud shadow over it, missing data (black or white areas), or pixels so coarse that the "
+         "crown's outline and texture cannot be made out.")},
+    {"name": "crown present", "kind": KIND_CHOICE, "use": True, "choices": CROWN_PRESENT,
+     "no_history": True, "alone": True,
+     "description": (
+         "Is the REFERENCE crown itself still in the outline on the CURRENT image? A living canopy "
+         "crown is one continuous dome filling the outline, with about the size and shape it has on "
+         "the reference; it may be green, or leafless in the dry season (a pale, grey or pink-brown "
+         "crown of bare twigs that still fills the outline at canopy height, and leafs out again "
+         "later). A tree that DIED leaves, in turn: bare coarse limbs with nothing between them; then "
+         "a hole in the canopy (dark shadow, the understorey, palms, low vegetation); then, years "
+         "later, several smaller crowns of other trees growing into the space, green but with another "
+         "shape and texture than the reference crown and with dark seams between them. Green inside "
+         "the outline is therefore NOT enough: ask whether it is the same single crown. "
+         "yes: one crown of about the reference's size and shape fills the outline at canopy height, "
+         "in leaf or leafless. partly: the same crown is there but has lost a large part (a broken "
+         "half, a big hole). no: the crown is not there: only bare coarse limbs, a hole in the canopy, "
+         "low vegetation, or several smaller or different crowns in its place. cannot tell: the image "
+         "is too coarse, blurred or dark to judge.")},
+    {"name": "dead", "kind": KIND_BOOL, "choices": ["alive", "dead"], "use": True, "permanent": True,
+     "compute": "crown_lost", "from_field": "crown present",
+     "description": (
+         "Computed by CanoPie, not asked from the model: the tree counts as dead from the first of two "
+         "images in a row on which 'crown present' is no, and stays dead. One 'no' alone (a bare "
+         "crown in the dry season, a blurred image) is not enough; the earlier image of the pair is "
+         "marked once the next one confirms it.")},
+    {"name": "days dead", "kind": KIND_NUMBER, "min": 0, "max": 7300, "share": False, "use": True,
+     "nullable": True, "unit": "days", "compute": "days_dead", "dead_field": "dead",
+     "description": (
+         "Computed by CanoPie, not asked from the model: the days since the first image on which the "
+         "crown was missing (0 on that image); empty while the tree is alive. The date itself is "
+         "saved on the polygon as 'dead since'.")},
     {"name": "leaf cover", "kind": KIND_NUMBER, "min": 0, "max": 100, "share": True, "use": True,
      "description": (
          "Percent of the outlined crown covered by the tree's OWN living leaves, seen from "
@@ -91,24 +167,82 @@ DEFAULT_FIELDS = [
          "differently coloured layer draped over part of the crown. Lianas also drape over the "
          "crown edge, hang in curtains or blanket the crown continuously. 0 = the crown is "
          "uniform with no such patches.")},
-    {"name": "dead", "kind": KIND_BOOL, "choices": ["alive", "dead"], "use": True, "permanent": True,
+    # its final values are kept, but off ("Stays" unticked): one 'gone' answer is
+    # a poor guide to death (a bare living crown, a blurred image); 'dead' is
+    # computed from 'crown present' instead
+    {"name": "crown status", "kind": KIND_CHOICE, "use": True, "choices": CROWN_STATUS,
+     "permanent_values": ["dead snag", "gone"], "permanent": False,
      "description": (
-         "Yes if the TRACKED tree (the one shown in the reference image) is dead on the CURRENT "
-         "image. Answer yes when its crown is no longer there: it has gone, fallen or broken "
-         "off, or it is a bare grey/white snag, or the outline now holds only the foliage of "
-         "neighbouring trees, lianas or regrowth (a different canopy texture, height or crown "
-         "shape than the reference crown) with none of the reference crown's own leaves left. "
-         "Green foliage inside the outline that belongs to other trees does NOT make the "
-         "tracked tree alive: look for the reference crown's own distinctive shape and "
-         "texture. Answer no if the crown is still recognisable and carries leaves, or is only "
-         "leafless with fine twigs and branch structure intact during a dry season (many "
-         "tropical trees are deciduous); then lower your confidence if unsure. A tree that was "
-         "dead on the PREVIOUS image is still dead. A whole crown turning brown or orange at "
-         "once and then dropping to a bare skeleton is the usual course of a dying tree, and a "
-         "bare skeleton in the wet season is dead.")},
+         "The state of the TRACKED crown (the one in the reference image) on the current image. "
+         "Look at the same place and compare it with the reference. "
+         "leafy: the crown is there and carries its own green leaves (fully or partly). "
+         "leafless (fine twigs intact): the crown is still there at canopy height with its full "
+         "extent and a dense network of FINE twigs and small branches, but few or no leaves -- a "
+         "deciduous tree in the dry season, ALIVE. "
+         "dying: the crown is there but its foliage is mostly brown, orange or grey-brown at once. "
+         "dead snag: only COARSE bare limbs remain, the fine twigs are gone, the branches look "
+         "broken or white/grey, and the crown is smaller or ragged compared with the reference. "
+         "gone: the crown is no longer there -- the outline now shows a dark gap, shadow, the "
+         "understorey or ground, lower vegetation, palms, or the crowns of neighbouring trees "
+         "filling the space with a different texture than the reference crown. "
+         "DEEP SHADOW is evidence, not missing data: the tracked tree is a canopy tree that was sunlit "
+         "in the reference, so if the outline is now mostly dark shadow with little or no crown at "
+         "canopy height, you are looking down into the gap it left -- answer gone (or dead snag if "
+         "bare coarse limbs remain), not leafless. "
+         "Green leaves inside the outline that belong to neighbours do NOT make the crown leafy. "
+         "A bare crown with intact fine twigs is NOT dead.")},
+    {"name": "gap", "kind": KIND_BOOL, "choices": ["no", "yes"], "use": True,
+     "description": (
+         "Yes if a canopy gap now occupies a large part of the outline where the "
+         "sunlit reference crown was: deep dark shadow, the understorey or ground, or much "
+         "lower vegetation. A mostly dark outline over a crown that was sunlit and at canopy "
+         "height in the reference IS a gap.")},
+    {"name": "fine twigs", "kind": KIND_BOOL, "choices": ["no", "yes"], "use": True,
+     "description": (
+         "Yes if a dense network of fine twigs is visible where the crown has no "
+         "leaves (the mark of a living leafless crown). No if only coarse limbs, or "
+         "if the crown is leafy (nothing bare to judge).")},
+    # Leaf age is COMPUTED, not asked: the model only says whether the crown
+    # flushed since the previous image and how old the new leaves look; CanoPie
+    # counts the days from that flush. Asked to add up days itself, Haiku gave
+    # ages on leafless dates, started counting with no flush seen and carried
+    # ages through leafless spells (BCI orthomosaics 2014-2025, 2026-11-28).
+    {"name": "new flush", "kind": KIND_BOOL, "choices": ["no", "yes"], "use": True,
+     "description": (
+         "Yes if the TRACKED crown has put out a new flush of leaves since the PREVIOUS image: it "
+         "was leafless (or nearly) on the previous image and now carries leaves, or it now shows "
+         "new pale, lime, bronze or red-tinged leaves over much of the crown that were not there "
+         "on the previous image. No when the foliage is the same mature foliage as before, when "
+         "the crown is leafless, dead or gone now, and when there is no previous image.")},
+    {"name": "new leaf age", "kind": KIND_NUMBER, "min": 0, "max": 120, "share": False, "use": True,
+     "nullable": True, "unit": "days",
+     "description": (
+         "Only when `new flush` is yes: how old the new leaves look, in days -- a few days for "
+         "small, pale leaves just emerging, two to six weeks for full-size leaves still lighter "
+         "than mature foliage. It can never be more than the days since the previous image. "
+         "Leave it EMPTY (null) when there is no new flush.")},
+    {"name": "leaf age", "kind": KIND_NUMBER, "min": 0, "max": 1460, "share": False, "use": True,
+     "nullable": True, "unit": "days", "compute": "days_since_flush",
+     "flush_field": "new flush", "age_field": "new leaf age",
+     "description": (
+         "Computed by CanoPie, not asked from the model: the days since the crown's last flush of "
+         "new leaves (from 'new flush' and 'new leaf age'), counted from image to image. Empty "
+         "until a flush has been seen, while the crown is leafless, dead or gone, and after a gap "
+         "of more than a year between images.")},
+    {"name": "same crown", "kind": KIND_BOOL, "choices": ["no", "yes"], "use": True,
+     "description": (
+         "Yes if the outline on the CURRENT image sits on the same tree as on the reference: the "
+         "same crown in the same place, recognisable by its shape, texture and position among its "
+         "neighbours, even when its leaves or colour have changed with the season. No if the "
+         "outline sits on a neighbouring crown, on a gap or on a part of the canopy that was not "
+         "the reference crown -- the outline is misplaced on this image. If the tracked tree has "
+         "died or fallen, judge the position by the neighbouring crowns and landmarks around the "
+         "outline: yes if the outline is still where the tracked tree stood.")},
 ]
 
 #: Extra fields the dialog offers under "Add field".
+#: (The asked "dead" yes/no that was here is now the built-in computed "dead":
+#: a saved project's "dead" field is upgraded to it.)
 PRESET_FIELDS = [
     {"name": "phenophase", "kind": KIND_CHOICE, "use": True,
      "choices": ["leafless", "flushing", "mature", "senescing"],
@@ -139,13 +273,17 @@ def wire_key(name, taken=()):
 
 
 _SHARE_WORDS = ("leaf", "flow", "fruit", "lian")
+#: a cover with one of these words overlaps the others (a total, or a part of the
+#: leaf cover), so it is not one more share of the crown surface
+_NOT_SHARE_WORDS = ("new", "total", "young", "old", "mature", "all", "sum")
 
 
 def default_share(name):
     """Whether a numeric field named like the built-in covers is a share of the
     crown surface (a saved project from before the flag existed has none)."""
     n = str(name).lower()
-    return any(w in n for w in _SHARE_WORDS) and "new" not in n
+    return any(w in n for w in _SHARE_WORDS) and "new" not in n and \
+        not any(w in n.split() for w in _NOT_SHARE_WORDS)
 
 
 _PERMANENT_WORDS = ("dead", "mortal")
@@ -166,6 +304,19 @@ def normalise_field(f):
     f["kind"] = f.get("kind") if f.get("kind") in KINDS else KIND_NUMBER
     f["description"] = str(f.get("description") or "").strip()
     f["use"] = bool(f.get("use", True))
+    f["remind_last"] = bool(f.get("remind_last", False))
+    f["no_history"] = bool(f.get("no_history", False))
+    f["alone"] = bool(f.get("alone", False))
+    # a field CanoPie computes from the model's answers (never asked)
+    f["compute"] = str(f.get("compute") or "").strip()
+    if f["compute"] and f["compute"] not in COMPUTED:
+        raise ValueError("'%s': unknown computation '%s'" % (f["name"], f["compute"]))
+    if f["compute"] and f["kind"] != COMPUTED[f["compute"]]:
+        raise ValueError("'%s': the computation '%s' needs a %s field" % (
+            f["name"], f["compute"], {KIND_NUMBER: "number", KIND_BOOL: "yes/no",
+                                      KIND_CHOICE: "categories"}[COMPUTED[f["compute"]]]))
+    if f["compute"]:
+        f["remind_last"] = False
     if f["kind"] == KIND_NUMBER:
         lo, hi = float(f.get("min", 0) or 0), float(f.get("max", 100) if f.get("max") is not None else 100)
         if hi <= lo:
@@ -173,6 +324,12 @@ def normalise_field(f):
         f["min"], f["max"] = lo, hi
         f["share"] = bool(f["share"]) if "share" in f else default_share(f["name"])
         f["permanent"] = False
+        f["nullable"] = bool(f.get("nullable", False)) or bool(f["compute"])
+        if f["compute"]:
+            f["share"] = False
+            f["remind_last"] = False
+        f["unit"] = str(f.get("unit") or "").strip()
+        f["since_text"] = str(f.get("since_text") or "").strip()
     else:
         ch = [str(c).strip() for c in (f.get("choices") or []) if str(c).strip()]
         if f["kind"] == KIND_BOOL:
@@ -180,60 +337,202 @@ def normalise_field(f):
         elif len(ch) < 2:
             raise ValueError("'%s' needs at least two categories" % f["name"])
         f["choices"] = ch
-        f["permanent"] = (bool(f["permanent"]) if "permanent" in f else default_permanent(f["name"])) \
-            if f["kind"] == KIND_BOOL else False
+        if f["kind"] == KIND_BOOL:
+            f["permanent"] = bool(f["permanent"]) if "permanent" in f else default_permanent(f["name"])
+        else:
+            # categories: the final answers (a tree that is gone stays gone), on
+            # unless 'permanent' was switched off
+            pv = [str(c).strip() for c in (f.get("permanent_values") or [])]
+            f["permanent_values"] = [c for c in pv if c in ch]
+            f["permanent"] = bool(f["permanent_values"]) and bool(f.get("permanent", True))
     return f
 
 
 class Rubric:
     """What Claude is asked: the fields in use, and the imagery description."""
 
-    def __init__(self, fields=None, site=DEFAULT_SITE, matched=False):
+    def __init__(self, fields=None, site=DEFAULT_SITE, matched=False, observe=True, focused=False):
         used = [normalise_field(f) for f in (DEFAULT_FIELDS if fields is None else fields)]
         used = [f for f in used if f["use"]]
-        taken = {"confidence", "note"}
+        taken = {"confidence", "note", "observations"}
         for f in used:
             f["key"] = wire_key(f["name"], taken)
             taken.add(f["key"])
         self.fields = used
         self.site = (site or DEFAULT_SITE).strip()
         self.matched = bool(matched)
+        # Observations first: the model writes what it sees BEFORE the answers
+        # (the tool's first field), instead of a note after them. With the note
+        # last, Haiku committed to an answer its own note then contradicted
+        # ("leafy", note: the green "looks mostly like neighbouring crowns").
+        self.observe = bool(observe)
+        # Fields asked ALONE ('alone'): a second, short call with only the
+        # reference and the current image. 'crown present' inside the full call
+        # (previous image, earlier answer, eleven other fields) came back
+        # 'partly' for ten years on trees that had died; asked alone it was 'no'
+        # (BCI, 55 crowns: 5 of 8 dead trees found with it in the full call,
+        # 7 of 8 asked alone, 2026-11-29).
+        self.focused = bool(focused)
+        alone = [f for f in used if f.get("alone") and not f.get("compute")]
+        self.focus = None
+        if alone and not self.focused:
+            self.focus = Rubric([dict(f, alone=False) for f in alone], self.site, self.matched,
+                                observe=True, focused=True)
+            for f, g in zip(alone, self.focus.fields):
+                g["key"] = f["key"]
+        names = {f["name"] for f in used}
+        for f in used:
+            for k in ("from_field", "dead_field"):
+                src = f.get(k)
+                if f.get("compute") and src and src not in names:
+                    raise ValueError("'%s' is computed from '%s': tick that field too." % (f["name"], src))
+
+    def model_fields(self):
+        """The fields the model answers in this call (computed ones are left
+        out of the prompt, and those asked alone go to ``self.focus``)."""
+        return [f for f in self.fields if not f.get("compute") and not f.get("alone")]
+
+    def alone_fields(self):
+        return [f for f in self.fields if f.get("alone") and not f.get("compute")]
+
+    def computed_fields(self):
+        return [f for f in self.fields if f.get("compute")]
 
     def share_fields(self):
-        return [f for f in self.fields if f["kind"] == KIND_NUMBER and f.get("share")]
+        return [f for f in self.model_fields() if f["kind"] == KIND_NUMBER and f.get("share")]
 
     def permanent_fields(self):
-        return [f for f in self.fields if f["kind"] == KIND_BOOL and f.get("permanent")]
+        """Yes/no fields whose yes stays (asked or computed, as 'dead'), and
+        category fields with final values."""
+        return [f for f in self.fields if f.get("permanent") and
+                (f["kind"] == KIND_BOOL or (f["kind"] == KIND_CHOICE and f.get("permanent_values")))]
+
+    @staticmethod
+    def is_final(f, v):
+        """Is ``v`` a final answer of the permanent field ``f`` (dead, gone)?"""
+        if f["kind"] == KIND_BOOL:
+            return v is True
+        return v is not None and v in (f.get("permanent_values") or ())
+
+    def final_fields(self, res):
+        """The permanent fields whose answer in ``res`` is final."""
+        if not res:
+            return []
+        return [f for f in self.permanent_fields() if self.is_final(f, res.get(f["name"]))]
+
+    def remind_fields(self):
+        return [f for f in self.model_fields() if f.get("remind_last")]
+
+    def derive(self, res, state, when, ref=None):
+        """Fill the computed fields of ``res`` (one tree's answer for the image
+        taken ``when``, (y, m, d)), carrying ``state`` (a dict kept per tree,
+        images given in date order) from image to image. Death first: the
+        leaf age stops on a dead crown. ``ref`` names the image (any value):
+        take_backfill hands it back for the image a death goes back to."""
+        rank = {"crown_lost": 0, "days_dead": 1}
+        for f in sorted(self.computed_fields(), key=lambda g: rank.get(g["compute"], 2)):
+            if f["compute"] == "days_since_flush":
+                v = _days_since_flush(self, f, res, state.setdefault(f["name"], {}), when)
+                res[f["name"]] = None if v is None else max(f["min"], min(f["max"], float(v)))
+            elif f["compute"] == "crown_lost":
+                res[f["name"]] = _crown_lost(f, res, state.setdefault(f["name"], {}), when, ref)
+                since = state[f["name"]].get("since")
+                if since is not None:
+                    res["dead since"] = date_label(since[0]) or None
+            elif f["compute"] == "days_dead":
+                st = state.get(f.get("dead_field") or "dead") or {}
+                v = None
+                if st.get("since") is not None:
+                    gap = days_between(st["since"][0], when)
+                    v = None if gap is None else gap[0]
+                res[f["name"]] = None if v is None else max(f["min"], min(f["max"], float(v)))
+        return res
+
+    def take_backfill(self, state):
+        """After derive(): the earlier images a death just confirmed now
+        covers (from the first 'no' of the run up to the image before this
+        one), as a list of dicts of the computed values each should now hold,
+        each with ``_ref`` the ``ref`` it was derived with; [] when there are
+        none. Taken once."""
+        out = []
+        for f in self.computed_fields():
+            if f["compute"] != "crown_lost":
+                continue
+            st = state.get(f["name"]) or {}
+            back = st.pop("backfill", None) or []
+            since = st.get("since")
+            for when, ref in back:
+                upd = {f["name"]: True, "dead since": date_label(since[0]) or None, "_ref": ref}
+                for g in self.computed_fields():
+                    if g["compute"] == "days_dead" and (g.get("dead_field") or "dead") == f["name"]:
+                        gap = days_between(since[0], when)
+                        upd[g["name"]] = None if gap is None else float(gap[0])
+                    elif g["compute"] == "days_since_flush":
+                        upd[g["name"]] = None          # the crown was not there: no leaf age
+                out.append(upd)
+        return out
 
     def carry_forward(self, last):
         """The answer for a crown whose tree was already marked dead (a permanent
-        yes) on an earlier image: it stays dead, with no call. None otherwise."""
-        if not last:
-            return None
-        dead = [f for f in self.permanent_fields() if last.get(f["name"]) is True]
+        yes, or a final category such as 'gone') on an earlier image: it stays
+        dead, with no call. None otherwise."""
+        dead = self.final_fields(last)
         if not dead:
             return None
         out = {}
         for f in self.fields:
             if f["kind"] == KIND_NUMBER:
-                out[f["name"]] = f["min"] if (f.get("share") or f["min"] == 0) else None
+                out[f["name"]] = None if f.get("nullable") else \
+                    (f["min"] if (f.get("share") or f["min"] == 0) else None)
             elif f["kind"] == KIND_BOOL:
                 out[f["name"]] = True if f in dead else last.get(f["name"])
             else:
-                out[f["name"]] = None
+                out[f["name"]] = last.get(f["name"]) if f in dead else None
         out["confidence"] = last.get("confidence")
-        out["note"] = "Dead on an earlier image (%s); carried forward without a new analysis." % dead[0]["name"]
+        d0 = dead[0]
+        what = d0["name"] if d0["kind"] == KIND_BOOL else "%s: %s" % (d0["name"], last.get(d0["name"]))
+        out["note"] = "Dead on an earlier image (%s); carried forward without a new analysis." % what
         return out
+
+    @staticmethod
+    def format_value(f, v):
+        """One answer as text ('45 days', 'gone', the yes/no label)."""
+        if f["kind"] == KIND_NUMBER:
+            return "%g%s" % (round(v), (" " + f["unit"]) if f.get("unit") else "")
+        if f["kind"] == KIND_BOOL:
+            return f["choices"][1] if v else f["choices"][0]
+        return str(v)
+
+    def remind_text(self, f, value, when, now):
+        """The reminder of a field's last recorded value: ``value`` recorded on
+        ``when``, the image annotated now taken on ``now`` ((y, m, d) or None).
+        For a count of days the value it would have now is added."""
+        s = "Last recorded %s: %s" % (f["name"], self.format_value(f, value))
+        if when:
+            s += " on %s" % date_label(when)
+        gap = days_between(when, now)
+        if gap is not None:
+            n, approx = gap
+            about = "about " if approx else ""
+            s += ", %s%d days before this image" % (about, n)
+            if f["kind"] == KIND_NUMBER and f.get("unit") == "days":
+                if n > 365:
+                    s += ". That is more than a year earlier, too long to carry it over"
+                else:
+                    s += ". %s, the %s is now %s%g days" % (
+                        f.get("since_text") or "If nothing has changed since", f["name"], about,
+                        round(value) + n)
+        return s + "."
 
     def describe(self, res):
         """A previous answer as one line of text for the model."""
         parts = []
-        for f in self.fields:
+        for f in self.model_fields():
             v = res.get(f["name"])
-            if v is None:
+            if v is None or f.get("no_history"):
                 continue
             if f["kind"] == KIND_NUMBER:
-                parts.append("%s %g" % (f["name"], round(v)))
+                parts.append("%s %s" % (f["name"], self.format_value(f, v)))
             elif f["kind"] == KIND_BOOL:
                 parts.append("%s: %s" % (f["name"], f["choices"][1] if v else f["choices"][0]))
             else:
@@ -242,6 +541,8 @@ class Rubric:
         return "; ".join(parts) + ((" | note: " + note) if note else "")
 
     def system_prompt(self):
+        if self.focused:
+            return self._focused_prompt()
         shares = self.share_fields()
         share_txt = ""
         if len(shares) >= 2:
@@ -251,6 +552,12 @@ class Rubric:
                 "shadow, bare branches or anything else). " % ", ".join("`%s`" % f["key"] for f in shares))
         colour = ("Colours have been roughly normalised between surveys using the area around "
                   "the crown, but some differences can remain. " if self.matched else "")
+        where = "`observations`" if self.observe else "`note`"
+        first = ("\n\nWrite `observations` FIRST, before any answer: what fills the outline now (one "
+                 "crown or several, their size and shape against the reference crown, foliage, bare "
+                 "limbs, holes or shadow) and how the crowns just outside it compare with the "
+                 "reference. Then answer the fields so that they agree with what you wrote."
+                 if self.observe else "")
         return (
             "You annotate individual tree crowns in aerial images. Imagery: %s\n\n"
             "You track ONE tree through a series of images. The yellow outline was drawn around "
@@ -271,24 +578,54 @@ class Rubric:
             "gaps rather than absolute colour, and treat a colour cast that also covers the "
             "neighbouring crowns as a difference between surveys, not biology. Report only what "
             "you can see: if the pixel size is too coarse to tell (flowers and fruit often are), "
-            "give a low value and say so in `note`. `confidence` (0-1) is your overall "
-            "certainty in this answer." % (self.site, colour + share_txt))
+            "give a low value and say so in %s. `confidence` (0-1) is your overall "
+            "certainty in this answer.%s" % (self.site, colour + share_txt, where, first))
+
+    def _focused_prompt(self):
+        colour = "colours roughly matched" if self.matched else "colours may differ"
+        return (
+            "You compare aerial images of the same place, taken on different dates with different "
+            "cameras and pixel sizes (%s). Imagery: %s\n\n"
+            "On the REFERENCE image the yellow outline was drawn around ONE tree crown, the tracked "
+            "tree. The CURRENT image shows the same outline at the same place on a later date. Answer "
+            "about the tracked crown only: is it still there?\n\n"
+            "First describe what you see in `observations`, then answer so that the answers agree "
+            "with what you wrote. Report only what the pixels show; when the image is too coarse to "
+            "tell, answer `cannot tell`. `confidence` (0-1) is your overall certainty."
+            % (colour, self.site))
 
     def tool_schema(self):
         props = {}
-        for f in self.fields:
+        if self.observe:
+            props["observations"] = {
+                "type": "string",
+                "description": "Written BEFORE the answers, two or three sentences: what fills the "
+                               "outline now (one crown or several, their size and shape against the "
+                               "reference crown, foliage, bare limbs, holes or shadow), how the "
+                               "crowns just outside it compare with the reference, and anything "
+                               "you could not judge."}
+        for f in self.model_fields():
             if f["kind"] == KIND_NUMBER:
-                props[f["key"]] = {"type": "number", "minimum": f["min"], "maximum": f["max"],
-                                   "description": "%s (scale %g-%g)" % (f["description"], f["min"], f["max"])}
+                props[f["key"]] = {"type": ["number", "null"] if f.get("nullable") else "number",
+                                   "minimum": f["min"], "maximum": f["max"],
+                                   "description": "%s (scale %g-%g%s)" % (
+                                       f["description"], f["min"], f["max"],
+                                       "; null = empty" if f.get("nullable") else "")}
             elif f["kind"] == KIND_CHOICE:
                 props[f["key"]] = {"type": "string", "enum": list(f["choices"]),
                                    "description": f["description"]}
             else:
                 props[f["key"]] = {"type": "boolean", "description": f["description"]}
         props["confidence"] = {"type": "number", "minimum": 0, "maximum": 1}
-        props["note"] = {"type": "string",
-                         "description": "One short sentence describing the crown and anything "
-                                        "you could not judge."}
+        if not self.observe:
+            props["note"] = {"type": "string",
+                             "description": "One short sentence describing the crown and anything "
+                                            "you could not judge."}
+        if self.focused:
+            return {"name": "record_crown",
+                    "description": "Record what the outline holds on the current image.",
+                    "input_schema": {"type": "object", "properties": props,
+                                     "required": list(props), "additionalProperties": False}}
         return {"name": "record_annotation",
                 "description": "Record the annotation of the outlined crown.",
                 "input_schema": {"type": "object", "properties": props,
@@ -297,10 +634,14 @@ class Rubric:
     def clean(self, raw):
         """{field name: value} clamped to the rubric (None = could not use the
         answer), plus 'confidence' (0-1) and 'note'."""
-        out = {}
-        for f in self.fields:
+        out = {f["name"]: None for f in self.computed_fields()}     # filled by derive()
+        out.update({f["name"]: None for f in self.alone_fields()})   # filled by the second call
+        for f in self.model_fields():
             v = raw.get(f["key"])
             if f["kind"] == KIND_NUMBER:
+                if v is None or (isinstance(v, str) and v.strip().lower() in ("", "null", "none")):
+                    out[f["name"]] = None       # empty: allowed (and kept) for a nullable field
+                    continue
                 try:
                     out[f["name"]] = max(f["min"], min(f["max"], float(v)))
                 except (TypeError, ValueError):
@@ -308,12 +649,13 @@ class Rubric:
             elif f["kind"] == KIND_CHOICE:
                 out[f["name"]] = v if v in f["choices"] else None
             else:
-                out[f["name"]] = bool(v) if isinstance(v, bool) else None
+                out[f["name"]] = _as_bool(v, f)
         try:
             out["confidence"] = max(0.0, min(1.0, float(raw.get("confidence"))))
         except (TypeError, ValueError):
             out["confidence"] = None
-        out["note"] = str(raw.get("note") or "")[:300]
+        # the observations are the note (what the model saw), kept a bit longer
+        out["note"] = str(raw.get("observations") or raw.get("note") or "")[:600 if self.observe else 300]
         # Shares of one surface cannot add up to more than 100: scale them down together.
         shares = [f["name"] for f in self.share_fields() if out.get(f["name"]) is not None]
         total = sum(out[n] for n in shares)
@@ -393,6 +735,22 @@ def read_crown(reader, pts, ref_size=None, pad=PAD_FRACTION, context_pad=None,
     box = (max(0, int(bx0)), max(0, int(by0)),
            min(rgb.shape[1], int(np.ceil(bx1))), min(rgb.shape[0], int(np.ceil(by1))))
     return {"rgb": rgb, "outline": outline, "box": box}
+
+
+def enlarge(rgb, min_side=MIN_SIDE, to=None):
+    """``rgb`` resized to ``to`` (w, h) when given (area-averaged: a sharp
+    reference brought to a coarser image's pixel size), then enlarged (cubic)
+    until its longest side is at least ``min_side``."""
+    import cv2
+    a = rgb
+    if to is not None and (a.shape[1], a.shape[0]) != tuple(to):
+        a = cv2.resize(a, (int(to[0]), int(to[1])), interpolation=cv2.INTER_AREA)
+    h, w = a.shape[:2]
+    if min_side and max(h, w) < min_side:
+        k = min_side / float(max(h, w))
+        a = cv2.resize(a, (max(1, int(round(w * k))), max(1, int(round(h * k)))),
+                       interpolation=cv2.INTER_CUBIC)
+    return np.ascontiguousarray(a)
 
 
 def surroundings(crown, max_px=200000):
@@ -530,8 +888,30 @@ def make_backend(backend="auto", api_key=None):
 _CLI_PATH_HINT = ["claude"]
 
 
-def _parse_cli_output(stdout):
+_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def _usage_stats(usage, stats):
+    """The token counts of an API/CLI ``usage`` block into ``stats``."""
+    if stats is None or not isinstance(usage, dict):
+        return
+    for k in _USAGE_KEYS:
+        try:
+            stats[k] = int(usage.get(k) or 0)
+        except (TypeError, ValueError):
+            stats[k] = 0
+    stats["input_tokens_total"] = (stats["input_tokens"] + stats["cache_creation_input_tokens"]
+                                   + stats["cache_read_input_tokens"])
+
+
+def _parse_cli_output(stdout, stats=None):
     data = json.loads(stdout)
+    if stats is not None and isinstance(data, dict):
+        _usage_stats(data.get("usage"), stats)
+        for src, dst in (("total_cost_usd", "cost_usd"), ("duration_ms", "duration_ms"),
+                         ("duration_api_ms", "duration_api_ms"), ("num_turns", "num_turns")):
+            if data.get(src) is not None:
+                stats[dst] = data[src]
     if data.get("is_error"):
         msg = str(data.get("result") or "claude -p failed")
         if "authenticate" in msg.lower() or "login" in msg.lower():
@@ -547,7 +927,8 @@ def _parse_cli_output(stdout):
     return json.loads(text[text.find("{"): text.rfind("}") + 1])
 
 
-def _annotate_via_cli(client, current_jpg, context, model, rubric, history=None, current_date=""):
+def _annotate_via_cli(client, current_jpg, context, model, rubric, history=None, current_date="",
+                      stats=None):
     import subprocess
     import tempfile
     _CLI_PATH_HINT[0] = client.cli_path
@@ -576,22 +957,41 @@ def _annotate_via_cli(client, current_jpg, context, model, rubric, history=None,
                               encoding="utf-8", cwd=td, timeout=240, creationflags=flags)
         if proc.returncode != 0 and not proc.stdout.strip():
             raise RuntimeError("claude -p exit %d: %s" % (proc.returncode, proc.stderr[:300]))
-        return rubric.clean(_parse_cli_output(proc.stdout))
+        return rubric.clean(_parse_cli_output(proc.stdout, stats))
 
 
 def annotate_crown(client, current_jpg, context=None, model=MODEL,
-                   cache_dir=None, retries=4, rubric=None, history=None, current_date=""):
+                   cache_dir=None, retries=4, rubric=None, history=None, current_date="",
+                   stats=None):
     """Annotate one crown. ``client`` comes from make_backend() / make_client().
     ``context``: [(label, jpg)] shown before the current crop (the reference and
     previous images); ``history``: the earlier annotation as text.
+    ``stats``: a dict filled with ``seconds`` (wall time of the call, retries
+    included), ``from_cache``, ``attempts``, ``backend`` and the tokens used
+    (``input_tokens``, ``output_tokens``, the cache counts and
+    ``input_tokens_total``; 0 for a cached answer), plus ``cost_usd`` and the
+    CLI's durations when the Claude Code CLI reports them.
     Returns (result_dict, from_cache)."""
+    t0 = time.perf_counter()
+    if stats is not None:
+        stats.update({"seconds": 0.0, "from_cache": False, "attempts": 0,
+                      "backend": "claude-cli" if isinstance(client, CliClient) else "api"})
+        _usage_stats({}, stats)
+
+    def took():
+        if stats is not None:
+            stats["seconds"] = time.perf_counter() - t0
     rubric = rubric or Rubric()
     context = list(context or [])
     key = _cache_key(context, current_jpg, model, rubric, (history or "") + "|" + (current_date or ""))
     cpath = os.path.join(cache_dir, key + ".json") if cache_dir else None
     if cpath and os.path.isfile(cpath):
         with open(cpath, "r", encoding="utf-8") as fh:
-            return json.load(fh), True
+            res = json.load(fh)
+        if stats is not None:
+            stats["from_cache"] = True
+        took()
+        return res, True
 
     def img(j):
         return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
@@ -612,20 +1012,53 @@ def annotate_crown(client, current_jpg, context=None, model=MODEL,
                 json.dump(result, fh)
         return result, False
 
+    try:
+        return _call(client, content, context, current_jpg, model, rubric, history, current_date,
+                     retries, stats, save)
+    finally:
+        took()
+
+
+#: models that refuse a forced tool call (tool_choice "tool"/"any" -> HTTP 400);
+#: others are added the first time they refuse
+_NO_FORCED_TOOL = {"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2",
+                   "claude-mythos-5-1", "claude-mythos-5-2"}
+
+
+def _call(client, content, context, current_jpg, model, rubric, history, current_date, retries,
+          stats, save):
+    """annotate_crown's model call, with retries."""
     last = None
     for attempt in range(retries):
+        if stats is not None:
+            stats["attempts"] = attempt + 1
         try:
             if isinstance(client, CliClient):
-                return save(_annotate_via_cli(client, current_jpg, context, model, rubric, history, current_date))
+                return save(_annotate_via_cli(client, current_jpg, context, model, rubric, history,
+                                              current_date, stats))
+            forced = model not in _NO_FORCED_TOOL
+            tool = rubric.tool_schema()
+            body = {"model": model, "system": rubric.system_prompt(),
+                    "tools": [tool],
+                    "messages": [{"role": "user", "content": content}]}
+            if forced:
+                body.update(max_tokens=800, tool_choice={"type": "tool", "name": tool["name"]})
+            else:
+                # Opus / Sonnet 5.5 and the Fable models reject a forced tool call
+                # (HTTP 400): the model is told to call the tool instead, and its
+                # thinking (always on there) needs room inside max_tokens
+                body.update(max_tokens=8000, tool_choice={"type": "auto"})
+                body["system"] += ("\n\nAnswer only by calling the %s tool, exactly "
+                                   "once, with every field filled in." % tool["name"])
             resp = client.post(
                 API_URL,
                 headers={"x-api-key": client.api_key, "anthropic-version": API_VERSION,
                          "content-type": "application/json"},
-                json={"model": model, "max_tokens": 800, "system": rubric.system_prompt(),
-                      "tools": [rubric.tool_schema()],
-                      "tool_choice": {"type": "tool", "name": "record_annotation"},
-                      "messages": [{"role": "user", "content": content}]},
-                timeout=120)
+                json=body, timeout=180)
+            if forced and resp.status_code == 400 and "tool_choice" in resp.text:
+                _NO_FORCED_TOOL.add(model)     # learnt once per model, then asked without forcing
+                last = RuntimeError("HTTP 400: %s" % resp.text[:300])
+                continue
             if resp.status_code in (401, 403):
                 raise SystemExit(
                     "The API rejected the key (HTTP %d). Check the key, or use your Claude "
@@ -634,7 +1067,9 @@ def annotate_crown(client, current_jpg, context=None, model=MODEL,
                 raise SystemExit("Unknown model '%s' (HTTP 404)." % model)
             if resp.status_code != 200:
                 raise RuntimeError("HTTP %d: %s" % (resp.status_code, resp.text[:300]))
-            block = next(b for b in resp.json()["content"] if b.get("type") == "tool_use")
+            data = resp.json()
+            block = next(b for b in data["content"] if b.get("type") == "tool_use")
+            _usage_stats(data.get("usage"), stats)
             return save(rubric.clean(block["input"]))
         except Exception as exc:          # rate limit, overload, network, bad JSON
             last = exc
@@ -786,6 +1221,160 @@ def date_label(d):
     return "%04d" % y + ("-%02d" % mo if mo else "") + ("-%02d" % da if da else "")
 
 
+def _as_bool(v, f=None):
+    """A yes/no answer: true/false, or written out ('yes', 'true', '1', the
+    field's own labels such as 'dead'). Haiku sometimes answers a boolean
+    field in words: every yes/no came back empty on ~15 % of its answers
+    (BCI orthomosaics, 2026-11-28). None when it cannot be read."""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str):
+        t = v.strip().lower()
+        no, yes = ((f or {}).get("choices") or ["no", "yes"])[:2]
+        if t in ("true", "yes", "y", "1", str(yes).lower()):
+            return True
+        if t in ("false", "no", "n", "0", str(no).lower()):
+            return False
+    return None
+
+
+#: computations a field can ask for (``compute``), and the kind of field each fills
+COMPUTED = {"days_since_flush": KIND_NUMBER, "crown_lost": KIND_BOOL, "days_dead": KIND_NUMBER}
+#: the 'crown present' answers that mean the crown is not there
+LOST_VALUES = ("no",)
+#: the 'image quality' answers whose image the death rule skips
+UNUSABLE = ("unusable",)
+#: the answers that keep a run of doubt going (the death is dated from its first 'no')
+DOUBTFUL_VALUES = ("no", "partly", "cannot tell")
+#: leaf cover at or under this (%) counts as leafless when there is no crown status
+LEAFLESS_COVER = 10.0
+#: a longer gap between images (days) and the leaf age is not carried over
+MAX_CARRY_DAYS = 365
+
+
+def _as_date(d):
+    import datetime
+    if not d or not d[0] or not d[1]:
+        return None
+    try:
+        return datetime.date(int(d[0]), int(d[1]), int(d[2]) or 15)
+    except ValueError:
+        return None
+
+
+def _days_since_flush(rubric, f, res, st, when):
+    """Leaf age (days since the last flush) of one tree on the image taken
+    ``when``, from the model's 'new flush' / 'new leaf age' answers and the
+    crown's state; ``st`` carries the flush date from image to image.
+
+    Leafless (crown status leafless, or leaf cover <= LEAFLESS_COVER), dead or
+    gone: empty, and the count stops. A flush (the model says so, or the crown
+    was leafless on the previous image and has leaves now): the age of the new
+    leaves -- the model's estimate, else half the days since the leafless image
+    (at most 30). Otherwise the days since the flush, while images are at most
+    MAX_CARRY_DAYS apart; empty before any flush has been seen."""
+    import datetime
+    d = _as_date(when)
+    if d is None:
+        return None                                   # no month: cannot count days
+    names = {g["name"]: g for g in rubric.fields}
+    status = str(res.get("crown status") or "") if "crown status" in names else ""
+    cover = res.get("leaf cover") if "leaf cover" in names else None
+    dead = status in ("dead snag", "gone") or res.get("dead") is True
+    leafless = status.startswith("leafless") or (
+        not status and cover is not None and float(cover) <= LEAFLESS_COVER)
+    flush_name, age_name = f.get("flush_field") or "new flush", f.get("age_field") or "new leaf age"
+    flushed = res.get(flush_name) is True
+    last = st.get("last")
+    gap = (d - last).days if last is not None else None
+    if gap is not None and gap < 0:
+        return None                                   # out of date order: leave the state alone
+    prev_leafless = st.get("leafless_on")
+    st["last"] = d
+    if dead or leafless:
+        st["flush"] = None
+        st["leafless_on"] = None if dead else d
+        return None
+    implied = prev_leafless is not None and gap is not None
+    st["leafless_on"] = None
+    if flushed or implied:
+        age = res.get(age_name)
+        if age is None:
+            since = (d - prev_leafless).days if prev_leafless is not None else None
+            age = min(30.0, since / 2.0) if since is not None else 15.0
+        age = float(int(float(age) + 0.5))           # whole days
+        if gap is not None:
+            age = min(age, float(gap))                # never older than the previous image
+        st["flush"] = d - datetime.timedelta(days=age)
+        return age
+    if st.get("flush") is None or gap is None or gap > MAX_CARRY_DAYS:
+        st["flush"] = None
+        return None
+    return float((d - st["flush"]).days)
+
+
+def _crown_lost(f, res, st, when, ref=None):
+    """Is the tree dead on this image? Confirmed by two images in a row whose
+    ``from_field`` answer is in LOST_VALUES ('crown present': no), and dead for
+    good after that. The death is then dated from the first 'no' of the
+    unbroken run of doubtful answers (no, partly, cannot tell) that ends in
+    that pair: Haiku often alternates 'no' and 'partly' on a standing snag for
+    a year or two before two 'no' come in a row (BCI, 2026-11-29: median date
+    error 661 days from the pair, 266 days from the run's first 'no', with the
+    same 7 of 8 dead trees found and no false alarm).
+
+    ``st`` carries from image to image: ``pending`` (a first 'no', not yet
+    confirmed), ``run`` ([(when, ref, answer)] of the current doubtful run),
+    ``since`` ((when, ref) of the first missing image) and ``backfill`` (the
+    earlier images of the run the death now covers, [(when, ref)]; read with
+    Rubric.take_backfill). 'yes' or an empty answer ends the run; any answer
+    but 'no' ends the pair. An image flagged unusable ('image quality') is
+    skipped: it neither breaks nor counts."""
+    if st.get("since") is not None:
+        return True
+    if res.get(f.get("quality_field") or "image quality") in UNUSABLE:
+        return None
+    v = res.get(f.get("from_field") or "crown present")
+    run = st.setdefault("run", [])
+    if v is None or v not in DOUBTFUL_VALUES:
+        run[:] = []
+        st["pending"] = None
+        return None if v is None else False
+    run.append((when, ref, v))
+    if v in LOST_VALUES:
+        if st.get("pending") is not None:
+            first = next(k for k, r in enumerate(run) if r[2] in LOST_VALUES)
+            st["since"] = run[first][:2]
+            st["backfill"] = [r[:2] for r in run[first:-1]]
+            st["pending"], run[:] = None, []
+            return True
+        st["pending"] = (when, ref)
+        return False
+    st["pending"] = None
+    return False
+
+
+def days_between(a, b):
+    """(days from date ``a`` to date ``b``, approximate) for two (y, m, d), or
+    None when either has no month or ``b`` is before ``a``. A missing day is
+    taken as the 15th, and the result is then approximate."""
+    import datetime
+
+    def as_date(d):
+        if not d or not d[0] or not d[1]:
+            return None
+        try:
+            return datetime.date(int(d[0]), int(d[1]), int(d[2]) or 15)
+        except ValueError:
+            return None
+    da, db = as_date(a), as_date(b)
+    if da is None or db is None or db < da:
+        return None
+    return (db - da).days, not (a[2] and b[2])
+
+
 def _safe(s, n=40):
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in str(s))[:n]
 
@@ -794,24 +1383,43 @@ def _on(date):
     return " (taken %s)" % date if date else ""
 
 
-def _context_images(use_previous, use_reference, first, prev, first_date="", prev_date=""):
-    """[(label, jpg)] shown before the current crop."""
+REF_COARSE_LABEL = ("The same REFERENCE image brought to the pixel size of the CURRENT image, to "
+                    "compare like with like:")
+
+
+def _context_images(use_previous, use_reference, first, prev, first_date="", prev_date="",
+                    ref_coarse=None):
+    """[(label, jpg)] shown before the current crop. ``ref_coarse``: the
+    reference at the current image's pixel size, shown right after it."""
     ref = first if use_reference else None
+    coarse = [(REF_COARSE_LABEL, ref_coarse)] if (ref is not None and ref_coarse is not None) else []
     if ref is not None and prev is not None and ref is prev:
         return [("REFERENCE image of the tracked tree (the first date; it is also the PREVIOUS image)%s:"
-                 % _on(first_date), ref)]
+                 % _on(first_date), ref)] + coarse
     ctx = []
     if ref is not None and (prev is None or ref is not prev):
         ctx.append(("REFERENCE image of the tracked tree (the first date)%s:" % _on(first_date), ref))
+        ctx += coarse
     if use_previous and prev is not None:
         ctx.append(("PREVIOUS image of the tracked tree%s:" % _on(prev_date), prev))
     return ctx
 
 
+def _takes_kw(fn, name):
+    """Does ``fn`` accept the keyword argument ``name``?"""
+    import inspect
+    try:
+        ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in ps or any(p.kind == p.VAR_KEYWORD for p in ps.values())
+
+
 def annotate_jobs(jobs, client, rubric, model=MODEL, cache_dir=None, use_previous=True,
                   match_colours=True, on_result=None, on_log=None, should_stop=None,
                   crops_dir=None, dry_run=False, use_reference=True, use_history=True,
-                  keep_dead=True, wet_months=None, raw_provider=None):
+                  keep_dead=True, wet_months=None, raw_provider=None, ref_at_current=True,
+                  min_side=MIN_SIDE):
     """Annotate a series of crowns.
 
     ``jobs``: dicts with ``group`` (the tree), ``filepath``, ``points``,
@@ -823,20 +1431,48 @@ def annotate_jobs(jobs, client, rubric, model=MODEL, cache_dir=None, use_previou
     looks like), ``use_history`` tells the model its answer for the previous
     image, and ``keep_dead`` carries a permanent yes (the tree is dead) forward
     to every later image without a call -- with ``wet_months`` only once the
-    death was seen on a wet-season image (a dry-season "dead" may be leaf-off). ``on_result(job, result, from_cache)``
-    is called per annotated crown. Returns (n_done, n_failed). No Qt here;
-    runs on any thread.
+    death was seen on a wet-season image (a dry-season "dead" may be leaf-off).
+    A permanent field is a yes/no whose yes stays, or categories with
+    ``permanent_values`` (crown status 'gone'). For a field with
+    ``remind_last`` the model is told the tree's last NON-EMPTY value, its date
+    and the days since (a date skipped, failed or left empty does not erase
+    it). ``on_result(job, result, from_cache)`` is called per annotated crown,
+    with ``job["stats"]`` set to the call's stats (see annotate_crown; a
+    carried-forward answer has ``carried`` True and no tokens). Returns
+    (n_done, n_failed). No Qt here; runs on any thread.
 
     A job may also be a picture that is not a file: ``raw`` set (a crown
     stitched from raw drone frames, the Annotator's raw frames) is turned into
     ``(rgb, outline points)`` by ``raw_provider(job)``; ``date`` ("2026-02-10")
     then gives its date, which a file name otherwise does.
+
+    Pictures: a crop whose longest side is under ``min_side`` is enlarged
+    before it is sent, and with ``ref_at_current`` the reference is also shown
+    brought to the current crop's pixel size when the current image is
+    coarser, so like is compared with like.
+
+    A computed death ('dead': two 'no' answers in a row for 'crown present')
+    is confirmed on the second image; the first one is then handed back again
+    through ``on_result`` with ``job["update"]`` True and only the computed
+    values (and 'dead since') to write.
     """
     log = on_log or (lambda m: None)
     stop = should_stop or (lambda: False)
     done = failed = 0
     prev, ref_ctx, first, last = {}, {}, {}, {}
+    first_arr = {}          # tree -> its reference crop (array, outline drawn, not enlarged)
+    seen_job = {}           # (tree, order) -> (job, result, from_cache) of each derived image
     first_date, prev_date, confirmed = {}, {}, {}
+    remind = {}             # tree -> {field name: (last non-empty value, its (y, m, d))}
+    derived = {}            # tree -> the computed fields' state (leaf age: the flush date)
+    call = annotate_crown   # looked up now: a test may stand in for it
+    pass_stats = _takes_kw(call, "stats")
+
+    def note_values(g, res, d):
+        for f in rubric.remind_fields():
+            v = (res or {}).get(f["name"])
+            if v is not None and v != "":
+                remind.setdefault(g, {})[f["name"]] = (v, d)
 
     def job_date(j):
         return parse_date(j["date"]) if j.get("date") else parse_date(j["filepath"])
@@ -844,11 +1480,25 @@ def annotate_jobs(jobs, client, rubric, model=MODEL, cache_dir=None, use_previou
     def confirms(res, d):
         """Does this answer make the death final? (a permanent yes, seen in the
         wet season when wet months are set; `d` the image's (y, m, d))"""
-        if not res or not any(res.get(f["name"]) is True for f in rubric.permanent_fields()):
+        fin = rubric.final_fields(res)
+        if not fin:
             return False
-        if not wet_months:
-            return True
+        if not wet_months or any(f.get("compute") for f in fin):
+            return True             # a computed death was already seen on two images
         return bool(d and d[1] in wet_months)
+
+    def backfill(g):
+        """The image just derived confirmed a death that goes back to earlier
+        images: hand those back with the computed values they now hold."""
+        for upd in rubric.take_backfill(derived.get(g) or {}):
+            key = (g, upd.pop("_ref", None))
+            if key not in seen_job:
+                continue
+            pj, pres, pcached = seen_job[key]
+            pres = dict(pres, **upd)
+            seen_job[key] = (pj, pres, pcached)
+            if on_result:
+                on_result(dict(pj, update=True), pres, pcached)
     by_image = {}
     for j in sorted(jobs, key=lambda j: (j["order"], str(j["group"]))):
         by_image.setdefault((j["order"], j["filepath"]), []).append(j)
@@ -889,7 +1539,8 @@ def annotate_jobs(jobs, client, rubric, model=MODEL, cache_dir=None, use_previou
                             ref_ctx[g] = ctx          # this tree's first image: the reference
                     elif len(ctx) >= MIN_CONTEXT_PX:
                         rgb = apply_luts(crown["rgb"], match_luts(ctx, ref_ctx[g]))
-                jpg = jpeg_bytes(finish_crop(crown, rgb))
+                crop = finish_crop(crown, rgb)
+                jpg = jpeg_bytes(enlarge(crop, min_side))
                 if crops_dir:
                     os.makedirs(crops_dir, exist_ok=True)
                     with open(os.path.join(crops_dir, "%s__%d.jpg" % (_safe(g), j["order"])), "wb") as fh:
@@ -901,16 +1552,62 @@ def annotate_jobs(jobs, client, rubric, model=MODEL, cache_dir=None, use_previou
                             or rubric.carry_forward(j.get("known"))
                     if carried is not None:
                         res, cached = carried, True
+                        st = {"seconds": 0.0, "from_cache": True, "carried": True, "attempts": 0}
+                        _usage_stats({}, st)
                     else:
+                        coarse = None
+                        ref_arr = first_arr.get(g)
+                        if use_reference and ref_at_current and ref_arr is not None and \
+                                max(crop.shape[:2]) < 0.8 * max(ref_arr.shape[:2]):
+                            coarse = jpeg_bytes(enlarge(ref_arr, min_side, to=(crop.shape[1], crop.shape[0])))
                         ctx = _context_images(use_previous, use_reference, first.get(g), prev.get(g),
-                                              first_date.get(g, ""), prev_date.get(g, ""))
-                        hist = None
+                                              first_date.get(g, ""), prev_date.get(g, ""), coarse)
+                        lines = []
                         if use_history and last.get(g) is not None:
-                            hist = ("Earlier annotation of this tree (previous image): "
-                                    + rubric.describe(last[g]))
-                        res, cached = annotate_crown(client, jpg, ctx, model, cache_dir, rubric=rubric,
-                                                     history=hist, current_date=date_label(jd))
+                            lines.append("Earlier annotation of this tree (previous image): "
+                                         + rubric.describe(last[g]))
+                        for f in rubric.remind_fields():
+                            got_v = remind.get(g, {}).get(f["name"])
+                            if got_v is not None:
+                                lines.append(rubric.remind_text(f, got_v[0], got_v[1], jd))
+                        hist = "\n".join(lines) or None
+                        st = {}
+                        t0 = time.perf_counter()
+                        kw = {"stats": st} if pass_stats else {}
+                        res, cached = call(client, jpg, ctx, model, cache_dir, rubric=rubric,
+                                           history=hist, current_date=date_label(jd), **kw)
+                        if rubric.focus is not None and first.get(g) is not None:
+                            # the fields asked alone: reference (and its coarse copy) + current
+                            ctx2 = _context_images(False, True, first.get(g), None,
+                                                   first_date.get(g, ""), "", coarse)
+                            st2 = {}
+                            res2, cached2 = call(client, jpg, ctx2, model, cache_dir, rubric=rubric.focus,
+                                                 current_date=date_label(jd),
+                                                 **({"stats": st2} if pass_stats else {}))
+                            res = dict(res)
+                            for f in rubric.focus.fields:
+                                res[f["name"]] = res2.get(f["name"])
+                            if res2.get("note"):
+                                res["crown note"] = res2["note"]
+                            cached = bool(cached) and bool(cached2)
+                            for k, v in st2.items():
+                                if isinstance(v, (int, float)) and not isinstance(v, bool) and k != "attempts":
+                                    st[k] = (st.get(k) or 0) + v
+                        elif rubric.focus is not None:
+                            # the tree's first image IS the reference: its crown is there
+                            res = dict(res)
+                            for f in rubric.focus.fields:
+                                if f["kind"] == KIND_CHOICE and "yes" in f["choices"]:
+                                    res[f["name"]] = "yes"
+                        st.setdefault("seconds", time.perf_counter() - t0)
+                        st.setdefault("from_cache", bool(cached))
+                    j["stats"] = st
+                    res = dict(res)
+                    rubric.derive(res, derived.setdefault(g, {}), jd, j["order"])
+                    seen_job[(g, j["order"])] = (j, res, cached)
+                    backfill(g)
                     last[g] = res
+                    note_values(g, res, jd)
                     confirmed[g] = confirmed.get(g) or cached is True and carried is not None \
                         or confirms(res, jd) or rubric.carry_forward(j.get("known")) is not None
                     done += 1
@@ -918,7 +1615,13 @@ def annotate_jobs(jobs, client, rubric, model=MODEL, cache_dir=None, use_previou
                         on_result(j, res, cached)
                 elif j.get("known"):
                     last[g] = j["known"]        # filled earlier: still context for the next date
-                    confirmed[g] = confirmed.get(g) or confirms(j["known"], jd)
+                    note_values(g, j["known"], jd)
+                    kres = rubric.derive(dict(j["known"]), derived.setdefault(g, {}), jd, j["order"])
+                    seen_job[(g, j["order"])] = (j, kres, True)
+                    backfill(g)
+                    confirmed[g] = confirmed.get(g) or confirms(kres, jd)
+                if g not in first_arr:
+                    first_arr[g] = crop
                 first.setdefault(g, jpg)
                 first_date.setdefault(g, date_label(jd))
                 prev[g] = jpg
@@ -973,7 +1676,10 @@ def run(project_dir, root, out_dir, images=None, dry_run=False, model=MODEL, log
     rows = []
 
     def got(j, res, cached):
-        rows.append(dict({"tree": j["group"], "order": j["order"], "image": j["image"]}, **res))
+        row = dict({"tree": j["group"], "order": j["order"], "image": j["image"]}, **res)
+        if j.get("update"):         # a death confirmed by the next image: replace the row
+            rows[:] = [r for r in rows if (r["tree"], r["order"]) != (row["tree"], row["order"])]
+        rows.append(row)
         log("%s / %s -> %s (%s)" % (j["group"], j["image"][:30],
                                     ", ".join("%s %s" % (k, v) for k, v in res.items() if k != "note"),
                                     "cache" if cached else "model"))

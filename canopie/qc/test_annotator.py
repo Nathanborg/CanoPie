@@ -654,3 +654,29 @@ def test_locked_crown_asks_to_unlock_only_when_dragged(project_tab, qapp, monkey
         viewer.hide()
         viewer._scene.clear()
         viewer.deleteLater()
+
+
+def test_clicking_a_canopy_row_goes_to_it_like_the_polygon_manager(project_tab, monkeypatch):
+    """The crown's own row in the list (not only its image rows) opens it and
+    navigates: the image already open when the crown is on it, else the root
+    on screen, else its first image."""
+    pt = project_tab
+    dlg = pt.show_annotator()
+    g, f, lb, r = _first_polygon(pt)
+    other = _add_image_of_same_canopy(pt, g, f)
+    dlg.refresh()
+    dlg._fill_polygon_tree()
+    calls = []
+    monkeypatch.setattr(dlg, "open_polygon", lambda grp, fp, navigate=True: calls.append((grp, norm_fp(fp), navigate)))
+    top = next(dlg.tree.topLevelItem(i) for i in range(dlg.tree.topLevelItemCount())
+               if dlg.tree.topLevelItem(i).data(0, dlg.ROLE_KEY) == lb)
+    dlg._on_tree_clicked(top, 0)
+    assert calls and calls[-1][0] == g and calls[-1][2] is True, "a click on the crown's row did nothing"
+    first = calls[-1][1]
+    assert first in (norm_fp(f), norm_fp(other))
+    # the image already open in the panel wins
+    dlg.ensure_panel()
+    for fp in (other, f):
+        dlg.panel.filepath = fp
+        dlg._on_tree_clicked(top, 0)
+        assert calls[-1][1] == norm_fp(fp)
