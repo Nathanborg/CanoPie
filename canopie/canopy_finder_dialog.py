@@ -569,6 +569,19 @@ class CanopyFindWorker(QtCore.QThread):
                 and isinstance(sh, dict) and not sh.get("ok") and not (r.extra or {}).get("neighbours")
                 and not (t.get("cfg") or {}).get("prior_affine"))
 
+    def _unaligned(self, r):
+        """A raw frame that holds the crown but did not align on the mosaic
+        (held back: the crown may need the flight pass)."""
+        if not (self.cfg.get("dsm") and self.cfg.get("frame_align") and self.cfg.get("flight_pass", True)):
+            return False
+        note = str((r.extra or {}).get("frame_align") or "")
+        return bool(note) and note.startswith("frame not aligned") and not str(r.status).startswith("outside")
+
+    @staticmethod
+    def _aligned(r):
+        note = str((r.extra or {}).get("frame_align") or "")
+        return note.startswith(("frame aligned", "frame placed"))
+
     def run(self):
         work = []
         group_recs = {}
@@ -620,7 +633,7 @@ class CanopyFindWorker(QtCore.QThread):
         lock = threading.Lock()
         self.used_processes = 0
 
-        results, held = [], []
+        results, held, unaligned = [], [], []
 
         def report(r, t, how):
             with lock:
@@ -630,6 +643,9 @@ class CanopyFindWorker(QtCore.QThread):
                 hold = self._held(r, t)
                 if hold:
                     held.append((r, t))
+                elif self._unaligned(r):
+                    unaligned.append((r, t))
+                    hold = True
             self.progress.emit(k, n, f"{t['group']} · {os.path.basename(t['fp'])} · {workers} {how}")
             if not hold:
                 self.result.emit(r, t)
@@ -677,6 +693,8 @@ class CanopyFindWorker(QtCore.QThread):
                     list(ex.map(one, rest))
             if held and not self._cancelled:
                 self._neighbour_pass(held, results, group_recs, work, workers)
+            if unaligned:
+                self._flight_pass(unaligned, results, work, workers)
         finally:
             if pool is not None:
                 pool.close(cancel=self._cancelled)
@@ -684,6 +702,50 @@ class CanopyFindWorker(QtCore.QThread):
             from . import canopy_finder_meta as _M
             _M.save()
         self.progress.emit(n, n, "")
+
+    def _flight_pass(self, unaligned, results, work, workers):
+        """A crown none of whose raw frames aligned on the mosaic (the canopy
+        changed between the mosaic and the flight: tree28 at BCI) has those
+        frames searched again, each aligned on the frames of its own flight that
+        did align (dsm_geometry.flight_correction, 25-80 s a frame). A crown with
+        an aligned frame keeps its results as they are, at no cost."""
+        ok_groups = {t["group"] for r, t in results if self._aligned(r)}
+        redo = [(r, t) for r, t in unaligned if t["group"] not in ok_groups]
+        for r, t in unaligned:
+            if t["group"] in ok_groups:
+                self.result.emit(r, t)
+        if not redo or self._cancelled:
+            for r, t in redo:
+                self.result.emit(r, t)
+            return
+        ctx_by_group = {t["group"]: c for c, t in work}
+        n = len(redo)
+        self.progress.emit(0, n, f"aligning {n} frame(s) on their own flight "
+                                 f"({len({t['group'] for _r, t in redo})} crown(s) with no aligned frame)")
+        done = [0]
+        lock = threading.Lock()
+
+        def again(item):
+            r, t = item
+            _low_priority()
+            ctx = ctx_by_group.get(t["group"])
+            if not self._cancelled and ctx is not None:
+                try:
+                    r2 = CF.find_in_target(ctx, t["fp"], t.get("ax"),
+                                           dict(self.cfg, **dict(t.get("cfg") or {}, frame_align_flight=True)),
+                                           cancel=lambda: self._cancelled)
+                    if r2 is not None:
+                        r = r2
+                except Exception as e:
+                    logging.warning("[canopy_finder] flight alignment search failed: %s", e)
+            with lock:
+                done[0] += 1
+                k = done[0]
+            self.progress.emit(k, n, f"{t['group']} · {os.path.basename(t['fp'])} · aligned on its flight")
+            self.result.emit(r, t)
+        # the frames of one area share their anchor frames (cached): a few workers only
+        with ThreadPoolExecutor(max_workers=max(1, min(2, workers))) as ex:
+            list(ex.map(again, redo))
 
     def _neighbour_pass(self, held, results, group_recs, work, workers):
         """The crowns whose image shift could not be measured, searched again

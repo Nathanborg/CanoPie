@@ -4,6 +4,20 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 
 ## Unreleased
 
+### Added
+- **Raw frames: alignment on the flight's own frames.** A raw frame that will not align on the
+  orthomosaic, because the canopy changed between the mosaic and the flight (leaf drop, flowering,
+  a tree dying), is now aligned on the frames of the same flight around it that did align: they are
+  laid on the orthomosaic by their own shifts, and the frame is registered on them with both
+  engines. On Barro Colorado every frame holding tree28 failed on the November 2024 mosaic (the
+  engines 18-93 m apart on February 2026 frames); on the same-day frames all ten aligned, the
+  engines 0.3-1.9 m apart, and frames that also aligned on the mosaic came out within 0.2-1.3 m
+  of their mosaic shift. Up to 40 frames within 70 m are tried, nearest first; the result is used
+  only with at least 3 of them covering half the frame and a score of 0.15 or more (two frames once
+  agreed on a place 47 m off). It costs 25-80 s a frame (several minutes for the first one of an
+  area), so Find canopy runs it only for a crown none of whose frames aligned, after the other
+  searches: in the BCI flight that was one crown of 55. `flight_pass: False` switches it off.
+
 ### Changed
 - **Crown annotator: death is computed, not asked.** A new built-in question, *crown present* (is
   the reference crown itself still in the outline: yes / partly / no / cannot tell), asked in a

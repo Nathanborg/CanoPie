@@ -1836,3 +1836,38 @@ def test_the_worker_places_a_crown_without_image_shift_by_the_others_of_the_run(
         truth = scene.truth(_ring(*centres[k]))
         assert r.status == "found" and np.abs(np.asarray(r.raw_pts) - truth).max() < 1.5, (t["group"], r.message)
         assert "placed by" in r.message and "other crowns" in r.message, r.message
+
+
+def test_only_a_crown_with_no_aligned_frame_is_searched_again_on_its_own_flight(qapp, monkeypatch):
+    """The flight pass: a crown that has a frame aligned on the mosaic keeps its
+    results (no cost); a crown none of whose frames aligned has them searched
+    again with frame_align_flight on (tree28 at BCI, 2026-11-30)."""
+    from types import SimpleNamespace
+    from .. import canopy_finder_dialog as D
+
+    def res(fp, note, status="geo"):
+        return SimpleNamespace(target_fp=fp, status=status, extra={"frame_align": note})
+    ok = "frame aligned on the mosaic (+12.1 m E, -0.6 m N; two methods 0.2 m apart, score 0.29)"
+    bad = "frame not aligned on the mosaic (StackReg and the exhaustive search disagree by 77.4 m)"
+    w = D.CanopyFindWorker("src.tif", [], {}, {"dsm": "dsm.tif", "frame_align": True})
+    a1, a2 = res("a1.jpg", ok, "found"), res("a2.jpg", bad)
+    b1, b2, b3 = res("b1.jpg", bad), res("b2.jpg", bad), res("b3.jpg", bad, "outside_frame")
+    assert w._unaligned(a2) and w._unaligned(b1) and not w._unaligned(a1) and not w._unaligned(b3)
+    assert not D.CanopyFindWorker("s", [], {}, {"dsm": "d", "frame_align": True, "flight_pass": False})._unaligned(b1)
+    ta, tb = {"fp": "x", "group": "A"}, {"fp": "y", "group": "B"}
+    results = [(a1, ta), (a2, ta), (b1, tb), (b2, tb), (b3, tb)]
+    unaligned = [(a2, ta), (b1, tb), (b2, tb)]
+    calls, emitted = [], []
+
+    def fake(ctx, fp, ax, cfg, cancel=None):
+        calls.append((ctx, fp, cfg.get("frame_align_flight")))
+        return res(fp, ok.replace("score 0.29)", "score 0.27, on 8 frames of the same flight)"))
+    monkeypatch.setattr(D.CF, "find_in_target", fake)
+    w.result.connect(lambda r, t: emitted.append((r.target_fp, r.extra["frame_align"][:19], t["group"])))
+    w._flight_pass(unaligned, results, [("ctxA", ta), ("ctxB", tb)], 2)
+    qapp.processEvents()                       # results emitted from the pass's threads are queued
+    # only crown B (no aligned frame) is searched again, on both its frames, with the flight on
+    assert sorted(calls) == [("ctxB", "y", True), ("ctxB", "y", True)]
+    assert ("a2.jpg", "frame not aligned o", "A") in emitted                 # A kept as it was
+    assert sum(1 for fp, note, g in emitted if g == "B" and note == "frame aligned on th") == 2
+    assert len(emitted) == 3

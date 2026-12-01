@@ -1508,3 +1508,67 @@ def test_an_exported_overlay_keeps_each_crown_at_the_frames_own_pixel(dsm_projec
     assert np.allclose(w, geo.px_to_world([[10.0, 20.0]])[0])
     for p_ in dlg._live_previews():
         p_.close()
+
+
+def test_a_frame_that_will_not_align_on_the_mosaic_is_aligned_on_its_own_flight(dsm_scene, tmp_path, monkeypatch):
+    """The canopy changed between the mosaic and the flight (tree28 at BCI:
+    every frame holding it failed on the Nov 2024 mosaic): the frame is
+    registered on the frames of the same flight around it that did align,
+    laid on the mosaic by their own shifts, and its GPS error is found."""
+    import shutil
+    from .. import canopy_finder_meta as M
+    d = tmp_path / "flight"
+    d.mkdir()
+    m0 = dict(M.get_meta(dsm_scene.frame))
+
+    def copy(name, err_e, err_n):
+        fp = str(d / name)
+        shutil.copyfile(dsm_scene.frame, fp)
+        m = dict(m0)
+        m["lat"] += err_n / 110540.0
+        m["lon"] += err_e / (111320.0 * math.cos(math.radians(m["lat"])))
+        M._put(fp, m)
+        return fp
+    a1 = copy("P0000001.jpg", -1.5, 1.0)
+    bad = copy("P0000002.jpg", 3.0, -2.0)
+    a2 = copy("P0000003.jpg", 2.0, 2.5)
+    a3 = copy("P0000004.jpg", -2.5, -1.0)
+    dsm = DG.open_dsm(dsm_scene.dsm)
+    real = DG.frame_correction
+
+    def fc(fp, ortho, dsm_, cfg=None):
+        if os.path.basename(str(fp)) == "P0000002.jpg":        # it will not align on the mosaic
+            return {"ok": False, "why": "StackReg and the exhaustive search disagree by 58.5 m",
+                    "dE": 0.0, "dN": 0.0, "score": 0.1, "agree_m": 58.5, "source": "frame"}
+        return real(fp, ortho, dsm_, cfg)
+    monkeypatch.setattr(DG, "frame_correction", fc)
+    DG._FC_CACHE.clear()
+    try:
+        assert set(DG.flight_neighbours(bad)) == {a1, a2, a3}
+        fl = DG.flight_correction(bad, dsm_scene.ortho, dsm, {})
+        assert fl["ok"], (fl["why"], fl["anchors"])
+        assert fl["dE"] == pytest.approx(-3.0, abs=0.35) and fl["dN"] == pytest.approx(2.0, abs=0.35)
+        assert sorted(fl["anchors"]) == ["P0000001.jpg", "P0000003.jpg", "P0000004.jpg"] and fl["cover"] > 0.9
+        cfg2, note = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True, "frame_align_flight": True},
+                                        bad, dsm_scene.ortho)
+        (shift,) = cfg2["camera_shift"].values()
+        assert shift == pytest.approx((-3.0, 2.0), abs=0.35)
+        assert note.startswith("frame aligned on the mosaic") and "on 3 frames of the same flight" in note
+        # not asked for (the default: Find canopy asks only for a crown with no aligned
+        # frame, it costs 25-80 s a frame): the frame stays not aligned, as before
+        cfg3, note3 = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True}, bad, dsm_scene.ortho)
+        assert "camera_shift" not in cfg3 and note3.startswith("frame not aligned")
+        # two aligned neighbours are not enough (two once agreed on a wrong place
+        # at BCI): not aligned, and the note says why
+        DG._FC_CACHE.clear()
+        os.remove(a3)
+        cfg4, note4 = DG.frame_shift_cfg({"dsm": dsm_scene.dsm, "frame_align": True, "frame_align_flight": True},
+                                         bad, dsm_scene.ortho)
+        assert "camera_shift" not in cfg4 and "only 2 frame(s) of the flight" in note4
+        # a weak match is refused even when the engines agree
+        DG._FC_CACHE.clear()
+        fl2 = DG.flight_correction(bad, dsm_scene.ortho, dsm, {"frame_align_flight_min_anchors": 2,
+                                                               "frame_align_flight_min_score": 1.01})
+        assert not fl2["ok"] and "score only" in fl2["why"]
+    finally:
+        DG._FC_CACHE.clear()
