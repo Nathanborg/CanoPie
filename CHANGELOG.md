@@ -28,11 +28,40 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   then searched again in the frames that aligned, from the decode its first search made.
   `flight_pass: False` switches it off.
 
+- **Raw frames: an alignment on the orthomosaic is checked against the flight.** On a mosaic of
+  another year the two engines can agree on a wrong place. Of 207 Barro Colorado frames that
+  aligned (February 2026 frames, November 2024 mosaic), the flight contradicts two. P0194077 is
+  placed 39 m away by the frames of its flight; it had put tree46 on another crown (the user's
+  "no" in the review), P0194075, two exposures before it on its flight line, has the shift the
+  flight gives, and its own had the sign of the lines flown the other way. Searched again on the
+  real frames with its flight's alignment, tree46 is found 3 m from where its outline projects,
+  on one crown of its shape (13 m before). P0192595 is placed 13 m away; the mosaic matched it
+  about as well at both places (0.25 where it was put, 0.24 where the flight puts it). After the
+  searches, every frame that aligned is now checked against the aligned frames of its own flight
+  around it, each laid by its own alignment, on the pictures the searches kept (no frame is
+  read). A frame is first screened with StackReg alone at half the resolution; one that lands
+  more than 5 m from its own alignment gets both engines. When they place it more than 10 m away,
+  and of two halves of its anchors, each alone, at least one agrees and neither places it
+  somewhere else again, its alignment on the orthomosaic is set aside, the flight's stands in its
+  place, and the crowns searched in that frame are searched in it again: the new result replaces
+  the first one in the table, its note saying so. A frame that only another doubtful frame
+  contradicts is left as it is. On those 207 frames: 201 confirmed (0.9 m from their own
+  alignment, median; 5.6 m at most), the 2 set aside, 4 not checked (too few aligned frames
+  around, or the engines apart), in 0.04-0.15 s a frame. In the run of tree46 on the real frames
+  the check took 7.7 s, 4.4 s of it the crown searched again, and read no frame. It needs
+  aligned frames of the flight around the frame: one they cover less than half of is not
+  checked. Under 10 m the two alignments are not told apart. `flight_check: False` switches it
+  off.
+
 ### Changed
 - **Raw frames: a search opens its frame less.** The band count of a frame was read four times a
   search (0.6 s each from a cloud drive: 2.5 s of a 5.7 s search of a frame already read) and is
   now read once. The reduced decodes of the frames now count in the decode budget (they were never
   dropped: 6 MB a Phase One frame, every frame of a run).
+- **Raw frames: a frame aligned on its flight is placed by it everywhere.** The alignment of a
+  frame on its own flight was used only by the search that asked for it: an overlay or a stitch
+  made afterwards placed that frame as if it had not aligned. An alignment on the flight known in
+  the session now places the frame wherever it is placed next.
 - **Crown annotator: death is computed, not asked.** A new built-in question, *crown present* (is
   the reference crown itself still in the outline: yes / partly / no / cannot tell), asked in a
   short call of its own with only the first image and the current one, and two computed fields:

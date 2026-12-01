@@ -572,6 +572,9 @@ class CanopyFindWorker(QtCore.QThread):
     def _flight_on(self):
         return bool(self.cfg.get("dsm") and self.cfg.get("frame_align") and self.cfg.get("flight_pass", True))
 
+    def _check_on(self):
+        return bool(self.cfg.get("dsm") and self.cfg.get("frame_align") and self.cfg.get("flight_check", True))
+
     @staticmethod
     def _holds_crown(r):
         return r.raw_pts is not None and not str(r.status).startswith("outside")
@@ -640,7 +643,7 @@ class CanopyFindWorker(QtCore.QThread):
         self.used_processes = 0
         # the image each crown was drawn on (the orthomosaic of its raw frames)
         src_of = {job["group"]: (job.get("source_fp") or self.source_fp) for job in self.jobs}
-        if self._flight_on():
+        if self._flight_on() or self._check_on():
             self.cfg["flight_keep"] = True       # each search hands back its frame's alignment and picture
 
         results, held, unaligned = [], [], []
@@ -723,6 +726,9 @@ class CanopyFindWorker(QtCore.QThread):
                     list(ex.map(one, rest))
             if held and not self._cancelled:
                 self._neighbour_pass(held, results, group_recs, work, workers)
+            if self._check_on() and not self._cancelled:
+                # before the flight pass: a frame the check sets right is an anchor for it
+                self._check_pass(results, work, workers, src_of)
             if unaligned:
                 self._flight_pass(unaligned, results, work, workers, src_of)
         finally:
@@ -732,6 +738,74 @@ class CanopyFindWorker(QtCore.QThread):
             from . import canopy_finder_meta as _M
             _M.save()
         self.progress.emit(n, n, "")
+
+    def _check_pass(self, results, work, workers, src_of=None):
+        """Every raw frame that aligned on the mosaic is checked against the
+        aligned frames of its own flight (dsm_geometry.flight_check_frames,
+        on the pictures the searches handed back: no frame is read). Two
+        engines can agree on a wrong place on a mosaic of another year --
+        P0194077 at BCI, 39 m off, put tree46 on another crown -- and the
+        frames taken around it the same day tell. Where the flight overrules
+        the mosaic, the crowns searched in that frame are searched in it
+        again (one read each), and each new result takes the place of the
+        first one: its target carries "replaces": True. `flight_check: False`
+        in the settings switches it off."""
+        from . import dsm_geometry as DG
+
+        def note(r):
+            return str((getattr(r, "extra", None) or {}).get("frame_align") or "")
+        by_src = {}
+        for i, (r, t) in enumerate(results):
+            if note(r).startswith("frame aligned on the mosaic") and "you moved" not in note(r):
+                by_src.setdefault((src_of or {}).get(t["group"], self.source_fp), []).append(i)
+        n = len({_norm(results[i][1]["fp"]) for idx in by_src.values() for i in idx})
+        if not n:
+            return
+        self.progress.emit(0, n, f"checking {n} aligned frame(s) against their own flight")
+        try:
+            dsm = DG.open_dsm(self.cfg["dsm"], self.cfg.get("dsm_surface_offset") or 0.0)
+        except Exception as e:
+            logging.warning("[canopy_finder] flight check: %s", e)
+            return
+        redo = []
+        for src, idx in by_src.items():
+            if self._cancelled:
+                return
+            try:
+                got = DG.flight_check_frames([results[i][1]["fp"] for i in idx], src, dsm, self.cfg,
+                                             workers=workers, cancel=lambda: self._cancelled,
+                                             progress=lambda m: self.progress.emit(0, n, m))
+            except Exception as e:
+                logging.warning("[canopy_finder] flight check failed: %s", e)
+                continue
+            redo += [i for i in idx if (got.get(results[i][1]["fp"]) or {}).get("state") == "overruled"
+                     and "of the same flight" not in note(results[i][0])]
+        if not redo or self._cancelled:
+            return
+        ctx_by_group = {t["group"]: c for c, t in work}
+
+        def again(i):
+            r, t = results[i]
+            _low_priority()
+            ctx = ctx_by_group.get(t["group"])
+            if self._cancelled or ctx is None:
+                return
+            try:
+                r2 = CF.find_in_target(ctx, t["fp"], t.get("ax"),
+                                       dict(self.cfg, **dict(t.get("cfg") or {}, frame_align_flight=True,
+                                                             flight_keep=False)),
+                                       cancel=lambda: self._cancelled)
+            except Exception as e:
+                logging.warning("[canopy_finder] search after the flight check failed: %s", e)
+                return
+            if r2 is None or self._cancelled:
+                return
+            results[i] = (r2, t)
+            self.progress.emit(0, n, f"{t['group']} · {os.path.basename(t['fp'])} · placed by its flight, "
+                                     f"searched again")
+            self.result.emit(r2, dict(t, replaces=True))
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(redo)))) as ex:
+            list(ex.map(again, redo))
 
     def _flight_pass(self, unaligned, results, work, workers, src_of=None):
         """A crown none of whose raw frames aligned on the mosaic (the canopy
@@ -3119,6 +3193,14 @@ class CanopyFinderDialog(QtWidgets.QDialog):
     def _on_result(self, r, t):
         saved = ""
         g = t.get("group", self.group)
+        if t.get("replaces"):
+            # a frame whose alignment on the mosaic its flight set aside, searched again
+            # (CanopyFindWorker._check_pass): this result takes the place of the first
+            t = {k: v for k, v in t.items() if k != "replaces"}
+            for i, (_r0, t0, _s0) in enumerate(self.results):
+                if str(t0.get("group", self.group)) == str(g) and _norm(t0["fp"]) == _norm(t["fp"]):
+                    self._replace_result(i, r)
+                    return
         defer = self._is_raw_frame_result(r) and self.cb_best_frame.isChecked()
         if (r.has_polygon and not t.get("external") and self.cb_save.isChecked() and r.status in SAVABLE
                 and not defer):
@@ -3133,10 +3215,30 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self._add_row(len(self.results) - 1)
         self._set_result_buttons()
 
-    def _add_row(self, i):
+    def _replace_result(self, i, r):
+        """Row i gets a new result for the same crown and image. An outline
+        the first result saved is saved again from the new one; when the new
+        one is not saved by itself (not found), the saved outline stays, as
+        for a rejected row."""
+        _r0, t, saved = self.results[i]
+        g = t.get("group", self.group)
+        if saved in ("saved", "replaced") and r.has_polygon and r.status in SAVABLE:
+            saved = save_found_record(self.pt, g, t["fp"], r.record_points, r.image_ref_size,
+                                      getattr(self.ctxs.get(g, self.ctx), "shape_type", "polygon"), True)
+            if saved in ("saved", "replaced") and t["fp"] not in self._saved_fps:
+                self._saved_fps.append(t["fp"])
+        self.results[i] = [r, t, saved]
+        self._drop_temp_outline(i)
+        self._add_row(i, row=i)
+        self._update_row(i)
+        if self.browser is not None and self.browser.isVisible():
+            self.browser.result_changed(i)
+
+    def _add_row(self, i, row=None):
         r, t, saved = self.results[i]
-        row = self.table.rowCount()
-        self.table.insertRow(row)
+        if row is None:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
         vals = (str(t.get("group", self.group)), os.path.basename(r.target_fp), t.get("root", ""),
                 self._status_text(r)
                 + (f" — {r.message}" if r.message and r.status == "error" else ""),

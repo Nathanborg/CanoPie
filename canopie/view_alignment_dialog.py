@@ -424,6 +424,13 @@ class AlignmentDialog(QtWidgets.QDialog):
     def _on_result(self, r, t):
         t = dict(t)
         t["_orig"] = None if r.raw_pts is None else np.array(r.raw_pts, np.float64, copy=True)
+        if t.pop("replaces", False):
+            # the worker searched this spot again in this image (a raw frame its flight
+            # placed elsewhere): the new result takes the place of the first
+            for i, (_r0, t0, _s0) in enumerate(self.results):
+                if t0.get("group") == t.get("group") and t0.get("fp") == t.get("fp"):
+                    self.results[i] = [r, t, ""]
+                    return
         self.results.append([r, t, ""])
 
     def _on_finished(self):
