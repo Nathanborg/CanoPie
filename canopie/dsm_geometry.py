@@ -2321,6 +2321,24 @@ STITCH_MAX_PX = 8000
 STITCH_WHOLE = 0.995
 #: StackReg between frames runs at about this pixel (m): enough texture, fast
 STITCH_REG_M = 0.08
+#: a frame placed only by its own matched crown (it did not align: its GPS is
+#: 12-30 m off, and a crown found at score 0.2-0.4 is often a neighbour) is
+#: laid only when at least this share of it overlaps the frames laid before
+#: it, StackReg moves it at most STITCH_MAX_SHIFT_M onto them, and the canopy
+#: there correlates with theirs at least STITCH_CHECK_NCC -- compared at
+#: STITCH_CHECK_RES_M, without what is larger than STITCH_CHECK_BLUR_M (the
+#: light of each frame): crowns, gaps and shadows, which two views of one
+#: place share; leaves do not (two aligned frames of one crown correlate
+#: 0.0-0.5 at 8 cm). Nine crowns annotated on BCI (2026-11-28 to 12-01): the
+#: 6 such frames that fit the frames laid before them by eye correlated
+#: 0.38-0.72 with them; the 3 that did not, -0.05 to 0.08 (at most 0.19
+#: anywhere within 6 m of where their match put them). A crown with no
+#: structure at that scale (one even mass of fine leaves) leaves such a frame
+#: out even when it is right.
+STITCH_CHECK_OVERLAP = 0.25
+STITCH_CHECK_NCC = 0.25
+STITCH_CHECK_RES_M = 0.32
+STITCH_CHECK_BLUR_M = 5.0
 
 
 def crown_camera_shift(frame_fp, tg, frame_pts, src_geo, src_pts, dsm, fcfg):
@@ -2357,33 +2375,49 @@ def crown_on_mosaic(geo, src_geo, src_pts):
 
 def place_frames(frames, ortho_fp, src_geo, src_pts, dsm, dsm_fp, cfg, cancel=None, progress=None):
     """Each frame's camera placed for stitching a crown: by its alignment on
-    the mosaic (frame_shift_cfg), then -- when its crown was matched -- by that
-    crown (crown_camera_shift), so the crown in the frame lands on the crown
-    drawn on the mosaic. `frames`: [{"fp", "tg" (its GeoRef), "pts" (its crown,
-    tg px), "view_deg", "matched"}]. A frame only the GPS places (15-30 m off on
-    a Phase One flight) is left out. Returns (placed [{"fp", "cfg",
-    "view_deg"}], left_out [(fp, why)]), or None when cancelled. Shared by Find
-    canopy's stitch and the Claude annotator's raw-frame date."""
+    the mosaic or its flight (frame_shift_cfg), then -- when its crown was
+    matched -- by that crown (crown_camera_shift), so the crown in the frame
+    lands on the crown drawn on the mosaic. `frames`: [{"fp", "tg" (its
+    GeoRef), "pts" (its crown, tg px), "view_deg", "matched", "aligned" (its
+    alignment is known: cfg["camera_shift"] holds it), "moved" (the user moved
+    its crown)}].
+
+    Each placed frame says how it is placed ("placed_by"): "user" (a crown the
+    user moved), "alignment" (aligned on the mosaic or its flight; the search
+    keeps a crown matched in such a frame only within 5 m of its projection,
+    dsm_aligned_max_move_m) or "crown" (only its own matched crown places it:
+    the frame did not align, its GPS is 12-30 m off on a Phase One flight, and
+    a crown found at score 0.2-0.4 is often a neighbour -- 9 frames of 16
+    crowns annotated on BCI, 2026-11-28 to 12-01, moved 13-47 m by such
+    matches; stitch_crown lays them only where the frames placed otherwise
+    confirm them). A frame only the GPS places is left out. Returns (placed
+    [{"fp", "cfg", "view_deg", "placed_by"}], left_out [(fp, why)]), or None
+    when cancelled. Shared by Find canopy's stitch and the Claude annotator's
+    raw-frame date."""
     placed, left_out = [], []
     for f in frames:
         if cancel is not None and cancel():
             return None
         if progress is not None:
             progress(f"placing {os.path.basename(str(f['fp']))}")
+        key = os.path.normcase(os.path.abspath(str(f["fp"])))
         fcfg, note = frame_shift_cfg(dict(cfg or {}, dsm=dsm_fp), f["fp"], ortho_fp)
-        ok = note.startswith("frame aligned") or note.startswith("frame placed")
+        user = bool(f.get("moved")) or ("placed by the crown you moved" in note and not f.get("aligned"))
+        aligned = not user and (note.startswith("frame aligned") or
+                                (bool(f.get("aligned")) and key in (fcfg.get("camera_shift") or {})))
+        by = "user" if user else "alignment" if aligned else "crown" if note.startswith("frame placed") else None
         sh = None
-        if ok or f.get("matched"):
+        if by is not None or f.get("matched"):
             sh = crown_camera_shift(f["fp"], f["tg"], f["pts"], src_geo, src_pts, dsm, fcfg)
         if sh is not None:
             shifts = dict(fcfg.get("camera_shift") or {})
-            shifts[os.path.normcase(os.path.abspath(str(f["fp"])))] = sh
+            shifts[key] = sh
             fcfg["camera_shift"] = shifts
-            ok = True
-        if not ok:
+            by = by or "crown"
+        if by is None:
             left_out.append((f["fp"], "not aligned on the mosaic and no crown matched in it"))
             continue
-        placed.append({"fp": f["fp"], "cfg": fcfg, "view_deg": f.get("view_deg")})
+        placed.append({"fp": f["fp"], "cfg": fcfg, "view_deg": f.get("view_deg"), "placed_by": by})
     return placed, left_out
 
 
@@ -2429,6 +2463,38 @@ def _stackreg_shift(canvas, chip, ov, f=4):
     return -float(M[0, 2]) * f, -float(M[1, 2]) * f
 
 
+def _overlap_ncc(canvas, chip, ov, f=4, blur_px=None):
+    """The correlation (-1..1) of `chip` and `canvas` on their overlap `ov`,
+    at 1/f of the resolution: grey minus its blur over `blur_px` (output px),
+    so each frame's own light does not count; ~0 for two different places of
+    the canopy. None when they overlap too little to tell."""
+    ys, xs = np.nonzero(ov[::f, ::f])
+    if len(ys) < 50:
+        return None
+    ya, yb, xa, xb = ys.min() * f, (ys.max() + 1) * f, xs.min() * f, (xs.max() + 1) * f
+
+    def grey(img):
+        g = cv2.cvtColor(np.ascontiguousarray(img[ya:yb, xa:xb, :3]), cv2.COLOR_RGB2GRAY).astype(np.float32)
+        return cv2.resize(g, (max(1, (xb - xa) // f), max(1, (yb - ya) // f)),
+                          interpolation=cv2.INTER_AREA) if f > 1 else g
+    a, b = grey(canvas), grey(chip)
+    m = ov[ya:yb, xa:xb].astype(np.uint8)
+    if f > 1:
+        m = cv2.resize(m, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_NEAREST)
+    m = m > 0
+    if m.sum() < 50:
+        return None
+    if blur_px:
+        sg = max(0.5, float(blur_px) / f)
+        for g in (a, b):
+            g[~m] = g[m].mean()                       # no edge where the frame ends
+            g -= cv2.GaussianBlur(g, (0, 0), sg)
+    av = a[m] - a[m].mean()
+    bv = b[m] - b[m].mean()
+    den = math.sqrt(float((av * av).sum()) * float((bv * bv).sum()))
+    return float((av * bv).sum() / den) if den > 0 else None
+
+
 def _match_colours(canvas, chip, ov, max_samples=1_000_000):
     """chip's colours matched to the canvas on their overlap (per band gain and
     offset from the means and spreads, applied through a table). Every frame
@@ -2465,11 +2531,19 @@ def stitch_crown(ortho_geo, crown_px, frames, dsm, res_m=STITCH_RES_M, refine=Tr
     crown's window only (overlay_on), the most vertical first: it is the
     reference and stays on top, each next frame filling only what is still
     empty, after one StackReg translation against what is laid (refine) and its
-    colours matched there (match_colours).
+    colours matched there (match_colours). A frame placed only by its own
+    matched crown (f["placed_by"] == "crown", place_frames) comes after the
+    others and is laid only where they confirm it: enough of it overlaps them
+    (STITCH_CHECK_OVERLAP), StackReg moves it at most STITCH_MAX_SHIFT_M onto
+    them and the canopy there correlates with theirs (STITCH_CHECK_NCC) --
+    else it is left out (blocks of a crown laid 5 m from where they belong:
+    BCI tree2, 2026-12-01).
     Returns {"rgba", "xy" (ortho px of the top-left corner), "step" (ortho px
     per output px), "res_m", "native_m", "coverage" (share of the crown
     covered), "best_single" (the most any one frame covers), "used": [{"fp",
-    "view_deg", "shift_m", "gains", "covers"}], "skipped": [(fp, why)],
+    "view_deg", "shift_m", "gains", "covers", "placed_by", "ncc" (the
+    canopy's correlation with the frames before it, at STITCH_CHECK_RES_M)}],
+    "skipped": [(fp, why)],
     "seconds"} or None when cancelled. `on_frame(fp, rgba, (x0, y0), step)`: each frame's own
     orthorectified crown, as made (before StackReg), e.g. to write it."""
     from . import canopy_finder as CF
@@ -2479,6 +2553,9 @@ def stitch_crown(ortho_geo, crown_px, frames, dsm, res_m=STITCH_RES_M, refine=Tr
     # "view": the most vertical frame on top; "given": the caller's order, best
     # match first (Find canopy's ranking: aligned, crown inside, found, vertical, score)
     order = list(frames) if order == "given" else         sorted(frames, key=lambda f: (f.get("view_deg") is None, f.get("view_deg") or 0.0))
+    # a frame placed only by its own matched crown after the others: they check it
+    order = ([f for f in order if f.get("placed_by", "alignment") != "crown"] +
+             [f for f in order if f.get("placed_by", "alignment") == "crown"])
     native = None
     for f in order:
         native = native_res_m(f["fp"], ortho_geo, P, dsm, f.get("cfg"))
@@ -2502,6 +2579,7 @@ def stitch_crown(ortho_geo, crown_px, frames, dsm, res_m=STITCH_RES_M, refine=Tr
     n_mask = max(1, int(mask.sum()))
     pad_px = int(math.ceil(STITCH_MAX_SHIFT_M / px_m)) + 2        # room for StackReg to move a frame
     freg = max(1, int(round(STITCH_REG_M / px_m)))
+    fchk = max(1, int(round(STITCH_CHECK_RES_M / px_m)))
     used, skipped, best = [], [], 0.0
     for k, f in enumerate(order):
         if cancel is not None and cancel():
@@ -2540,19 +2618,42 @@ def stitch_crown(ortho_geo, crown_px, frames, dsm, res_m=STITCH_RES_M, refine=Tr
         mk = mask[ra:rb, ca:cb]
         dx = dy = 0.0
         ov = (cv_[..., 3] > 0) & (chip[..., 3] > 0)
-        if refine and used and ov.mean() > 0.02:
+        by = f.get("placed_by", "alignment")
+        check = by == "crown" and bool(used)               # only its own match places it: the others check it
+        if check:
+            share = float(ov.sum()) / max(1, int((chip[..., 3] > 0).sum()))
+            if share < STITCH_CHECK_OVERLAP:
+                skipped.append((fp, f"placed only by its own crown match, and {share * 100:.0f}% of it overlaps "
+                                    f"the frames laid before it: too little to check that match"))
+                continue
+        if (refine or check) and used and ov.mean() > 0.02:
             try:
                 dx, dy = _stackreg_shift(cv_, chip, ov, f=freg)
             except Exception:
                 logging.info("[dsm] StackReg of %s on the stitch failed", os.path.basename(str(fp)), exc_info=True)
                 dx = dy = 0.0
             if math.hypot(dx, dy) * px_m > STITCH_MAX_SHIFT_M:
+                if check:
+                    skipped.append((fp, f"placed only by its own crown match, which puts it "
+                                        f"{math.hypot(dx, dy) * px_m:.1f} m from the frames laid before it"))
+                    continue
                 dx = dy = 0.0                               # implausible: the placement is kept
             if dx or dy:
                 chip = cv2.warpAffine(chip, np.float32([[1, 0, dx], [0, 1, dy]]), (chip.shape[1], chip.shape[0]),
                                       flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
                 chip[..., 3] = np.where(chip[..., 3] > 127, 255, 0).astype(np.uint8)
                 ov = (cv_[..., 3] > 0) & (chip[..., 3] > 0)
+        ncc = None
+        if used and ov.sum() > 200:
+            try:
+                ncc = _overlap_ncc(cv_, chip, ov, f=fchk, blur_px=STITCH_CHECK_BLUR_M / px_m)
+            except Exception:
+                logging.info("[dsm] canopy of %s not compared", os.path.basename(str(fp)), exc_info=True)
+        if check and (ncc is None or ncc < STITCH_CHECK_NCC):
+            skipped.append((fp, "placed only by its own crown match, which the frames laid before it do not "
+                                "confirm (correlation " + ("n/a" if ncc is None else f"{ncc:.2f}") +
+                                " of the canopy where they overlap)"))
+            continue
         gains = None
         if match_colours and used and ov.sum() > 200:
             gains = _match_colours(cv_, chip, ov)
@@ -2564,7 +2665,8 @@ def stitch_crown(ortho_geo, crown_px, frames, dsm, res_m=STITCH_RES_M, refine=Tr
             continue
         cv_[fill] = chip[fill]
         used.append({"fp": fp, "view_deg": f.get("view_deg"), "shift_m": round(float(math.hypot(dx, dy) * px_m), 2),
-                     "gains": gains, "covers": round(covers, 3)})
+                     "gains": gains, "covers": round(covers, 3), "placed_by": by,
+                     "ncc": None if ncc is None else round(float(ncc), 3)})
         del chip, ov, fill
     coverage = float(((canvas[..., 3] > 0) & mask).sum() / n_mask)
     return {"rgba": canvas, "xy": (float(gx0), float(gy0)), "step": float(step), "res_m": float(px_m),

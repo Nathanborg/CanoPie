@@ -54,6 +54,24 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   off.
 
 ### Changed
+- **Stitch: a frame placed only by its own crown match is laid only where the others confirm it.**
+  A frame that did not align on the orthomosaic (nor on its flight) was placed for a stitch by
+  the crown matched in it, and laid like any other. Its GPS is 12-30 m off on a Phase One flight
+  and that match scores 0.2-0.4, so it is often a neighbour or the same crown some metres off: in
+  the 16 crowns annotated on Barro Colorado from 28 November to 1 December, 9 frames were placed
+  this way, moved 13-47 m by their match, and tree2's stitch showed blocks of its own crown 5 m
+  from where they belong. Such a frame now goes after the frames placed by an alignment or by a
+  crown the user moved, and it is laid only when a quarter of it overlaps them, StackReg moves
+  it at most 3 m onto them, and the canopy there correlates with theirs at 0.25 or more. The
+  canopy is compared at 0.32 m, without what is larger than 5 m (the light of each frame): crowns,
+  gaps and shadows, which two views of one place share. Leaves are not, and two aligned frames of
+  one crown correlate only 0.0-0.5 at 8 cm. In nine of those crowns, the 6 such frames that fit
+  the frames laid before them by eye correlated 0.38-0.72 and are kept, and the 3 that did not
+  (tree2, ass21, dsa32) correlated -0.05 to 0.08, at most 0.19 anywhere within 6 m, and are left
+  out, with the coverage of the crowns unchanged (tree2 93% to 92%). A crown with no structure
+  at that scale, one even mass of fine leaves, can leave out such a frame that is right. A frame
+  placed by an alignment or by the user is laid as before. The stitch's report says how each
+  frame was placed and why one was left out.
 - **Raw frames: a search opens its frame less.** The band count of a frame was read four times a
   search (0.6 s each from a cloud drive: 2.5 s of a 5.7 s search of a frame already read) and is
   now read once. The reduced decodes of the frames now count in the decode budget (they were never

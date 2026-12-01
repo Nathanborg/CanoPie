@@ -3991,10 +3991,12 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                 tg = CF.frame_for(r.target_fp, fetch_missing=False, ax=t.get("ax") or {})
                 if tg is None or tg.kind != "exif":
                     continue
-                aligned = str(r.extra.get("frame_align") or "").startswith("frame aligned")
+                note = str(r.extra.get("frame_align") or "")
+                aligned = note.startswith("frame aligned")
+                moved = bool(r.extra.get("moved")) or "placed by the crown you moved" in note
                 frames.append({"fp": r.target_fp, "tg": tg, "pts": np.array(r.raw_pts, np.float64),
-                               "view_deg": r.extra.get("view_deg"),
-                               "matched": aligned or r.status == "found" or bool(r.extra.get("moved"))})
+                               "view_deg": r.extra.get("view_deg"), "aligned": aligned and not moved,
+                               "moved": moved, "matched": aligned or r.status == "found" or moved})
             if len(frames) < (1 if force else 2):
                 notes.append(f"{g}: only one frame shows it")
                 continue
@@ -4102,12 +4104,14 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                + (f" (whole in no single frame: at most {best * 100:.0f}% inside one)" if best is not None else "")
                + f", {res['seconds']:.1f} s"
                + (f" -> {os.path.basename(out_fp)}" if d.get("written", True) else ""))
+        by = {"user": "placed by the crown you moved", "alignment": "placed by its alignment",
+              "crown": "placed by its crown match only, confirmed by the frames before it"}
         detail = "\n".join(
-            [msg, ""] + [f"{os.path.basename(str(u['fp']))}: view {u['view_deg']:.1f}°, "
-                         f"moved {u['shift_m']:.2f} m by StackReg, {u['covers'] * 100:.0f}% of the crown"
-                         if u.get("view_deg") is not None else
-                         f"{os.path.basename(str(u['fp']))}: moved {u['shift_m']:.2f} m, "
-                         f"{u['covers'] * 100:.0f}% of the crown" for u in res["used"]]
+            [msg, ""] + [f"{os.path.basename(str(u['fp']))}: "
+                         + (f"{by[u['placed_by']]}, " if u.get("placed_by") in by else "")
+                         + (f"view {u['view_deg']:.1f}°, " if u.get("view_deg") is not None else "")
+                         + f"moved {u['shift_m']:.2f} m by StackReg, {u['covers'] * 100:.0f}% of the crown"
+                         for u in res["used"]]
             + [f"{os.path.basename(str(fp))}: left out ({why})" for fp, why in res["skipped"]])
         logging.info("[canopy_finder] %s", detail.replace("\n", " | "))
         self._stitched[g] = {"out_fp": out_fp if d.get("written", True) else None, "coverage": res["coverage"],

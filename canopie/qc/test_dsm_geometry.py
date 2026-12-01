@@ -1387,6 +1387,110 @@ def test_a_crown_cut_by_two_frames_is_stitched_whole_and_seamless(dsm_scene, mon
     assert err0 > 2 * err
 
 
+def _stitch_texture_scene(monkeypatch, where):
+    """A canopy texture over the crown's window; overlay_on is faked: frame
+    `fp` shows the texture moved by where[fp][0] (px) where where[fp][1](X) is
+    true."""
+    rng = np.random.default_rng(5)
+    T = cv2.GaussianBlur(rng.uniform(0, 255, (1400, 1400, 3)).astype(np.float32), (0, 0), 3)
+    T = cv2.normalize(T, None, 20, 235, cv2.NORM_MINMAX).astype(np.uint8)
+
+    def fake(ortho_geo, fp, dsm, cfg=None, step=None, window=None, cancel=None, **k):
+        x0, y0 = math.floor(window[0] / step) * step, math.floor(window[1] / step) * step
+        w, h = int(math.ceil((window[2] - x0) / step)), int(math.ceil((window[3] - y0) / step))
+        yy, xx = np.mgrid[0:h, 0:w]
+        X, Y = x0 + xx * step, y0 + yy * step
+        sh, seen = where[fp]
+        img = cv2.remap(T, (X + sh[0]).astype(np.float32), (Y + sh[1]).astype(np.float32), cv2.INTER_LINEAR)
+        a = np.where(seen(X), 255, 0).astype(np.uint8)
+        return np.dstack((img, a)), (float(x0), float(y0)), float(step)
+    monkeypatch.setattr(DG, "overlay_on", fake)
+    return T
+
+
+def test_a_frame_placed_only_by_its_crown_match_is_stitched_only_where_the_others_confirm_it(dsm_scene,
+                                                                                             monkeypatch):
+    """A frame that did not align, placed by a crown matched in it: laid when
+    the aligned frame laid before it shows the same canopy where they overlap
+    (even 3 px off: StackReg moves it back), left out when its match put
+    another place of the canopy there (BCI tree2, 2026-12-01: blocks of a
+    neighbour's crown in the stitch) -- or when it overlaps too little of the
+    others to be checked."""
+    og = CF.frame_for(dsm_scene.ortho, ax={})
+    P = np.array([[400, 400], [600, 400], [600, 560], [400, 560]], np.float64)
+    _stitch_texture_scene(monkeypatch, {
+        "aligned": ((0.0, 0.0), lambda X: X < 540),
+        "right": ((3.0, -2.0), lambda X: X > 440),           # the same canopy, 3 px off
+        "wrong": ((260.0, 190.0), lambda X: X > 440),        # its match is a neighbour
+        "apart": ((0.0, 0.0), lambda X: X > 530)})           # sees little of what is laid
+    kw = dict(dsm=None, res_m=GSD, order="given")
+    good = DG.stitch_crown(og, P, [{"fp": "right", "cfg": {}, "placed_by": "crown"},
+                                   {"fp": "aligned", "cfg": {}, "placed_by": "alignment"}], **kw)
+    assert [u["fp"] for u in good["used"]] == ["aligned", "right"]   # the aligned frame first
+    assert good["used"][1]["placed_by"] == "crown" and good["used"][1]["ncc"] > DG.STITCH_CHECK_NCC + 0.2
+    assert good["coverage"] > 0.99
+    bad = DG.stitch_crown(og, P, [{"fp": "aligned", "cfg": {}, "placed_by": "alignment"},
+                                  {"fp": "wrong", "cfg": {}, "placed_by": "crown"}], **kw)
+    assert [u["fp"] for u in bad["used"]] == ["aligned"] and bad["coverage"] < 0.8
+    assert bad["skipped"][0][0] == "wrong" and "crown match" in bad["skipped"][0][1], bad["skipped"]
+    far = DG.stitch_crown(og, P, [{"fp": "aligned", "cfg": {}, "placed_by": "alignment"},
+                                  {"fp": "apart", "cfg": {}, "placed_by": "crown"}], **kw)
+    assert [u["fp"] for u in far["used"]] == ["aligned"] and "too little" in far["skipped"][0][1]
+    # an aligned frame is not checked: laid as before, its texture correlation reported
+    trusted = DG.stitch_crown(og, P, [{"fp": "aligned", "cfg": {}, "placed_by": "alignment"},
+                                      {"fp": "wrong", "cfg": {}, "placed_by": "alignment"}], **kw)
+    assert [u["fp"] for u in trusted["used"]] == ["aligned", "wrong"]
+    assert abs(trusted["used"][1]["ncc"]) < 0.3
+
+
+def test_a_crown_no_frame_aligned_for_is_still_stitched_from_its_matches(dsm_scene, monkeypatch):
+    """No frame aligned: the best-ranked match is laid first, and the next one
+    is checked against it."""
+    og = CF.frame_for(dsm_scene.ortho, ax={})
+    P = np.array([[400, 400], [600, 400], [600, 560], [400, 560]], np.float64)
+    _stitch_texture_scene(monkeypatch, {
+        "first": ((0.0, 0.0), lambda X: X < 540),
+        "second": ((2.0, 1.0), lambda X: X > 440),
+        "wrong": ((260.0, 190.0), lambda X: X > 440)})
+    res = DG.stitch_crown(og, P, [{"fp": "first", "cfg": {}, "placed_by": "crown"},
+                                  {"fp": "wrong", "cfg": {}, "placed_by": "crown"},
+                                  {"fp": "second", "cfg": {}, "placed_by": "crown"}],
+                          dsm=None, res_m=GSD, order="given")
+    assert [u["fp"] for u in res["used"]] == ["first", "second"] and res["coverage"] > 0.99
+    assert [fp for fp, _w in res["skipped"]] == ["wrong"]
+
+
+def test_placing_frames_for_a_stitch_says_how_each_is_placed(monkeypatch):
+    """An aligned frame is placed by its alignment, refined by its matched
+    crown ("alignment"); a frame that did not align is placed by its match
+    alone ("crown"); a crown the user moved places its frame ("user"); a frame
+    with neither is left out."""
+    al = {"a_near": (10.0, 5.0), "a_far": (-12.0, 3.0), "user": (4.0, 4.0)}
+
+    def shift_cfg(cfg, fp, ortho_fp):
+        cfg = dict(cfg)
+        if fp in al:
+            k = os.path.normcase(os.path.abspath(fp))
+            cfg["camera_shift"] = dict(cfg.get("camera_shift") or {}, **{k: al[fp]})
+            if fp == "user":
+                return cfg, "frame aligned on the mosaic (+4.0 m E, +4.0 m N; placed by the crown you moved)"
+            return cfg, f"frame aligned on the mosaic ({al[fp][0]:+.1f} m E, {al[fp][1]:+.1f} m N; two methods 0.4 m apart, score 0.25)"
+        return cfg, "frame not aligned on the mosaic (StackReg and the exhaustive search disagree by 40.0 m)"
+    by_match = {"a_near": (11.5, 6.0), "a_far": (-12.0, 9.5), "user": (9.0, 4.0), "only": (20.0, -7.0)}
+    monkeypatch.setattr(DG, "frame_shift_cfg", shift_cfg)
+    monkeypatch.setattr(DG, "crown_camera_shift", lambda fp, *a: by_match.get(fp))
+    frames = [{"fp": n, "tg": None, "pts": None, "matched": n != "gps", "moved": n == "user"}
+              for n in ("a_near", "a_far", "user", "only", "gps")]
+    placed, left = DG.place_frames(frames, "ortho.tif", None, None, None, "dsm.tif", {})
+    got = {p["fp"]: (p["placed_by"], p["cfg"]["camera_shift"][os.path.normcase(os.path.abspath(p["fp"]))])
+           for p in placed}
+    assert got["a_near"] == ("alignment", (11.5, 6.0))             # the match refines it
+    assert got["a_far"] == ("alignment", (-12.0, 9.5))
+    assert got["user"] == ("user", (9.0, 4.0))
+    assert got["only"] == ("crown", (20.0, -7.0))
+    assert [fp for fp, _w in left] == ["gps"]
+
+
 def test_a_stitched_crown_is_written_on_the_mosaics_grid(dsm_scene, tmp_path):
     """The real frame over the DSM: its crown at 2 cm is written as a GeoTIFF
     whose pixels sit where the orthomosaic says the crown is."""
