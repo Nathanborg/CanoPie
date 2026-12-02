@@ -64,6 +64,20 @@ DEFAULTS = {
     # image shift did, against 22 % for the free search and 53 % for an automatic
     # viewer alignment of 12 picked spots (2026-11-29).
     "neighbour_records": None,
+    # The shift is also the check on the crown's own match. A match is kept only when it is
+    # "found" AND within ortho_shift_keep_m of where the shift puts the crown; otherwise the
+    # outline is the source outline moved by the shift alone (status "geo", the match kept in
+    # extra["registered_pts"]). On 93 BCI crowns x 31 orthomosaics, 2014-2025, a third of the
+    # matches were low scores and a fifth of those sat more than 5 m from the shift, on a
+    # look-alike neighbour; small crowns (8-12 m) were also "found" there, score 0.20-0.25,
+    # 3-11 m off (2026-12-02). 0 = off.
+    "ortho_shift_keep_m": 3.0,
+    # ... and where the crown's own shift cannot be measured, the shift the OTHER crowns
+    # measured on the same pair of images stands in for it: neighbour_shifts = [{"lat", "lon",
+    # "dE", "dN"}, ...], the median of the 5 nearest (3 at least, within 250 m). Leaving each
+    # crown out in turn, it gave the crown's own measured shift to 0.5 m (median; 95 % within
+    # 2 m, 2,529 crown-dates, same data). Used before neighbour_records.
+    "neighbour_shifts": None,
     "angle_range": 5.0,              # +/- degrees (exhaustive), GeoTIFF pairs
     "search_radius_exif_m": 40.0,    # an EXIF-estimated frame on either side (GPS error + camera tilt)
     "angle_range_exif": 20.0,        # (180 when a frame has no heading)
@@ -1861,22 +1875,51 @@ def _ortho_shift(src, tg, target_fp, geo_pts, cfg):
         oo = DG.ortho_offset(src.fp, target_fp, ll[0], ll[1], dict(cfg or {}, ortho_offset_round=5))
         out.update({k: oo.get(k) for k in ("dE", "dN", "agree_m", "score", "why")}, ok=bool(oo.get("ok")))
         if out["ok"]:
-            # metres east / north -> target raw px, through lat/lon (any CRS, any
-            # crop or rotation of the target)
-            c = np.asarray(geo_pts, np.float64).mean(axis=0)
-            ll_t = crown_latlon(tg, c)
-            lat2 = ll_t[0] + oo["dN"] / 110574.0
-            lon2 = ll_t[1] + oo["dE"] / (111320.0 * math.cos(math.radians(ll_t[0])))
-            if tg.epsg and int(tg.epsg) != 4326:
-                x, y = _transformer(4326, int(tg.epsg)).transform(lon2, lat2)
-            else:
-                x, y = lon2, lat2
-            q = np.asarray(tg.world_to_px([(float(x), float(y))]), np.float64)[0]
-            out["px"] = [float(q[0] - c[0]), float(q[1] - c[1])]
+            out["px"] = _shift_px(tg, geo_pts, oo["dE"], oo["dN"])
     except Exception as exc:
         logging.info("[canopy_finder] image shift failed: %s", exc)
         out["why"] = type(exc).__name__
     return out
+
+
+def _shift_px(tg, geo_pts, dE, dN):
+    """A shift in metres east / north as target raw px at the crown, through
+    lat/lon (any CRS, any crop or rotation of the target)."""
+    c = np.asarray(geo_pts, np.float64).mean(axis=0)
+    ll_t = crown_latlon(tg, c)
+    lat2 = ll_t[0] + dN / 110574.0
+    lon2 = ll_t[1] + dE / (111320.0 * math.cos(math.radians(ll_t[0])))
+    if tg.epsg and int(tg.epsg) != 4326:
+        x, y = _transformer(4326, int(tg.epsg)).transform(lon2, lat2)
+    else:
+        x, y = lon2, lat2
+    q = np.asarray(tg.world_to_px([(float(x), float(y))]), np.float64)[0]
+    return [float(q[0] - c[0]), float(q[1] - c[1])]
+
+
+def neighbour_shift(lat, lon, shifts, k=5, min_n=3, max_m=250.0):
+    """The image shift at (lat, lon) from the shifts other crowns measured on the
+    same pair of images: the median of the `k` nearest within `max_m`.
+    shifts = [{"lat", "lon", "dE", "dN"}, ...]. {"dE", "dN", "n", "spread_m"}, or
+    None with fewer than `min_n`."""
+    cand = []
+    for it in shifts or []:
+        try:
+            d = math.hypot((float(it["lon"]) - lon) * 111320.0 * math.cos(math.radians(lat)),
+                           (float(it["lat"]) - lat) * 110574.0)
+            e, n = float(it["dE"]), float(it["dN"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if d <= max_m and math.isfinite(e) and math.isfinite(n):
+            cand.append((d, e, n))
+    cand.sort()
+    cand = cand[:k]
+    if len(cand) < min_n:
+        return None
+    a = np.array([[c[1], c[2]] for c in cand])
+    med = np.median(a, axis=0)
+    return {"dE": float(med[0]), "dN": float(med[1]), "n": len(cand),
+            "spread_m": float(np.median(np.hypot(*(a - med).T)))}
 
 
 def _neighbour_prior(src, tg, records, min_pairs=3):
@@ -1928,7 +1971,8 @@ def _find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
     coarse = _find_once(src, target_fp, target_ax, ccfg, cancel)
     coarse.extra["coarse_seconds"] = round(time.perf_counter() - t0, 2)
     if coarse.status != "found" or coarse.q2raw is None:
-        coarse.message = (coarse.message + "; " if coarse.message else "") + "coarse search only (not found)"
+        if not coarse.extra.get("shift_kept"):          # placed by the image shift: it says so itself
+            coarse.message = (coarse.message + "; " if coarse.message else "") + "coarse search only (not found)"
         coarse.seconds = time.perf_counter() - t0
         return coarse
     fr, fa, fs = (float(mcfg.get("fine_radius_m", 2.0)), float(mcfg.get("fine_angle", 2.0)),
@@ -2117,13 +2161,29 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
                 if kind == "geotiff" and cfg.get("ortho_shift"):
                     sh = _ortho_shift(src, tg, target_fp, geo_pts, cfg)
                     res.extra["ortho_shift"] = sh
+                    ns = None
+                    if not sh.get("ok") and cfg.get("neighbour_shifts"):
+                        ll = crown_latlon(src.geo, np.asarray(src.raw_pts, np.float64).mean(axis=0))
+                        ns = neighbour_shift(ll[0], ll[1], cfg.get("neighbour_shifts")) if ll is not None else None
                     if sh.get("ok"):
                         A0 = A0.copy()
                         A0[:, 2] += sh["px"]
                         geo_pts = geo_pts + np.asarray(sh["px"], np.float64)
                         Rsrc = min(Rsrc, float(cfg.get("ortho_shift_radius_m", 5.0)) / max(1e-6, min(src.gsd)))
+                        res.extra["shift_base"] = "the image shift"
                         note = (f"image shift {math.hypot(sh['dE'], sh['dN']):.1f} m: searched within "
                                 f"{float(cfg.get('ortho_shift_radius_m', 5.0)):g} m of it")
+                    elif ns is not None:
+                        px = _shift_px(tg, geo_pts, ns["dE"], ns["dN"])
+                        A0 = A0.copy()
+                        A0[:, 2] += px
+                        geo_pts = geo_pts + np.asarray(px, np.float64)
+                        Rsrc = min(Rsrc, float(cfg.get("ortho_shift_radius_m", 5.0)) / max(1e-6, min(src.gsd)))
+                        sh["neighbours"] = dict(ns, px=px)
+                        res.extra["shift_base"] = "the neighbouring crowns' shift"
+                        note = (f"image shift not measured ({sh.get('why') or 'no agreement'}): the shift of "
+                                f"{ns['n']} neighbouring crowns used ({math.hypot(ns['dE'], ns['dN']):.1f} m), "
+                                f"searched within {float(cfg.get('ortho_shift_radius_m', 5.0)):g} m of it")
                     else:
                         note = f"image shift not measured ({sh.get('why') or 'no agreement'})"
                         nb = _neighbour_prior(src, tg, cfg.get("neighbour_records"))
@@ -2356,6 +2416,28 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
                                                      borderMode=cv2.BORDER_CONSTANT, borderValue=0)
             res.extra["source_u8"] = src_u8
             res.extra["scale"] = sg
+            keep_m = float(cfg.get("ortho_shift_keep_m", 0.0) or 0.0)
+            base = res.extra.get("shift_base")
+            if base and keep_m > 0:
+                # Two orthomosaics: the match is checked against the image shift (see
+                # DEFAULTS["ortho_shift_keep_m"]); the shifted outline is kept otherwise.
+                dm = raw_t.mean(axis=0) - geo_pts.mean(axis=0)
+                tg_gsd = gsd_m(tg, *geo_pts.mean(axis=0))
+                moved_m = float(math.hypot(dm[0] * tg_gsd[0], dm[1] * tg_gsd[1]))
+                if status == "low_score" or moved_m > keep_m:
+                    why = ("low score" + (f" ({score:.2f})" if score is not None else "") if status == "low_score" else
+                           f"the match ({score:.2f}) lay {moved_m:.1f} m from {base}, more than {keep_m:g} m")
+                    res.extra["registered_pts"] = raw_t
+                    res.extra["shift_kept"] = {"moved_m": moved_m, "match_status": status, "base": base}
+                    raw_t = geo_pts.copy()
+                    q2raw = np.empty((2, 3))
+                    q2raw[:, :2] = A0[:, :2] @ Dg
+                    q2raw[:, 2] = A0[:, :2] @ np.array([c0, r0], np.float64) + A0[:, 2]
+                    info = dict(info, angle=0.0)
+                    q2t = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+                    status = "geo"
+                    res.message = (res.message + "; " if res.message else "") + \
+                        f"{why}: the outline placed by {base} alone"
             if status == "low_score" and res.extra.get("dsm") and cfg.get("dsm_keep_projection", True):
                 # Registration was not confident. Between a Phase One frame of
                 # Feb 2026 and the Nov 2024 orthomosaic it then moved crowns

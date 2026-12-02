@@ -1748,6 +1748,52 @@ def test_between_orthomosaics_the_search_stays_near_the_image_shift(scene, monke
     assert "free search" in fb.message and not fb.extra["ortho_shift"]["ok"]
 
 
+def test_a_match_far_from_the_image_shift_is_not_kept(scene, monkeypatch):
+    """The image shift checks the crown's own match: a low score, or a match more
+    than ortho_shift_keep_m from where the shift puts the crown, leaves the outline
+    at the shift alone. Where the crown's own shift is not measured, the shift the
+    other crowns measured on that image stands in for it."""
+    from .. import dsm_geometry as DG
+    truth = scene.truth()
+    cfg = {"method": "stackreg", "ortho_shift": True, "search_radius_m": 30.0, "ortho_shift_radius_m": 10.0}
+    ctx = CF.prepare_source(scene.src, scene.record(), {}, cfg, group="g")
+    assert CF.DEFAULTS["ortho_shift_keep_m"] == 3.0
+    # a shift 6 m off the scene's own: the crown is matched where it is, 6 m from the shift
+    off = lambda *a, **k: {"dE": 7.3 + 6.0, "dN": -2.0, "agree_m": 0.1, "score": 0.9, "ok": True, "why": ""}
+    monkeypatch.setattr(DG, "ortho_offset", off)
+    r = CF.find_in_target(ctx, scene.tgt, {}, cfg)
+    assert r.status == "geo" and r.extra["shift_kept"]["moved_m"] > 3.0, (r.status, r.message)
+    assert "placed by the image shift alone" in r.message and "coarse search only" not in r.message
+    assert np.abs(np.asarray(r.raw_pts) - r.geo_pts).max() < 1e-6, "the outline is the shifted one"
+    assert np.abs(np.asarray(r.extra["registered_pts"]) - truth).max() < 3.0, "the match is kept aside"
+    assert r.record_points is not None and r.offset_m < 1e-6
+    # the check off: the match stands, as before
+    r0 = CF.find_in_target(ctx, scene.tgt, {}, dict(cfg, ortho_shift_keep_m=0))
+    assert r0.status == "found" and np.abs(np.asarray(r0.raw_pts) - truth).max() < 1.5, (r0.status, r0.message)
+    # the right shift: the match is within 3 m of it and kept
+    good = lambda *a, **k: {"dE": 7.3, "dN": -2.0, "agree_m": 0.1, "score": 0.9, "ok": True, "why": ""}
+    monkeypatch.setattr(DG, "ortho_offset", good)
+    rg = CF.find_in_target(ctx, scene.tgt, {}, cfg)
+    assert rg.status == "found" and "shift_kept" not in rg.extra and np.abs(np.asarray(rg.raw_pts) - truth).max() < 1.5
+    # the crown's own shift not measured: the other crowns' shift on this image
+    monkeypatch.setattr(DG, "ortho_offset", lambda *a, **k: {"ok": False, "why": "the engines disagree"})
+    ll = CF.crown_latlon(ctx.geo, np.asarray(ctx.raw_pts, float).mean(axis=0))
+    shifts = [{"lat": ll[0] + k * 1e-4, "lon": ll[1] - k * 1e-4, "dE": 7.3 + 0.1 * k, "dN": -2.0} for k in range(1, 5)]
+    shifts.append({"lat": ll[0] + 1.0, "lon": ll[1], "dE": 90.0, "dN": 90.0})          # 110 km away: not a neighbour
+    rn = CF.find_in_target(ctx, scene.tgt, {}, dict(cfg, neighbour_shifts=shifts))
+    assert rn.status == "found" and np.abs(np.asarray(rn.raw_pts) - truth).max() < 1.5, (rn.status, rn.message)
+    assert "the shift of 4 neighbouring crowns used" in rn.message and rn.extra["ortho_shift"]["neighbours"]["n"] == 4
+    assert not rn.extra["ortho_shift"]["ok"] and "neighbours" not in rn.extra
+    # ... and it checks the match too
+    bad = [dict(s_, dE=s_["dE"] + 6.0) for s_ in shifts[:4]]
+    rb = CF.find_in_target(ctx, scene.tgt, {}, dict(cfg, neighbour_shifts=bad))
+    assert rb.status == "geo" and "the neighbouring crowns' shift alone" in rb.message, (rb.status, rb.message)
+    # fewer than three neighbours: no stand-in
+    assert CF.neighbour_shift(ll[0], ll[1], shifts[:2]) is None
+    few = CF.find_in_target(ctx, scene.tgt, {}, dict(cfg, neighbour_shifts=shifts[:2]))
+    assert "free search" in few.message
+
+
 def test_the_dialog_offers_the_search_near_the_image_shift(geo_project, qapp):
     pt, _imgs = geo_project
     pt.polygon_manager.find_canopy_for_group("crown")

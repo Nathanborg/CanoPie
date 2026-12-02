@@ -564,6 +564,28 @@ class CanopyFindWorker(QtCore.QThread):
                 logging.debug("[canopy_finder] project neighbours failed", exc_info=True)
         return out
 
+    def _neighbour_shifts(self, t, results, ctx_by_group):
+        """The image shifts the other crowns measured on t's image in this run:
+        [{"lat", "lon", "dE", "dN"}] (CF.DEFAULTS["neighbour_shifts"])."""
+        out, seen = [], set()
+        for (r, tt) in results:
+            g = tt["group"]
+            sh = (r.extra or {}).get("ortho_shift")
+            if g == t["group"] or g in seen or _norm(tt["fp"]) != _norm(t["fp"]) or g not in ctx_by_group:
+                continue
+            if not (isinstance(sh, dict) and sh.get("ok")):
+                continue
+            c = ctx_by_group[g]
+            try:
+                ll = CF.crown_latlon(c.geo, np.asarray(c.raw_pts, np.float64).mean(axis=0))
+            except Exception:
+                ll = None
+            if ll is None:
+                continue
+            out.append({"lat": float(ll[0]), "lon": float(ll[1]), "dE": float(sh["dE"]), "dN": float(sh["dN"])})
+            seen.add(g)
+        return out
+
     def _held(self, r, t):
         """Hold a result back for the neighbour fallback? (two georeferenced
         images, the image shift asked for and not measured)"""
@@ -967,8 +989,9 @@ class CanopyFindWorker(QtCore.QThread):
 
     def _neighbour_pass(self, held, results, group_recs, work, workers):
         """The crowns whose image shift could not be measured, searched again
-        from where the OTHER crowns put them (CF._neighbour_prior); with fewer
-        than three of them the first (free) result stands."""
+        from the shift the OTHER crowns measured on that image (CF.neighbour_shift)
+        or, without three of those, from where their outlines put them
+        (CF._neighbour_prior); with neither the first (free) result stands."""
         ctx_of = {(id(t), t["group"]): c for c, t in work}
         ctx_by_group = {t["group"]: c for c, t in work}
         n = len(held)
@@ -980,11 +1003,13 @@ class CanopyFindWorker(QtCore.QThread):
             if self._cancelled:
                 return
             neigh = self._neighbour_records(t, results, group_recs)
+            shifts = self._neighbour_shifts(t, results, ctx_by_group)
             ctx = ctx_of.get((id(t), t["group"])) or ctx_by_group.get(t["group"])
-            if len(neigh) >= 3 and ctx is not None:
+            if (len(neigh) >= 3 or len(shifts) >= 3) and ctx is not None:
                 try:
                     r2 = CF.find_in_target(ctx, t["fp"], t.get("ax"),
-                                           dict(self.cfg, **dict(t.get("cfg") or {}, neighbour_records=neigh)),
+                                           dict(self.cfg, **dict(t.get("cfg") or {}, neighbour_records=neigh,
+                                                                 neighbour_shifts=shifts)),
                                            cancel=lambda: self._cancelled)
                     if r2 is not None:
                         r = r2
@@ -1958,8 +1983,10 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                 "target's own shift against the source is measured around the crown first (a wide window, two "
                 "methods that must agree), and the crown is searched only this close to where that shift puts "
                 "it. Orthomosaics of different surveys often sit metres apart, and a wide free search can land "
-                "on a neighbouring crown that looks alike, with a good score. If the shift cannot be measured, "
-                "the usual search radius is used and the result says so. Raw frames are not affected.")
+                "on a neighbouring crown that looks alike, with a good score. A match with a low score, or more "
+                "than 3 m from where the shift puts the crown, is not kept: the outline is then placed by the "
+                "shift alone (shown as geo only, and the result says so). If the shift cannot be measured at a "
+                "crown, the shift the other crowns measured on that image is used. Raw frames are not affected.")
         self.cb_ortho_shift.setToolTip(_tip); self.ortho_shift_radius.setToolTip(_tip)
         _os = QtWidgets.QHBoxLayout(); _os.setContentsMargins(0, 0, 0, 0)
         _os.addWidget(self.cb_ortho_shift); _os.addWidget(self.ortho_shift_radius)
