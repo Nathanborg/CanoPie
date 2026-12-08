@@ -2,9 +2,48 @@
 
 All notable changes to CanoPie. Versions follow `pyproject.toml`.
 
-## Unreleased
+## 1.3.1 - 2026-12-08
 
 ### Added
+- **Find canopy: between orthomosaics, the crown is searched from the image's own shift.** Two
+  orthomosaics of different surveys rarely sit on one another (2.5 m apart at the median on Barro
+  Colorado, up to 11 m), and a free ±30 m search put 16% of the crowns more than 5 m off, on a
+  neighbouring crown that looked alike, with a score no lower than a good match. The target's own
+  shift is now measured around the crown first (two engines that must agree), and the search starts
+  there and stays within `ortho_shift_radius_m` (5 m): on 229 misplaced crowns the outline came back
+  to 1.1 m (median) from its expected place, and 150 well-placed ones moved 0.3 m. The match is kept
+  only when it is found within 3 m (`ortho_shift_keep_m`) of where the shift puts the crown;
+  otherwise the outline is the source outline moved by the shift alone (status "geo", the match kept
+  in `extra["registered_pts"]`). On 93 crowns over 31 Barro Colorado orthomosaics (2014-2025), a
+  third of the matches were low scores and a fifth of those sat more than 5 m from the shift, on a
+  look-alike neighbour, and small crowns were "found" 3-11 m off with scores of 0.20-0.25. Where the
+  shift cannot be measured, the free search runs and the result says so; raw frames are not
+  affected. Off in the engine's defaults; the Find canopy dialog turns it on (*Between
+  orthomosaics: search only within ... of the image's own shift*).
+- **Find canopy: where the image shift fails, the other crowns place the crown.** When a crown's own
+  shift cannot be measured, the shift the other crowns measured on the same image stands in for it
+  (`neighbour_shifts`: the median of the 5 nearest, at least 3 within 250 m); leaving each crown
+  out, it gave the crown's own measured shift to 0.5 m (median; 95% within 2 m). Without those, the
+  crown is placed by the other crowns outlined on both images (viewer alignment's local fit of their
+  outlines, mismatched ones rejected; with fewer than three, the free search runs as before) and
+  searched within the same 5 m. Find canopy holds such a crown back until the other crowns of the
+  run are matched on that image; the project's own crowns outlined on the source and on that image
+  count too. On the Barro Colorado orthomosaics (55 crowns, 7 dates) that fit put 4% of the crowns
+  more than 5 m from their expected place, as the image shift did, against 22% for the free search
+  and 53% after an automatic viewer alignment of 12 picked spots.
+- **Raw frames: FLIR Duo Pro R.** Its frames' `Camera:Pitch` is -90 at nadir, not 0 as on the Phase
+  One iXM; read the Phase One way, every frame was "tilted -84° from nadir" and got no DSM camera.
+  The camera now leans 90 + Pitch from nadir towards `Camera:Yaw`, the heading staying the flight
+  line's. A camera with no usable sensor size takes the median focal length of its flight (at least
+  8 measured frames) instead of each frame's own, which ranged 3,300-5,200 px (scales found at the
+  ±8% limit: 38% to 28%). A source whose third band copies its second, as the FLIR mosaic (R, G, G +
+  thermal), registers on green (its colour grey was 2R alone), and the whole-frame alignment on such
+  a mosaic does too. On 21 crowns drawn on one FLIR Duo Pro R mosaic and searched in the visible
+  frames of 34 flights over 15 dates, 1.3.0 registered 282 of the 315 crown × date picks (the other
+  33 were DSM projections kept after a refused registration) and now all 315 are; frames aligned on
+  the mosaic rose from 62% to 86%, searches refused as too far fell from 459 to 284, and the picks'
+  median score (NCC in red and green on the mosaic) rose from 0.353 to 0.379, with picks under 0.15
+  down from 33 to 5.
 - **Raw frames: StackReg's alignment is accepted when the frame's own flight confirms it.** A
   frame is aligned on the orthomosaic with StackReg and the exhaustive search, and used only when
   the two agree within 5 m. Where the canopy changed between the mosaic and the flight they
@@ -70,8 +109,32 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   aligned frames of the flight around the frame: one they cover less than half of is not
   checked. Under 10 m the two alignments are not told apart. `flight_check: False` switches it
   off.
+- **Crown annotator: crown status and leaf age.** New built-in fields: *crown status* (leafy,
+  leafless with fine twigs intact, dying, dead snag or gone; "dead snag" and "gone" are final),
+  *gap*, *fine twigs*, *new flush*, *same crown*, and *new leaf age*, the days since the last flush,
+  computed by CanoPie and never asked: empty before a flush is seen, on leafless, dead or gone dates
+  and after a gap of more than a year, a leafless-then-leafy crown counting as a flush. Each tree's
+  first image in the project always joins a run as the reference (not annotated), so a run on one
+  root or one image still sees the crown as first drawn. Each call's seconds, tokens, cost and cache
+  use are recorded.
 
 ### Changed
+- **Find canopy: the registration grey is halved.** A colour image is registered on B + 2R - G (the
+  notebook's wood index), which was clipped to 0-255: around a crown 15-66% of the pixels went over
+  255 depending on the orthomosaic, so on a bright one StackReg and the search compared nearly white
+  windows. It is now (B + 2R - G) / 2. On five Barro Colorado orthomosaics, 93 crowns each, the
+  crown matches kept rose from 210 to 356 of 465 (2023-05-26: 14 to 54; 2023-06-15: 10 to 61;
+  2023-06-19: 41 to 76; 2017-06-15: 55 to 75; 2015-09-24: 90 either way). A single band chosen for
+  registration, as the FLIR mosaic's green, is unchanged.
+- **Raw frames: on a frame aligned on the orthomosaic, the crown is searched no further than 5 m**
+  (`dsm_aligned_max_move_m`), the move a match may make and still be kept (it was searched to
+  `dsm_aligned_radius_m`, 12 m). Searched to 12 m, a neighbour 5-18 m away outscored the crown, was
+  refused as too far and left the DSM projection: 33 of 315 crown × date answers over 15 FLIR Duo Pro
+  R dates on one mosaic.
+- **Raw frames: the best frame is chosen by view angle in 5° steps,** the score deciding within a
+  step. A DSM projection kept because the registration went too far now counts as neither aligned
+  nor placed: it was suggested over frames where the crown was found (33 of 315 picks), and it
+  matched the mosaic once in 453 such refusals.
 - **Stitch: a frame placed only by its own crown match is laid only where the others confirm it.**
   A frame that did not align on the orthomosaic (nor on its flight) was placed for a stitch by
   the crown matched in it, and laid like any other. Its GPS is 12-30 m off on a Phase One flight
@@ -125,6 +188,14 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 - **Crown annotator: pictures.** Crops carry 50 % context around the crown (was 25 %), crops under
   512 px are enlarged, and when the current image is coarser the first image is also shown at the
   current pixel size, so like is compared with like (a tick in the dialog).
+
+### Fixed
+- Raw frames: a refined result kept no view angle and ranked as the most vertical view.
+- Crown annotator: models that refuse a forced tool call (Sonnet and Opus 5.5) are asked without
+  forcing it; yes/no answers written in words are read; a number field over a categories property
+  becomes a slider instead of failing on every answer; a total, new, young or old leaf cover is no
+  longer a share, and categories no longer hold commas.
+- Annotator: clicking a crown's own row in the list goes to it, as in the Polygon Manager.
 
 ## 1.3.0 - 2026-11-28
 

@@ -83,7 +83,9 @@ canopie
 ### Following a crown across images (Find canopy in other images)
 Right-click a polygon (in a viewer or in the Polygon Manager; several polygons can be selected) and choose
 **Find canopy in other images…**. CanoPie locates the same crown in:
-- orthomosaics of other dates, coordinate systems and resolutions (GeoTIFF georeference);
+- orthomosaics of other dates, coordinate systems and resolutions (GeoTIFF georeference); between two
+  orthomosaics the crown can be searched within 5 m of the image's own shift, measured around it (or given by
+  the crowns around it where it cannot be measured);
 - raw UAV frames, from their EXIF GPS and a camera model -- GPS-only cameras such as the FLIR Duo Pro R and
   MicaSense are calibrated from the overlap of consecutive frames of their flight line -- and back from a raw
   frame to an orthomosaic or to another flight's frames;
@@ -99,9 +101,11 @@ inside the project) opens in CanoPie with **File > Load Project**.
 
 **Surface model (DSM).** Optionally, give a digital surface model (a GeoTIFF of canopy surface elevations) and
 an orthomosaic in the dialog's *Surface model (DSM)* section. Each raw frame then becomes a pinhole camera at its
-GPS position (focal length from EXIF; attitude from the DJI gimbal tags or the Phase One IMU tags
-`Camera:Yaw/Pitch/Roll`), and crowns are projected onto the DSM instead of a flat footprint: a tall crown away
-from the frame centre, or a frame from a tilted camera, is searched for where it really appears. *GPS altitude
+GPS position (focal length from EXIF, or the median of its flight for a camera with no usable sensor size;
+attitude from the DJI gimbal tags, the Phase One IMU tags `Camera:Yaw/Pitch/Roll`, or the FLIR Duo Pro R's
+`Camera:Pitch`, -90 at nadir, and `Camera:Yaw`), and crowns are projected onto the DSM instead of a flat
+footprint: a tall crown away from the frame centre, or a frame from a tilted camera, is searched for where it
+really appears. *GPS altitude
 offset* brings the GPS altitude to the model's vertical datum; without a usable altitude, the height above
 take-off over the model's lowest ground nearby is used. With a bare-ground model (a LiDAR DTM) instead of a
 surface model, set *Canopy over the model* to the canopy height so the rays stop at the crowns. A remote
@@ -188,7 +192,7 @@ CanoPie is released under the [MIT License](LICENSE).
 If you use CanoPie in your research, please cite it:
 
 Gonçalves, N. B., & Stark, S. C. (2026). *CanoPie: A Graphical User Interface for Multitemporal Canopy Imagery
-Data Analysis* (Version 1.3.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.23772111
+Data Analysis* (Version 1.3.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.23772111
 
 This DOI always resolves to the latest version; each release also has its own DOI on
 [Zenodo](https://doi.org/10.5281/zenodo.23772111) (1.3.0: `10.5281/zenodo.24628137`; 1.2.0: `10.5281/zenodo.24181400`; 1.1.0: `10.5281/zenodo.23772112`). GitHub's

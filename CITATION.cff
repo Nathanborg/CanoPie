@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use CanoPie in your research, please cite it as below."
 title: "CanoPie: A Graphical User Interface for Multitemporal Canopy Imagery Data Analysis"
 type: software
-version: 1.3.0
-date-released: "2026-11-28"
+version: 1.3.1
+date-released: "2026-12-08"
 doi: 10.5281/zenodo.23772111
 identifiers:
   - type: doi
