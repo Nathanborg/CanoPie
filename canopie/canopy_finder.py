@@ -1182,8 +1182,14 @@ def build_canopy_mask(points, bbox):
 
 
 def to_reg_gray(img, band="all"):
-    """Registration grey of a uint8 (h, w, C) image: B + 2R - G for colour
-    (notebook default), the band itself for one band."""
+    """Registration grey of a uint8 (h, w, C) image: (B + 2R - G) / 2 for colour
+    (the notebook's wood index, halved so it fits 0-255), the band itself for
+    one band.
+
+    Not halved, B + 2R - G was cut at 255 on 15-66 % of the pixels around a
+    crown, depending on the orthomosaic (66 % on a bright one), which left
+    StackReg and the search a nearly white window. Halved, the crown matches
+    kept on that orthomosaic went from 14 to 54 of 93 (BCI, 2026-12-02)."""
     if img.ndim == 2:
         return img
     if isinstance(band, int) and 1 <= band <= img.shape[2]:
@@ -1193,7 +1199,7 @@ def to_reg_gray(img, band="all"):
     R = img[:, :, 0].astype(np.float32)
     Gc = img[:, :, 1].astype(np.float32)
     B = img[:, :, 2].astype(np.float32)
-    return np.clip(B + 2.0 * R - Gc, 0, 255).astype(np.uint8)
+    return np.clip((B + 2.0 * R - Gc) * 0.5, 0, 255).astype(np.uint8)
 
 
 def copies_green(arr, valid=None):
