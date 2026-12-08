@@ -36,6 +36,13 @@ Conventions
         on two palms of a P5 frame over Barro Colorado (2026-11-23): this
         reading put both within ~2 m of the crowns found on the January 2025
         orthomosaic, the flat model (GPS track, typed height) 9 and 19 m off;
+      - FLIR Duo Pro R XMP (the same Camera: tags, FLIR namespace): -90 is
+        nadir; the optical axis leans 90 + Camera:Pitch towards Camera:Yaw,
+        set against the flat model's heading, measured on the flight line
+        (flir_lean, lean_to_tilt_roll);
+  * focal length: from the EXIF focal length and sensor size; a camera without
+    a plausible sensor size (FLIR Duo Pro R) takes the median over its flight
+    (flight_focal), else its height over the DSM / its own ground size;
   * camera elevation: GPS altitude + `dsm_z_offset` (the datum difference
     between the GPS altitude and the DSM), when that gives a plausible height
     over the DSM; else the DSM ground near the frame + the height above take-off
@@ -59,7 +66,8 @@ import numpy as np
 
 __all__ = ["DSM", "Camera", "open_dsm", "camera_for", "px_to_ground", "ground_to_px", "dsm_prior",
            "overlay_on", "camera_attitude", "raster_role", "partner", "frame_correction", "group_correction", "best_correction", "frame_neighbours", "flight_neighbours", "flight_correction", "flight_align_frames",
-           "flight_keep", "flight_remember", "frame_overlay", "frame_shift_cfg", "CREDIT"]
+           "flight_keep", "flight_remember", "frame_overlay", "frame_shift_cfg", "flir_lean", "lean_to_tilt_roll",
+           "flight_focal", "CREDIT"]
 
 CREDIT = ("DSM projection after Overlay_drone_image (P. Uzcátegui León & N. B. Gonçalves, MIT License, "
           "doi:10.5281/zenodo.22943816), itself adapted from traitlab/closeup-ortho (É. Laliberté)")
@@ -489,6 +497,8 @@ def _attitude_cached(path, _mtime_key):
             v = _num(m.group(1))
             if v is not None:
                 out[k] = v
+    if b"ns.flir.com/xmp" in head:
+        out["flir"] = True                    # its Camera: tags are the FLIR IMU's (flir_lean)
     return out
 
 
@@ -504,6 +514,14 @@ def camera_attitude(path, meta=None):
     a = _attitude_cached(os.path.abspath(str(path)), _mtime(path))
     if "dji_pitch" in a or "dji_roll" in a:
         return a.get("dji_pitch", -90.0) + 90.0, a.get("dji_roll", 0.0), None, "DJI gimbal"
+    if a.get("flir"):
+        # FLIR Duo Pro R: the same Camera: tags, but -90 is nadir (Pitch -68..-90),
+        # not the Phase One iXM's 0: read as one, every frame was "tilted -84° from
+        # nadir" and got no DSM camera. Near nadir Yaw and Roll are one rotation
+        # (the image heading is Yaw + Roll, within 10° of the flight-line
+        # measurement for 78 % of 5,333 frames): the heading stays the flat
+        # model's, and _camera_cached leans the camera (flir_lean)
+        return 0.0, 0.0, None, ""
     if "p1_pitch" in a or "p1_yaw" in a:
         # Camera:Roll is positive towards the LEFT of the frame in this module's
         # convention: with the sign as written, frames with |roll| 2-4 deg were
@@ -511,6 +529,85 @@ def camera_attitude(path, meta=None):
         # a P5 flight gave one ~4 m along-track GPS lag (Barro Colorado, 2026-11-24)
         return a.get("p1_pitch", 0.0), -a.get("p1_roll", 0.0), a.get("p1_yaw"), "Phase One IMU"
     return 0.0, 0.0, None, ""
+
+
+def flir_lean(path):
+    """(lean, azimuth) in degrees of a FLIR Duo Pro R frame's optical axis --
+    90 + Camera:Pitch from nadir, towards Camera:Yaw -- or None.
+
+    Its whole-frame alignments on an orthomosaic (attitude ignored), 4,003
+    frames of 34 flights: the GPS "error" lies along Camera:Yaw (median +6.1 m;
+    across it 0.0 m) and follows the camera height x tan(90 + Pitch) (r = 0.71;
+    median 8.6 m), whichever way the flight line runs (2026-12-08)."""
+    a = _attitude_cached(os.path.abspath(str(path)), _mtime(path))
+    if not a.get("flir") or a.get("p1_pitch") is None or a.get("p1_yaw") is None:
+        return None
+    lean, az = 90.0 + float(a["p1_pitch"]), float(a["p1_yaw"])
+    if lean < 0.0:                                    # past nadir: leaning the other way
+        lean, az = -lean, az + 180.0
+    if lean > 45.0:
+        return None
+    return lean, az % 360.0
+
+
+def lean_to_tilt_roll(lean_deg, azimuth_deg, yaw_deg):
+    """(tilt, roll) for rotation(yaw_deg, ...) whose optical axis leans
+    `lean_deg` from nadir towards the azimuth `azimuth_deg` (exact, not the
+    small-angle split)."""
+    L, d = math.radians(lean_deg), math.radians(azimuth_deg - yaw_deg)
+    roll = math.asin(max(-1.0, min(1.0, math.sin(L) * math.sin(d))))
+    tilt = math.atan2(math.sin(L) * math.cos(d), math.cos(L))
+    return math.degrees(tilt), math.degrees(roll)
+
+
+#: Fewest frames of one flight with a measured ground size for flight_focal
+FLIGHT_FOCAL_MIN_FRAMES = 8
+_FF_CACHE = {}
+_FF_LOCK = threading.Lock()
+
+
+def flight_focal(path, dsm, z_offset=0.0):
+    """(focal px, frames) of a camera with no usable sensor size, pooled over its
+    flight -- the frames of the same folder and camera whose ground size was
+    measured on the flight line (canopy_finder.calibrate_frame): the median of
+    (GPS altitude + z_offset - median DSM within 20 m) / ground size. None with
+    fewer than FLIGHT_FOCAL_MIN_FRAMES. Kept per process from the first call:
+    the frames are located (and measured) before any search.
+
+    Taken frame by frame, a FLIR Duo Pro R's focal length came out 3,300-5,200
+    px (5th-95th percentile, 5,389 frames of 34 flights): each frame's ground
+    size is measured on +-3 frames whose GPS lags the shutter, and the DSM is
+    read under one point. The crown search allows +-8 % of scale
+    (dsm_scale_range): 38 % of the matches stopped at a limit, following the
+    frame's focal error (r = -0.49). Within a flight the focal length the
+    matches imply varies +-3 % (IQR); between flights 3,600-4,280 px -- the
+    GPS altitude's datum, which the pooled value absorbs (2026-12-08)."""
+    from . import canopy_finder_meta as M
+    key = (M.collection_key(path), dsm.path, dsm.offset, float(z_offset or 0.0))
+    with _FF_LOCK:
+        if key in _FF_CACHE:
+            return _FF_CACHE[key]
+    members = M.collection_members(path)
+    vals = []
+    for m in members:
+        c = M.get_calibration("frame|" + os.path.normcase(os.path.abspath(m)))
+        if not c or not c.get("gsd_m") or c.get("borrowed_from"):
+            continue
+        meta = M.get_meta(m, full=False) or {}
+        if meta.get("lat") is None or meta.get("lon") is None or meta.get("alt_abs") is None:
+            continue
+        rng = dsm.range_around(float(meta["lat"]), float(meta["lon"]), 20.0)
+        if rng is None:
+            continue
+        h = float(meta["alt_abs"]) + float(z_offset or 0.0) - rng[1]
+        if 3.0 < h < 3000.0:
+            vals.append(h / float(c["gsd_m"]))
+    if len(vals) < FLIGHT_FOCAL_MIN_FRAMES:
+        return None                           # not kept: more frames may be measured later
+    out = (float(np.median(vals)), len(vals))
+    with _FF_LOCK:
+        _FF_CACHE[key] = out
+    return out
 
 
 def heading_measured(path):
@@ -562,6 +659,11 @@ def _camera_cached(b, dsm_path, surface_offset, z_offset, _mtime_key, _dsm_mtime
     tilt, roll, yaw_imu, att_src = camera_attitude(b.path, meta)
     if yaw_imu is not None:
         yaw = float(yaw_imu)
+    if not att_src:
+        lean = flir_lean(b.path)
+        if lean is not None:                  # relative to the measured heading
+            tilt, roll = lean_to_tilt_roll(lean[0], lean[1], yaw)
+            att_src = "FLIR IMU"
     if abs(tilt) > 60.0:
         return None, f"camera tilted {tilt:.0f}° from nadir"
     R = rotation(yaw, tilt, roll)
@@ -582,11 +684,12 @@ def _camera_cached(b, dsm_path, surface_offset, z_offset, _mtime_key, _dsm_mtime
     if not np.isfinite(z_here):
         z_here = rng[1]
     z_cam = None
+    z_gps = False
     alt = meta.get("alt_abs")
     if alt is not None:
         zc = float(alt) + z_offset
         if 3.0 < zc - z_here < 3000.0:
-            z_cam = zc
+            z_cam, z_gps = zc, True
             notes.append(f"camera at GPS altitude{f' {z_offset:+g} m' if z_offset else ''}")
     if z_cam is None and agl and agl > 0:
         ground = (rng[0] if rng is not None else z_here) - dsm.offset     # the height is over the ground
@@ -598,8 +701,13 @@ def _camera_cached(b, dsm_path, surface_offset, z_offset, _mtime_key, _dsm_mtime
     if z_cam is None or z_cam - z_here <= 1.0:
         return None, "no camera elevation (GPS altitude, height above ground or focal length)"
     if not f_px:
-        f_px = (z_cam - z_here) / max(gsd, 1e-6)
-        notes.append("focal length from the ground size")
+        pooled = flight_focal(b.path, dsm, z_offset) if z_gps else None
+        if pooled:
+            f_px = pooled[0]
+            notes.append(f"focal length {f_px:.0f} px, pooled over {pooled[1]} frames of the flight")
+        else:
+            f_px = (z_cam - z_here) / max(gsd, 1e-6)
+            notes.append("focal length from the ground size")
     if shift and (shift[0] or shift[1]):
         notes.append(f"frame aligned on the mosaic: camera moved {shift[0]:+.1f} m E, {shift[1]:+.1f} m N")
     if yaw_imu is not None or abs(tilt) > 0.5 or abs(roll) > 0.5:
@@ -1026,8 +1134,10 @@ def _group_correction(frames, ortho_fp, dsm, cfg, CF):
     Treal = cv2.resize(r[1].astype(np.uint8), (w + 2 * m, h + 2 * m), interpolation=cv2.INTER_NEAREST) > 0
     T8 = CF.to_uint8(T, Treal)
     out.update(frames=len(parts))
+    # a mosaic without blue (R, G, G) registers on green (canopy_finder.copies_green)
     return _align_on(og, rgba, T8, Treal, m, x0, y0, step, margin_m, agree, out, CF,
-                     "the frame and the orthomosaic hardly overlap")
+                     "the frame and the orthomosaic hardly overlap",
+                     engine_cfg={"reg_band": 2} if CF.copies_green(T, Treal) else None)
 
 
 def _align_on(og, rgba, T8, Treal, m, x0, y0, step, margin_m, agree, out, CF, no_overlap, engine_cfg=None,

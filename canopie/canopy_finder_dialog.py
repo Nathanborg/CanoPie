@@ -49,6 +49,9 @@ STATUS_TEXT = {
     "no_georef": "not georeferenced", "error": "error",
 }
 SAVABLE = ("found", "geo")          # saved automatically; "low score" only from the table / browser
+# the best-frame order compares view angles in steps this wide (0-4.9 deg one step):
+# inside a step the registration score decides (see CanopyFinderDialog._frame_rank)
+FRAME_VIEW_STEP_DEG = 5.0
 #: what "another project or folder" lists (raw drone frames are JPG / TIFF, phenocams JPG)
 IMAGE_EXTS = (".tif", ".tiff", ".jpg", ".jpeg", ".png")
 
@@ -3353,12 +3356,22 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         frame, and the frame showing it whole is the one people want --, kind
         of result, the most vertical view (the camera's view angle of the crown,
         tilt and roll included: a banked frame sees a crown near its centre
-        obliquely), score, crown near the frame centre)."""
-        kind = (3 if r.status == "found" or r.extra.get("aligned_projection") else
+        obliquely) in FRAME_VIEW_STEP_DEG steps, score, crown near the frame
+        centre). A projection kept because the registration moved the crown too
+        far counts as neither aligned nor placed."""
+        # the registration went further than dsm_aligned_max_move_m and the projection
+        # was kept: over 735 such refusals on 34 FLIR Duo Pro R flights (one mosaic;
+        # 453 before the FLIR fixes, 282 after) the kept projection matched the mosaic
+        # once (NCC >= 0.3, red and green), the refused registration in 34 % and 46 %;
+        # ranked as aligned and placed it was suggested over frames where the crown was
+        # found -- 33 of 315 crown x date picks, one crown on 10 of 15 dates; 11 with
+        # the FLIR fixes (2026-12-08)
+        too_far = bool(r.extra.get("registration_too_far"))
+        kind = (3 if r.status == "found" or (r.extra.get("aligned_projection") and not too_far) else
                 2 if r.status == "geo" and (r.extra.get("dsm") or r.extra.get("anchored")) else
                 1 if r.status in ("geo", "low_score") else 0)
         # "frame not aligned on the mosaic (...)" contains "aligned on the mosaic (" too
-        aligned = 1 if str(r.extra.get("frame_align") or "").startswith("frame aligned") else 0
+        aligned = 1 if str(r.extra.get("frame_align") or "").startswith("frame aligned") and not too_far else 0
         score = float(r.score) if r.score is not None else -1.0
         centre, inside = 0.0, CanopyFinderDialog._crown_inside(r)
         tg = r.extra.get("frame")
@@ -3367,7 +3380,11 @@ class CanopyFinderDialog(QtWidgets.QDialog):
             centre = -float(np.hypot((c[0] - tg.raw_w / 2.0) / max(1.0, tg.raw_w),
                                      (c[1] - tg.raw_h / 2.0) / max(1.0, tg.raw_h)))
         view = r.extra.get("view_deg")
-        vertical = -float(round(view)) if view is not None else 0.0       # whole degrees: the score breaks ties
+        # in 5-degree steps, the score deciding inside one: in whole degrees a frame
+        # 0.3 deg more vertical beat one scoring 0.24 higher, often a frame of another
+        # flight in other light -- 10 of 21 FLIR Duo Pro R crowns on one date once the
+        # fine pass kept view_deg and the FLIR lean was read (2026-12-08)
+        vertical = -float(np.floor(view / FRAME_VIEW_STEP_DEG)) if view is not None else 0.0
         return (aligned, round(inside * 20.0) / 20.0, kind, vertical, round(score, 3), centre)
 
     @staticmethod
