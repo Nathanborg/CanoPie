@@ -280,7 +280,8 @@ FEATURE_MAP = {
     "test_example_project": (
         "The tutorial's example project",
         "examples/make_example_project.py writes the roots, images, crowns and training classes docs/tutorial.md "
-        "lists; the crowns are found at the documented offsets, and tree_3's NDVI drops on the last date"),
+        "lists; the crowns are found at the documented offsets, also with the Find canopy dialog's defaults, "
+        "except tree_3 on the last date (bare: a low score, moved by hand), when its NDVI drops"),
     "test_canopy_finder": (
         "Find canopy in other images (GeoTIFF)",
         "a crown goes through world coordinates (any CRS / resolution) and the .ax crop into other GeoTIFFs and the "

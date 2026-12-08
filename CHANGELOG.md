@@ -2,6 +2,19 @@
 
 All notable changes to CanoPie. Versions follow `pyproject.toml`.
 
+## Unreleased
+
+### Fixed
+- Tutorial, section 10 (Follow a crown through time): it now gives what 1.3.1's Find canopy
+  dialog gives on the example with its defaults. `tree_3`, bare on the last date, is no longer
+  found there (the halved registration grey; 1.3.0 found it at 0.56): it is listed as a low score,
+  and the tutorial moves it onto the bare crown by hand in the Canopy browser. The search starts
+  from the image's own shift, so the table's *Offset (m)* is measured from there, not from the
+  georeference; on the last date that shift is not measured and the crowns start from where the
+  other crowns were found. The default method is StackReg, not Exhaustive as the tutorial said,
+  and the *Between orthomosaics* option is described. A QC test runs the search with the
+  dialog's defaults.
+
 ## 1.3.1 - 2026-12-08
 
 ### Added

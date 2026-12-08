@@ -180,8 +180,8 @@ keep working). The CSV has one row per polygon, image and band (or index), with 
 group (*Object ID*), file, root, centroid, pixel count and statistics. On the example,
 with the NDVI formula, `tree_3`'s NDVI mean is **0.83** on the first two dates and
 **0.42** on the last one, when it has lost its leaves -- once the crown is on every
-date (section 10). **File > Extract all images EXIF** exports the metadata of every
-image.
+date (section 10, where you place it by hand on the last one). **File > Extract all
+images EXIF** exports the metadata of every image.
 
 ## 8. Machine learning
 
@@ -224,21 +224,40 @@ The five crowns were drawn on the first date only. To put them on the other two 
 2. Keep *Search in: Viewers of this root* (the two other dates are listed and ticked)
    and press **Find**.
 
-Each crown is registered on each date and saved there under the same name. The table
-shows the score and how far the crown was from where the georeference put it: about
-**3.1 m east, 1.7 m south** on 2024-05-12 and **2.4 m west, 2.2 m north** on 2024-08-20
--- exactly the errors the example was built with. Scores are about 0.94; `tree_3` on
-2024-08-20 scores lower (about 0.56): it has lost its leaves, yet it is found.
+Each crown is registered on each date and saved there under the same name. The example's
+later dates are off their georeference by **3.1 m east, 1.7 m south** (2024-05-12) and
+**2.4 m west, 2.2 m north** (2024-08-20), as flights are. Between two orthomosaics the
+search starts from the image's own shift, measured around each crown, and looks only
+within 5 m of it; the table's *Offset (m)* is how far the crown lies from that start.
+
+- **2024-05-12**: the shift is measured (3.5 m) and the five crowns are found within
+  0.2 m of it, scores about 0.97.
+- **2024-08-20**: the shift is not measured -- the two methods that measure it disagree
+  on this date -- so each crown starts from where the other crowns were found. `tree_1`
+  and `tree_2` are found there, scores about 0.97; `tree_4` and `tree_5` are found in
+  place, about 5 m from that start, with lower scores (0.3-0.5).
+- `tree_3` has lost its leaves on 2024-08-20 and is not found: its best match scores
+  under 0.1, about 9 m off. It is listed as *low score* (orange) and not saved. Press
+  **Canopy browser**, pick `tree_3` under *Crown*, drag its outline on the 2024-08-20
+  tile onto the bare crown and press **Save** on that tile.
+
+Untick *Between orthomosaics* (below) and press **Find** again to see the georeference
+errors themselves in *Offset (m)*: about 3.5 m on 2024-05-12 and 3.3 m on 2024-08-20.
 
 The finder dialog also sets:
 
 - **Search in**: *Viewers of this root*, *All roots of this project*, or *Other folders /
   projects* -- **Add folders…** (one or several; each folder is one flight or date) or
   **Add subfolders of…** a parent folder that holds one folder per flight.
-- **Method**: *Exhaustive (rotation + shift search)*, the default and the most robust;
-  *StackReg rigid (fast)*; or *Geo only (no registration)*, which just places the crown
-  by its coordinates. *Rotation step* and *Min score (NCC)* tune the search; results
-  below the score are kept but flagged.
+- **Method**: *StackReg rigid (fast)*, the default; *Exhaustive (rotation + shift
+  search)*, slower; or *Geo only (no registration)*, which just places the crown by its
+  coordinates. *Rotation step* and *Min score (NCC)* tune the search; results below the
+  score are kept but flagged (*low score*) and not saved until you save them.
+- **Between orthomosaics: search only within** 5 m *of the image's own shift* (on by
+  default): the shift described above, measured over a wide window by two methods that
+  must agree. Where it is measured, a match with a low score, or more than 3 m from where
+  the shift puts the crown, is not kept: the outline is placed by the shift alone (*geo
+  only*). Raw frames are not affected.
 - **Nearest raw frames**: for folders of raw frames, how many frames nearest the crown
   (by their GPS) are searched; **Parallel searches** runs several images at once.
 
