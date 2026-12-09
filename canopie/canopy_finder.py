@@ -133,6 +133,7 @@ DEFAULTS = {
     "dsm_angle_range": 3.0,          # +- deg when the frame's heading is measured (not its GPS track)
     "dsm_scale_range": 0.08,         # +- relative scale with a DSM camera
     "dsm_aligned_radius_m": 12.0,    # search radius once the whole frame is aligned on the mosaic
+    #                                  (at most dsm_aligned_max_move_m: see _dsm_search)
     # A frame aligned on the mosaic: True = its DSM projection is the outline
     # (the registered crown kept as the alternative); False = the registered
     # crown, as before. Off: the comparison that once favoured the projection
@@ -1181,8 +1182,14 @@ def build_canopy_mask(points, bbox):
 
 
 def to_reg_gray(img, band="all"):
-    """Registration grey of a uint8 (h, w, C) image: B + 2R - G for colour
-    (notebook default), the band itself for one band."""
+    """Registration grey of a uint8 (h, w, C) image: (B + 2R - G) / 2 for colour
+    (the notebook's wood index, halved so it fits 0-255), the band itself for
+    one band.
+
+    Not halved, B + 2R - G was cut at 255 on 15-66 % of the pixels around a
+    crown, depending on the orthomosaic (66 % on a bright one), which left
+    StackReg and the search a nearly white window. Halved, the crown matches
+    kept on that orthomosaic went from 14 to 54 of 93 (BCI, 2026-12-02)."""
     if img.ndim == 2:
         return img
     if isinstance(band, int) and 1 <= band <= img.shape[2]:
@@ -1192,7 +1199,32 @@ def to_reg_gray(img, band="all"):
     R = img[:, :, 0].astype(np.float32)
     Gc = img[:, :, 1].astype(np.float32)
     B = img[:, :, 2].astype(np.float32)
-    return np.clip(B + 2.0 * R - Gc, 0, 255).astype(np.uint8)
+    return np.clip((B + 2.0 * R - Gc) * 0.5, 0, 255).astype(np.uint8)
+
+
+def copies_green(arr, valid=None):
+    """True when the third band of an image is a copy of its second (an
+    orthomosaic written as R, G, G (+ thermal) for want of a blue band). Its
+    colour grey (to_reg_gray, B + 2R - G) is then 2R, against B + 2R - G on a
+    frame: such a source registers on green, the band both really have -- on
+    FLIR Duo Pro R pilot pairs, 37 of 40 crowns found against 35, median score
+    0.36 against 0.27 (2026-12-07)."""
+    a = np.asarray(arr)
+    if a.ndim != 3 or a.shape[2] < 3:
+        return False
+    m = np.ones(a.shape[:2], bool) if valid is None else np.asarray(valid, bool)
+    if m.sum() < 16:
+        return False
+    return bool(np.array_equal(a[:, :, 1][m], a[:, :, 2][m]))
+
+
+def _source_reg_cfg(src, cfg):
+    """cfg with the registration band the source forces (SourceContext.reg_band)
+    when the user kept the default colour grey."""
+    rb = getattr(src, "reg_band", None)
+    if rb and merged_cfg(cfg).get("reg_band", "all") == "all":
+        return dict(cfg or {}, reg_band=rb)
+    return cfg
 
 
 def hist_match_cdf(source, reference, src_valid=None, ref_valid=None):
@@ -1561,6 +1593,7 @@ class SourceContext:
     gsd: tuple                   # (m, m) per source pixel
     shape_type: str = "polygon"
     ax: dict = None              # the source's .ax (its frame is the post-.ax frame)
+    reg_band: object = None      # registration band forced by the source (copies_green), or None
 
 
 @dataclass
@@ -1646,7 +1679,8 @@ def prepare_source(fp, rec, ax, cfg=None, group=""):
                          crop_u8=to_uint8(arr, valid), crop_valid=valid,
                          cmask=cmask, bands=bands,
                          gsd=gsd_m(geo, cx, cy),
-                         shape_type=str(rec.get("type", "polygon") or "polygon"), ax=ax)
+                         shape_type=str(rec.get("type", "polygon") or "polygon"), ax=ax,
+                         reg_band=2 if len(bands) >= 3 and copies_green(arr, valid) else None)
 
 
 def source_factor(cfg, w, h):
@@ -1711,6 +1745,13 @@ def _dsm_search(cfg, AR, SR, Rsrc, gsd, raw_fps, aligned):
             SR = (lo, hi)
             out.append(f"scale ±{k * 100:g} %")
     r2 = float(cfg.get("dsm_aligned_radius_m", 12.0) or 0.0)
+    lim = float(cfg.get("dsm_aligned_max_move_m", 5.0) or 0.0)
+    if r2 > 0 and lim > 0:
+        # no further than a match can move and be kept (_aligned_projection):
+        # searched to 12 m, a neighbour 5-18 m away outscored the crown, was
+        # refused as "too far" and left the projection -- 33 of 315 crown x
+        # date answers over 15 FLIR Duo Pro R dates on one mosaic (2026-12-08)
+        r2 = min(r2, lim)
     if aligned and r2 > 0 and Rsrc > r2 / max(gsd, 1e-9):
         Rsrc = r2 / max(gsd, 1e-9)
         out.append(f"±{r2:g} m (frame aligned)")
@@ -1958,7 +1999,9 @@ def _find_in_target(src, target_fp, target_ax=None, cfg=None, cancel=None):
     # projection / georeference): offsets, anchoring and the best-frame choice
     # keep working on it
     fine.geo_pts = coarse.geo_pts
-    for k in ("dsm", "frame_align", "pair", "frame", "ax", "ortho_shift", "neighbours"):
+    # view_deg too: without it _frame_rank took the refined result for the most
+    # vertical view of all (its "vertical" term 0)
+    for k in ("dsm", "frame_align", "pair", "frame", "ax", "ortho_shift", "neighbours", "view_deg"):
         if k in coarse.extra:
             fine.extra[k] = coarse.extra[k]
     d = np.asarray(fine.raw_pts).mean(axis=0) - np.asarray(coarse.geo_pts).mean(axis=0)
@@ -1992,6 +2035,7 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
     nearest that resolution) and resampled into the work grid through the geo
     prior, so only a residual shift + rotation (+ scale, for EXIF frames) is
     left to the registration."""
+    cfg = _source_reg_cfg(src, cfg)
     t0 = time.perf_counter()
     cfg = merged_cfg(cfg)
     method = str(cfg.get("method", "exhaustive")).lower()

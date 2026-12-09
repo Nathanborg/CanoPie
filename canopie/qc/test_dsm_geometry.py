@@ -943,8 +943,14 @@ def test_a_dsm_camera_narrows_the_raw_frame_search(monkeypatch):
     R40 = 40.0 / gsd
     monkeypatch.setattr(DG, "heading_measured", lambda p: True)
     AR, SR, R, note = CF._dsm_search(cfg, 20.0, (0.7, 1.4), R40, gsd, ["f.jpg"], aligned=True)
-    assert AR == 3.0 and SR == (0.92, 1.08) and abs(R * gsd - 12.0) < 1e-9
-    assert "±3°" in note and "12 m" in note
+    # no further than a registration may move the crown and be kept
+    # (dsm_aligned_max_move_m): a neighbour 5-18 m away won and was refused
+    assert AR == 3.0 and SR == (0.92, 1.08) and abs(R * gsd - 5.0) < 1e-9
+    assert "±3°" in note and "±5 m" in note
+    # that limit off: dsm_aligned_radius_m alone
+    AR, SR, R, note = CF._dsm_search(dict(cfg, dsm_aligned_max_move_m=0), 20.0, (0.7, 1.4), R40, gsd, ["f.jpg"],
+                                     aligned=True)
+    assert abs(R * gsd - 12.0) < 1e-9 and "12 m" in note
     # not aligned: the radius stays (the GPS error is still in the prior)
     AR, SR, R, note = CF._dsm_search(cfg, 20.0, (0.7, 1.4), R40, gsd, ["f.jpg"], aligned=False)
     assert R == R40 and AR == 3.0
@@ -1152,6 +1158,62 @@ def test_the_best_frame_is_the_one_that_sees_the_crown_most_vertically(dsm_scene
     steep.extra["view_deg"], steep.score = 16.1, 0.26
     vertical.extra["view_deg"], vertical.score = 10.2, 0.11
     assert D._frame_rank(vertical) > D._frame_rank(steep)
+
+
+def test_views_within_one_5_degree_step_go_by_the_score(dsm_scene):
+    """The view angle ranks in FRAME_VIEW_STEP_DEG (5 deg) steps and the score
+    decides inside one: a FLIR Duo Pro R crown seen at 4.4 deg (score 0.43, a
+    frame of the afternoon flight, in other light) beat the same crown at 4.7 deg
+    (0.67) only by whole degrees. A step apart the more vertical view still wins,
+    whatever the scores (16.1 against 10.2 deg: the test above)."""
+    from ..canopy_finder_dialog import CanopyFinderDialog as D, FRAME_VIEW_STEP_DEG
+    assert FRAME_VIEW_STEP_DEG == 5.0
+    tg = CF.frame_for(dsm_scene.frame)
+    W, H = tg.raw_w, tg.raw_h
+    pts = np.array([[W / 2 - 60, H / 2 - 60], [W / 2 + 60, H / 2 - 60], [W / 2 + 60, H / 2 + 60],
+                    [W / 2 - 60, H / 2 + 60]], float)
+
+    def res(view, score):
+        r = CF.Result(target_fp=dsm_scene.frame, status="found", raw_pts=pts, score=score)
+        r.extra.update(frame=tg, frame_align="frame aligned on the mosaic (+0.4 m E, +0.2 m N; two methods "
+                                             "0.3 m apart, score 0.35)", dsm="DSM projection", view_deg=view)
+        return r
+    afternoon, morning = res(4.4, 0.43), res(4.7, 0.67)
+    assert D._frame_rank(afternoon)[3] == D._frame_rank(morning)[3] == 0.0       # one step
+    assert D._frame_rank(morning) > D._frame_rank(afternoon)
+    oblique = res(5.1, 0.90)                                                     # the next step
+    assert D._frame_rank(afternoon) > D._frame_rank(oblique)
+    assert D._frame_rank(res(None, 0.10))[3] == 0.0                              # no view: as before
+
+
+def test_a_projection_kept_because_the_registration_went_too_far_is_neither_aligned_nor_placed(dsm_scene):
+    """On an aligned frame a registration that moves the crown further than
+    dsm_aligned_max_move_m leaves the projection; in the best-frame order that
+    projection counts as neither aligned nor placed. Over 735 such refusals on 34
+    FLIR Duo Pro R flights the kept projection matched the mosaic once (NCC >= 0.3),
+    the refused registration in 34-46 %; ranked as aligned and placed it was
+    suggested over frames where the crown was found (one crown on 10 of 15 dates).
+    A projection kept because the registration could not match (a leafless crown)
+    still counts as aligned and placed."""
+    from ..canopy_finder_dialog import CanopyFinderDialog as D
+    tg = CF.frame_for(dsm_scene.frame)
+    W, H = tg.raw_w, tg.raw_h
+    pts = np.array([[W / 2 - 60, H / 2 - 60], [W / 2 + 60, H / 2 - 60], [W / 2 + 60, H / 2 + 60],
+                    [W / 2 - 60, H / 2 + 60]], float)
+    aligned = "frame aligned on the mosaic (+0.4 m E, +0.2 m N; two methods 0.3 m apart, score 0.35)"
+    unaligned = "frame not aligned on the mosaic (StackReg and the exhaustive search disagree by 9.0 m)"
+
+    def res(status, note, score, **extra):
+        r = CF.Result(target_fp=dsm_scene.frame, status=status, raw_pts=pts, score=score)
+        r.extra.update(frame=tg, frame_align=note, dsm="DSM projection", view_deg=3.0, **extra)
+        return r
+    far = res("geo", aligned, 0.42, aligned_projection=True, registration_too_far=True, dsm_kept=True)
+    found = res("found", unaligned, 0.36)
+    low = res("geo", aligned, 0.12, aligned_projection=True, dsm_kept=True)
+    assert D._frame_rank(far)[0] == 0 and D._frame_rank(far)[2] == 2         # a DSM projection, unaligned
+    assert D._frame_rank(found) > D._frame_rank(far)
+    assert D._frame_rank(low)[0] == 1 and D._frame_rank(low)[2] == 3          # could not match: as before
+    assert D._frame_rank(low) > D._frame_rank(found)
 
 
 def test_the_offset_between_two_mosaics_is_measured_where_a_frame_is(dsm_scene, tmp_path):
@@ -2129,3 +2191,80 @@ def test_a_result_that_replaces_another_takes_its_row(dsm_project, dsm_scene, qa
     dlg._on_result(r2, dict(t, fp=str(frame) + ".other", external=True, replaces=True))
     assert len(dlg.results) == 2 and dlg.table.rowCount() == 2
     assert dlg.results[1][2] == "external" and "replaces" not in dlg.results[1][1]
+
+
+# ---------------------------------------------------------------- FLIR Duo Pro R
+_FLIR_XMP = (b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+             b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"\n'
+             b'xmlns:Camera="http://pix4d.com/camera/1.0/"\nxmlns:FLIR="http://ns.flir.com/xmp/1.0/">\n'
+             b'<rdf:Description rdf:about="">\n<Camera:Yaw>17949/100</Camera:Yaw>\n'
+             b'<Camera:Pitch>-8411/100</Camera:Pitch>\n<Camera:Roll>-1768/100</Camera:Roll>\n')
+
+
+def test_a_flir_frame_leans_from_nadir_towards_its_yaw(tmp_path):
+    """FLIR Duo Pro R frames carry the Pix4D Camera: tags with -90 = nadir (not
+    the Phase One iXM's 0): no "tilted -84° from nadir", the heading stays the
+    flat model's, and the optical axis leans 90 + Pitch towards Camera:Yaw."""
+    p = tmp_path / "20230215_092738_128_8b.JPG"
+    p.write_bytes(b"\xff\xd8\xff\xe1" + b"\0" * 64 + _FLIR_XMP + b"\xff\xd9")
+    tilt, roll, yaw, src = DG.camera_attitude(str(p), {})
+    assert (tilt, roll, yaw, src) == (0.0, 0.0, None, "")
+    lean, az = DG.flir_lean(str(p))
+    assert abs(lean - 5.89) < 1e-9 and abs(az - 179.49) < 1e-9
+    # a Phase One frame (no FLIR namespace) keeps its reading
+    q = tmp_path / "P0001.IIQ.jpg"
+    q.write_bytes(_FLIR_XMP.replace(b'xmlns:FLIR="http://ns.flir.com/xmp/1.0/"', b""))
+    assert DG.camera_attitude(str(q), {})[3] == "Phase One IMU" and DG.flir_lean(str(q)) is None
+
+
+@pytest.mark.parametrize("lean,az,yaw", [(6, 0, 0), (6, 90, 0), (6, 200, 30), (20, 315, 100), (0.5, 10, 350)])
+def test_a_lean_becomes_the_tilt_and_roll_of_rotation(lean, az, yaw):
+    t, r = DG.lean_to_tilt_roll(lean, az, yaw)
+    z = DG.rotation(yaw, t, r)[2]                    # the optical axis, east / north / up
+    assert abs(math.degrees(math.acos(-z[2])) - lean) < 1e-9
+    assert abs((math.degrees(math.atan2(z[0], z[1])) - az + 180.0) % 360.0 - 180.0) < 1e-6
+
+
+def test_a_source_whose_third_band_copies_the_second_registers_on_green():
+    a = np.zeros((6, 6, 4), np.uint16)
+    a[..., 0] = 7
+    a[..., 1] = np.arange(36).reshape(6, 6)
+    a[..., 2] = a[..., 1]
+    assert CF.copies_green(a) and CF.copies_green(a[..., :3], np.ones((6, 6), bool))
+    assert not CF.copies_green(a[..., :2])
+    b = a.copy()
+    b[0, 0, 2] += 1
+    assert not CF.copies_green(b)
+    assert CF.copies_green(b, ~np.eye(6, dtype=bool))         # only valid pixels count
+    src = CF.SourceContext(fp="o.tif", group="g", geo=None, raw_pts=None, bbox=None, crop_u8=None,
+                           crop_valid=None, cmask=None, bands=[0, 1, 2], gsd=(0.1, 0.1), reg_band=2)
+    assert CF._source_reg_cfg(src, {})["reg_band"] == 2
+    assert CF._source_reg_cfg(src, {"reg_band": 1})["reg_band"] == 1      # the user's choice stays
+
+
+def test_a_flight_without_a_sensor_size_pools_its_focal_length(monkeypatch):
+    """The focal length of a camera with no usable sensor size is the median over
+    its flight of (GPS altitude - DSM) / measured ground size, not each frame's
+    own (one DSM point, +-3 frames of lagging GPS)."""
+    from .. import canopy_finder_meta as M
+    frames = [f"F:/fl/{i:03d}_8b.JPG" for i in range(12)]
+    gsd = {f: 0.02 * (1.0 + 0.1 * ((i % 3) - 1)) for i, f in enumerate(frames)}   # +-10 % noise
+    monkeypatch.setattr(M, "collection_members", lambda p: list(frames))
+    monkeypatch.setattr(M, "collection_key", lambda p: "fl|test")
+    monkeypatch.setattr(M, "get_calibration",
+                        lambda k: next(({"gsd_m": g} for f, g in gsd.items() if k.endswith(os.path.normcase(
+                            os.path.abspath(f)))), None))
+    monkeypatch.setattr(M, "get_meta", lambda p, full=True: {"lat": 9.0, "lon": -79.0, "alt_abs": 180.0})
+
+    class _Dsm:
+        path, offset = "dsm.tif", 0.0
+
+        def range_around(self, lat, lon, r):
+            return 75.0, 100.0, 125.0
+    DG._FF_CACHE.clear()
+    f, n = DG.flight_focal(frames[0], _Dsm(), 0.0)
+    assert n == 12 and abs(f - 80.0 / 0.02) < 1e-6
+    DG._FF_CACHE.clear()
+    monkeypatch.setattr(M, "collection_members", lambda p: list(frames[:DG.FLIGHT_FOCAL_MIN_FRAMES - 1]))
+    assert DG.flight_focal(frames[0], _Dsm(), 0.0) is None
+    DG._FF_CACHE.clear()
