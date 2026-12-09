@@ -539,7 +539,8 @@ def test_the_first_image_of_a_tree_is_always_the_reference(synthetic_project, tm
     later_fp = pt.multispectral_image_data_groups[roots[-1]][0]
     g = next(grp for grp, fm in pt.all_polygons.items() if first_fp in fm
              and (fm[first_fp].get("type") == "polygon") and len(fm[first_fp].get("points") or []) >= 3)
-    pt.all_polygons[g][later_fp] = dict(pt.all_polygons[g][first_fp])
+    # the crown on a later root exists only for this test: the project is shared
+    monkeypatch.setitem(pt.all_polygons[g], later_fp, dict(pt.all_polygons[g][first_fp]))
     dlg = CAD.CrownAnnotateDialog(pt)
     try:
         dlg.root_combo.setCurrentIndex(dlg.root_combo.findData(str(roots[-1])))

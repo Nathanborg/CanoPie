@@ -420,12 +420,23 @@ def test_import_bulk_writes_off_the_gui_thread_and_installs_lazy_records(two_vie
 def test_selecting_many_crowns_notifies_once(two_viewers, qapp):
     pt, va, vb, fa, fb, groups, stray = two_viewers
     calls = []
-    va._scene.selectionChanged.connect(lambda: calls.append(1))
-    items = [it for it in va.get_all_polygons() if getattr(it, "name", "").startswith(PREFIX)]
-    with va.bulk_selection():
-        for it in items:
-            va.select_polygon_item(it, True)
-    assert len(calls) == 1 and all(it.isSelected() for it in items)
+
+    def changed():
+        calls.append(1)
+
+    # disconnected before the test ends: left on the scene, the slot ran when the
+    # viewer was deleted in a later test, from inside the scene's own destructor
+    # (its selected crowns going), and the process died (exit 139 in the a-o part
+    # on CI since 2026-11-13)
+    va._scene.selectionChanged.connect(changed)
+    try:
+        items = [it for it in va.get_all_polygons() if getattr(it, "name", "").startswith(PREFIX)]
+        with va.bulk_selection():
+            for it in items:
+                va.select_polygon_item(it, True)
+        assert len(calls) == 1 and all(it.isSelected() for it in items)
+    finally:
+        va._scene.selectionChanged.disconnect(changed)
 
 
 def test_index_buckets_are_sets_too(synthetic_project):
