@@ -1,6 +1,7 @@
 # Push a tag v* -> build the standalone Windows app with Nuitka -> publish the
-# GitHub release WITH the zip attached. The release is created only after the
-# build, so Zenodo (which archives a release when it is published) gets the app.
+# GitHub release WITH the zip attached. Zenodo archives only the source code of a
+# release, not the attached zip.
+# If the release already exists, the zip is added to it; a zip already there is kept.
 # Run it by hand (workflow_dispatch) to get the zip as a workflow artifact only.
 name: release
 
@@ -55,4 +56,17 @@ jobs:
           ver="${tag#v}"
           # this version's section of CHANGELOG.md as the release notes
           awk -v v="$ver" '$0 ~ "^## "v" " {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
-          gh release create "$tag" build/CanoPie-*-windows.zip --title "CanoPie $ver" --notes-file notes.md
+          zips=(build/CanoPie-*-windows.zip)
+          zip="${zips[0]}"
+          name="$(basename "$zip")"
+          if assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"; then
+            # the release was made by hand during the build: keep its title and notes
+            if grep -qxF -- "$name" <<< "$assets"; then
+              echo "::notice::$tag already has $name; it was left as it is"
+            else
+              gh release upload "$tag" "$zip"
+              echo "::notice::$tag already existed; $name was added to it"
+            fi
+          else
+            gh release create "$tag" "$zip" --title "CanoPie $ver" --notes-file notes.md
+          fi
