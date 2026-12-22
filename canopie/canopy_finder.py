@@ -246,19 +246,29 @@ def _mtime(path):
         return 0.0
 
 
+class _NotRead(Exception):
+    """A remote header gave no georeference (perhaps only the network): raised
+    so that the answer is not kept."""
+
+
 @functools.lru_cache(maxsize=512)
 def _georef_cached(path, _mtime_key):
     from .shapefile_io import get_geotiff_transform, epsg_from_geotiff, _raw_image_dims
     if not str(path).lower().endswith((".tif", ".tiff", ".cogref")):
         return None
     tr, wkt = get_geotiff_transform(path)
+    remote = str(path).lower().endswith(".cogref")
     if not tr or not (tr[1] * tr[5] - tr[2] * tr[4]):
+        if remote:
+            raise _NotRead(path)
         return None
     try:
         h, w = _raw_image_dims(path)
     except Exception:
         h = w = None
     if not (h and w):
+        if remote:
+            raise _NotRead(path)
         return None
     return GeoRef(path=path, transform=tuple(float(v) for v in tr), epsg=epsg_from_geotiff(path),
                   crs_wkt=wkt, raw_w=int(w), raw_h=int(h))
@@ -266,7 +276,10 @@ def _georef_cached(path, _mtime_key):
 
 def georef(path):
     """GeoRef of a GeoTIFF, or None (not a TIFF / no ModelTiepoint+PixelScale)."""
-    return _georef_cached(str(path), _mtime(path))
+    try:
+        return _georef_cached(str(path), _mtime(path))
+    except _NotRead:
+        return None
 
 
 class NotLocated(ValueError):

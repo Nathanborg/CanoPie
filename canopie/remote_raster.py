@@ -99,11 +99,22 @@ MAX_SPAN = 16 * 1024 * 1024
 #: Concurrent HTTP requests for read_ranges, across all remote files.
 HTTP_WORKERS = 16
 CONNECT_TIMEOUT = 10
-READ_TIMEOUT = 60
+READ_TIMEOUT = 30
+#: A request that failed within this many seconds is tried again (a dropped
+#: keep-alive connection, a refused one); one that took longer is not, unless
+#: the server answered something else meanwhile.
+QUICK_FAILURE_S = 2.0
+HTTP_TRIES = 3
+#: After a server could not be reached, reads from it fail at once for this long.
+OUTAGE_S = 30.0
 
 
 class RemoteError(IOError):
     """A remote read failed. The message never contains an API key."""
+
+
+class HostUnreachable(RemoteError):
+    """The server did not answer a moment ago: this read was not attempted."""
 
 
 class _Expired(RemoteError):
@@ -295,8 +306,8 @@ def _onedrive_candidates(url, kind, headers):
         # an older-style link resolves to onedrive.live.com/redir?...; its
         # /download twin serves the file
         try:
-            r = _session().get(url, headers=dict(headers or {}), stream=True,
-                               timeout=(CONNECT_TIMEOUT, READ_TIMEOUT), allow_redirects=True)
+            r = http_get(url, headers=dict(headers or {}), stream=True,
+                         timeout=(CONNECT_TIMEOUT, READ_TIMEOUT), allow_redirects=True)
             final = r.url
             r.close()
             if "/redir" in final:
@@ -316,8 +327,8 @@ def resolve_onedrive(url, kind, headers=None):
         try:
             hdrs = dict(headers or {})
             hdrs["Range"] = "bytes=0-0"
-            r = _session().get(cand, headers=hdrs, stream=True,
-                               timeout=(CONNECT_TIMEOUT, READ_TIMEOUT), allow_redirects=True)
+            r = http_get(cand, headers=hdrs, stream=True,
+                         timeout=(CONNECT_TIMEOUT, READ_TIMEOUT), allow_redirects=True)
             ctype = (r.headers.get("Content-Type") or "").lower()
             ok = r.status_code == 206 and "text/html" not in ctype
             final = r.url
@@ -452,7 +463,9 @@ def _session():
                 except ImportError as exc:      # pragma: no cover - requests ships with folium
                     raise RemoteError("remote images need the 'requests' package: {}".format(exc))
                 s = requests.Session()
-                retry = Retry(total=3, connect=3, read=2, backoff_factor=0.4,
+                # connection failures are http_get's: retried here, a failed name
+                # lookup (~12 s on Windows) was paid four times by every tile
+                retry = Retry(total=3, connect=0, read=0, backoff_factor=0.4,
                               status_forcelist=(429, 500, 502, 503, 504),
                               allowed_methods=frozenset(["GET", "HEAD"]),
                               raise_on_status=False)
@@ -464,6 +477,73 @@ def _session():
                 s.headers["Accept-Encoding"] = "identity"    # byte offsets must be raw bytes
                 _SESSION = s
     return _SESSION
+
+
+_HOSTS_LOCK = threading.Lock()
+_LAST_ANSWER = {}               # host -> when it last answered (time.monotonic)
+_OUTAGES = {}                   # host -> (no attempt before, why)
+
+
+def failure_reason(exc):
+    """A few words on a failed request, for a message (no URL in it)."""
+    if isinstance(exc, RemoteError):
+        return redact(exc)
+    text = str(exc)
+    if "getaddrinfo" in text or "resolve" in text.lower():
+        return "the server's name could not be looked up; check the internet connection"
+    if "timed out" in text.lower() or "timeout" in type(exc).__name__.lower():
+        return "the server did not answer in time"
+    return "the connection failed ({})".format(type(exc).__name__)
+
+
+def _note_failure(host, since, exc):
+    """A request to ``host`` started at ``since`` failed. Unless the host
+    answered another one meanwhile, it is taken to be unreachable for OUTAGE_S.
+    Returns True when it is."""
+    with _HOSTS_LOCK:
+        if _LAST_ANSWER.get(host, float("-inf")) >= since:
+            return False
+        _OUTAGES[host] = (time.monotonic() + OUTAGE_S, failure_reason(exc))
+        return True
+
+
+def forget_outages():
+    """Try unreachable servers again now (the user asked for it)."""
+    with _HOSTS_LOCK:
+        _OUTAGES.clear()
+
+
+def http_get(url, **kwargs):
+    """``GET`` on the shared session, failing fast when the network is down.
+
+    Every remote read goes through here. A request that fails quickly is tried
+    again; one that fails slowly marks its server unreachable, and the requests
+    queued behind it (the other tiles of the window) then fail at once
+    (:class:`HostUnreachable`) instead of each waiting for its own timeout: 49
+    tiles without a network took 196 s, 16 at a time."""
+    from requests import RequestException
+    host = urlsplit(url).netloc.lower()
+    for attempt in range(HTTP_TRIES):
+        with _HOSTS_LOCK:
+            until, why = _OUTAGES.get(host, (0.0, ""))
+        if time.monotonic() < until:
+            raise HostUnreachable("{} cannot be reached: {}".format(host, why))
+        t0 = time.monotonic()
+        try:
+            resp = _session().get(url, **kwargs)
+        except RequestException as exc:
+            slow = time.monotonic() - t0 > QUICK_FAILURE_S
+            with _HOSTS_LOCK:
+                answering = _LAST_ANSWER.get(host, float("-inf")) >= t0
+            if attempt < HTTP_TRIES - 1 and (not slow or (answering and attempt == 0)):
+                time.sleep(0.3 * 2 ** attempt)
+                continue
+            _note_failure(host, t0, exc)
+            raise
+        with _HOSTS_LOCK:
+            _LAST_ANSWER[host] = time.monotonic()
+            _OUTAGES.pop(host, None)
+        return resp
 
 
 def _io_pool():
@@ -530,8 +610,11 @@ class _RangeSource:
         hdrs["Range"] = "bytes={}-{}".format(int(start), int(end))
         t0 = time.perf_counter()
         try:
-            resp = _session().get(self.url, headers=hdrs, stream=True,
-                                  timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
+            resp = http_get(self.url, headers=hdrs, stream=True,
+                            timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
+            t_body = time.monotonic()
+        except RemoteError as exc:
+            raise RemoteError("{}: {}".format(self.label, exc)) from None
         except Exception as exc:
             raise RemoteError("{}: request failed: {}: {}".format(
                 self.label, type(exc).__name__, redact(exc))) from None
@@ -599,6 +682,7 @@ class _RangeSource:
         except RemoteError:
             raise
         except Exception as exc:
+            _note_failure(urlsplit(self.url).netloc.lower(), t_body, exc)
             raise RemoteError("{}: read failed: {}: {}".format(
                 self.label, type(exc).__name__, redact(exc))) from None
         finally:
@@ -998,7 +1082,7 @@ def gdrive_metadata(file_id, api_key=None, headers=None):
     if api_key:
         params["key"] = api_key
     try:
-        resp = _session().get("{}/{}".format(GDRIVE_API, file_id), params=params,
+        resp = http_get("{}/{}".format(GDRIVE_API, file_id), params=params,
                               headers=dict(headers or {}),
                               timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
     except Exception as exc:

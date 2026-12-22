@@ -6,6 +6,10 @@ in (best score first) -- in pages of cols x rows with a bar to move through
 them, so 100 images across roots / projects stay cheap: only the visible page
 is read, and each tile holds a small window, never the whole image.
 
+The pictures are read in threads, never in the interface's: the page opens at
+once with the outlines, and each picture appears when its read ends. One that
+cannot be read says why in its tile, with a Retry button.
+
 The outline in a tile IS the record: dragging a vertex (Edit outlines on)
 updates the stored polygon of that image (current project only) and its grid
 viewer; for a result not saved yet it updates what Save will write. "Sync
@@ -17,15 +21,19 @@ the image file and its .ax are untouched. The scene stays in the image's own
 (post-.ax) pixels, so a crown dragged or reshaped in a rotated tile moves in
 those pixels and the record lands where it was put on the image.
 """
+import html
 import logging
 import math
 import os
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import canopy_finder as CF
 from . import canopy_finder_dialog as D
+from . import remote_raster
 
 
 def _qpixmap(u8):
@@ -97,7 +105,9 @@ class CanopyTile(QtWidgets.QGraphicsView):
         self._syncing = False
         self._handles = []
         self.poly_item = None
+        self.pix_item = None
         self._fitted = False
+        self._auto_view = True      # still as fit() left it: a resized tile is fitted again
 
     # ---- rotation of the view (the image is not touched) ----
     def view_scale(self):
@@ -111,6 +121,7 @@ class CanopyTile(QtWidgets.QGraphicsView):
     def set_view_rotation(self, deg):
         """Turn the view to `deg` (clockwise on screen) about the view centre."""
         deg = float(deg) % 360.0
+        self._auto_view = False
         c = self.mapToScene(self.viewport().rect().center())
         s = self.view_scale()
         self.setTransform(QtGui.QTransform().rotate(deg).scale(s, s))
@@ -123,18 +134,38 @@ class CanopyTile(QtWidgets.QGraphicsView):
 
     # entry: fp, x0, y0, pixmap, pts (N,2 raw), gsd
     def load(self, pixmap, scale=(1.0, 1.0), offset=(0.0, 0.0)):
+        """The outline and its picture (see set_picture)."""
+        self.show_outline()
+        self.set_picture(pixmap, scale, offset)
+
+    def set_picture(self, pixmap, scale=(1.0, 1.0), offset=(0.0, 0.0)):
         """pixmap: the window around the crown, possibly reduced -- `scale` raw px
         per pixmap px, its top-left `offset` raw px from (x0, y0). The scene stays
-        in raw pixels (outline, handles, edits), the picture is just stretched."""
+        in raw pixels (outline, handles, edits), the picture is just stretched.
+        It replaces the one shown; the outline and the view stay as they are."""
         sc = self.scene()
-        sc.clear()
-        self._handles = []
-        item = sc.addPixmap(pixmap)
+        if self.pix_item is not None:
+            sc.removeItem(self.pix_item)
+        item = self.pix_item = sc.addPixmap(pixmap)
         fx, fy = float(scale[0]), float(scale[1])
         item.setTransform(QtGui.QTransform.fromScale(fx, fy))
         item.setPos(float(offset[0]), float(offset[1]))
         item.setTransformationMode(QtCore.Qt.SmoothTransformation)
+        c = self.mapToScene(self.viewport().rect().center())
         sc.setSceneRect(QtCore.QRectF(float(offset[0]), float(offset[1]), pixmap.width() * fx, pixmap.height() * fy))
+        if not self._auto_view:
+            self.centerOn(c)
+
+    def show_outline(self):
+        """The crown in its (still empty) window: it can be seen, moved and
+        zoomed before its picture has arrived."""
+        sc = self.scene()
+        sc.clear()
+        self._handles = []
+        self.pix_item = None
+        e = self.entry
+        if "x1" in e:
+            sc.setSceneRect(QtCore.QRectF(0.0, 0.0, float(e["x1"] - e["x0"]), float(e["y1"] - e["y0"])))
         pen = QtGui.QPen(QtGui.QColor("#00e5ff" if self.entry.get("kind") == "source" else "#76ff03"), 0)
         pen.setCosmetic(True); pen.setWidthF(2.0)
         self.poly_item = _Outline(self, self._local_poly(), pen)
@@ -158,7 +189,12 @@ class CanopyTile(QtWidgets.QGraphicsView):
         r = self.poly_item.boundingRect()
         pad = max(r.width(), r.height()) * 0.6 + 10
         self.fitInView(r.adjusted(-pad, -pad, pad, pad), QtCore.Qt.KeepAspectRatio)
-        self._fitted = True
+        self._fitted = self._auto_view = True
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self._fitted and self._auto_view:
+            self.fit()
 
     def set_editable(self, on):
         sc = self.scene()
@@ -195,12 +231,14 @@ class CanopyTile(QtWidgets.QGraphicsView):
         if ev.modifiers() & QtCore.Qt.ControlModifier:
             self.rotate_by(5.0 if ev.angleDelta().y() > 0 else -5.0)
             return
+        self._auto_view = False
         f = 1.25 if ev.angleDelta().y() > 0 else 0.8
         self.scale(f, f)
         self.view_changed.emit(self)
 
     def mouseReleaseEvent(self, ev):
         super().mouseReleaseEvent(ev)
+        self._auto_view = False
         self.view_changed.emit(self)
 
     def mouseDoubleClickEvent(self, ev):
@@ -220,6 +258,7 @@ class CanopyTile(QtWidgets.QGraphicsView):
         s = g / max(1e-9, mpp)
         cur = self.view_scale()
         self._syncing = True
+        self._auto_view = False
         try:
             self.scale(s / cur, s / cur)
             cx, cy = self._local_pts().mean(axis=0)
@@ -229,6 +268,9 @@ class CanopyTile(QtWidgets.QGraphicsView):
 
 
 class CanopyBrowser(QtWidgets.QWidget):
+    #: (key, picture or None, error or None), from a reading thread
+    _read_done = QtCore.pyqtSignal(object, object, object)
+
     def __init__(self, finder_dialog):
         super().__init__(finder_dialog, QtCore.Qt.Window)
         self.dlg = finder_dialog
@@ -240,7 +282,10 @@ class CanopyBrowser(QtWidgets.QWidget):
         self.entries = []
         self.visible = []
         self.page = 0
-        self._pix_cache = {}
+        self._pix_cache = OrderedDict()  # key -> (pixmap, scale, offset), least recently shown first
+        self._reads = {}                 # key -> Future of a read queued or running
+        self._pool = ThreadPoolExecutor(max_workers=self.READERS, thread_name_prefix="canopy-browser")
+        self._read_done.connect(self._on_read_done)
         self.tiles = []
         self._build_ui()
 
@@ -398,25 +443,128 @@ class CanopyBrowser(QtWidgets.QWidget):
     #: 13,468 x 9,564 JPEG decoded (~390 MB) for every tile shown
     TILE_MAX_PX = 900
 
-    def _pixmap_for(self, e):
-        """(pixmap, (raw px per pixmap px x, y), offset of its corner from (x0, y0))."""
-        key = (D._norm(e["fp"]), e["x0"], e["y0"], e["x1"], e["y1"])
-        hit = self._pix_cache.get(key)
-        if hit is None:
-            span = max(e["x1"] - e["x0"], e["y1"] - e["y0"])
-            factor = max(1.0, span / float(self.TILE_MAX_PX))
-            # the post-.ax frame: oriented, cropped and stretched-from like the viewer;
-            # reduced (a COG overview, a JPEG decoded at 1/2-1/8) when it is large
-            arr, v, f, o = self.dlg.frames.read(e["fp"], e.get("ax") or {}, e["x0"], e["y0"], e["x1"], e["y1"],
-                                                self.ctx.bands, factor=factor if factor > 1.5 else 1.0)
-            pm = _qpixmap(CF.to_uint8(arr, v))
-            fx, fy = (f if f else (1.0, 1.0))
-            ox, oy = (o if o else (e["x0"], e["y0"]))
-            hit = (pm, (float(fx), float(fy)), (float(ox) - e["x0"], float(oy) - e["y0"]))
-            if len(self._pix_cache) > 60:
-                self._pix_cache.clear()
+    #: a remote picture is shown first from the overview that is at least this
+    #: many px across, then at TILE_MAX_PX: a 1,700 px window is 49 map tiles
+    #: at full resolution and 16 one level up
+    REMOTE_FIRST_PX = 600
+    #: windows read at a time (each remote one already fetches its tiles in parallel)
+    READERS = 3
+    #: pictures kept
+    PICTURES_KEPT = 120
+
+    def _picture_key(self, e, fine=False):
+        return (D._norm(e["fp"]), e["x0"], e["y0"], e["x1"], e["y1"],
+                tuple(self.ctx.bands) if self.ctx.bands is not None else None, bool(fine))
+
+    def _factors(self, e):
+        """Raw px per picture px asked for: (first picture, final picture)."""
+        span = max(e["x1"] - e["x0"], e["y1"] - e["y0"])
+        final = span / float(self.TILE_MAX_PX)
+        final = final if final > 1.5 else 1.0
+        if remote_raster.is_cogref(e["fp"]):
+            return max(final, span / float(self.REMOTE_FIRST_PX)), final
+        return final, final
+
+    def _shown_picture(self, e):
+        """The best picture already read for this entry, or None."""
+        for fine in (True, False):
+            key = self._picture_key(e, fine)
+            hit = self._pix_cache.get(key)
+            if hit is not None:
+                self._pix_cache.move_to_end(key)
+                return hit
+        return None
+
+    def _request(self, e, fine=False):
+        """Queue the read of this entry's picture, unless it is already."""
+        key = self._picture_key(e, fine)
+        if key in self._reads:
+            return
+        frames, bands = self.dlg.frames, self.ctx.bands
+        fp, ax = e["fp"], e.get("ax") or {}
+        x0, y0, x1, y1 = e["x0"], e["y0"], e["x1"], e["y1"]
+        factor = self._factors(e)[1 if fine else 0]
+        done = self._read_done
+
+        def read():
+            pic = err = None
+            try:
+                # the post-.ax frame: oriented, cropped and stretched-from like the viewer;
+                # reduced (a COG overview, a JPEG decoded at 1/2-1/8) when it is large
+                arr, v, f, o = frames.read(fp, ax, x0, y0, x1, y1, bands, factor=factor)
+                fx, fy = f if f else (1.0, 1.0)
+                ox, oy = o if o else (x0, y0)
+                pic = (CF.to_uint8(arr, v), (float(fx), float(fy)), (float(ox) - x0, float(oy) - y0))
+            except Exception as ex:
+                if isinstance(ex, remote_raster.RemoteError):
+                    logging.warning("[canopy_browser] %s: %s", fp, ex)
+                else:
+                    logging.exception("[canopy_browser] %s", fp)
+                err = str(ex) or ex.__class__.__name__
+            try:
+                done.emit(key, pic, err)
+            except RuntimeError:                      # the window was deleted meanwhile
+                pass
+
+        self._reads[key] = self._pool.submit(read)
+
+    def _request_finer(self, e, hit):
+        """Queue the final picture of a remote image when `hit` is its first one."""
+        if remote_raster.is_cogref(e["fp"]) and hit[1][0] > self._factors(e)[1] * 1.01:
+            self._request(e, fine=True)
+
+    def _drop_queued_reads(self, keep=()):
+        """Forget the reads not started yet, except those for `keep` (keys)."""
+        for key, fut in list(self._reads.items()):
+            if key not in keep and fut.cancel():
+                del self._reads[key]
+
+    def _on_read_done(self, key, pic, err):
+        self._reads.pop(key, None)
+        fine = key[-1]
+        if pic is not None:
+            hit = (_qpixmap(pic[0]), pic[1], pic[2])
             self._pix_cache[key] = hit
-        return hit
+            while len(self._pix_cache) > self.PICTURES_KEPT:
+                self._pix_cache.popitem(last=False)
+        for tile, _w in self.tiles:
+            e = tile.entry
+            if self._picture_key(e, fine) != key:
+                continue
+            if pic is not None:
+                tile.set_picture(*hit)
+                self._set_state(tile)
+                self._request_finer(e, hit)
+            elif not fine:                            # a finer one that fails leaves the first
+                self._set_state(tile, err)
+
+    def _set_state(self, tile, error=None, loading=False):
+        """What the tile's header says about its picture."""
+        text = self._head_text(tile.entry)
+        if loading:
+            text += " · <span style='color:#757575'>loading…</span>"
+        tile.head.setText(text)
+        tile.note.setText(f"<span style='color:#c62828'>Not loaded. {html.escape(error or '')}</span>")
+        tile.note.setVisible(bool(error))
+        tile.retry_btn.setVisible(bool(error))
+
+    def _retry(self):
+        """Read every picture of the page that is missing again, now."""
+        remote_raster.forget_outages()
+        for tile, _w in self.tiles:
+            if self._shown_picture(tile.entry) is None:
+                self._set_state(tile, loading=True)
+                self._request(tile.entry)
+
+    def hideEvent(self, ev):
+        self._drop_queued_reads()
+        super().hideEvent(ev)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        for tile, _w in self.tiles:                   # reads dropped when it was hidden
+            if self._shown_picture(tile.entry) is None and not tile.retry_btn.isVisibleTo(self):
+                self._request(tile.entry)
 
     def _build_page(self):
         for t, w in self.tiles:
@@ -425,61 +573,71 @@ class CanopyBrowser(QtWidgets.QWidget):
         self.tiles = []
         cols = self.cols.value()
         start = self.page * self.per_page()
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
-        try:
-            for k, e in enumerate(self.visible[start:start + self.per_page()]):
-                box = QtWidgets.QFrame()
-                box.setFrameShape(QtWidgets.QFrame.StyledPanel)
-                v = QtWidgets.QVBoxLayout(box)
-                v.setContentsMargins(3, 3, 3, 3)
-                v.setSpacing(2)
-                head = QtWidgets.QLabel(self._head_text(e))
-                head.setToolTip(e["fp"])
-                v.addWidget(head)
-                tile = CanopyTile(e)
-                try:
-                    pm, sc_, off = self._pixmap_for(e)
-                    tile.load(pm, sc_, off)
-                except Exception as ex:
-                    logging.exception("[canopy_browser] %s", e["fp"])
-                    head.setText(head.text() + f"  <span style='color:#c62828'>read failed: {ex}</span>")
-                tile.view_changed.connect(self._on_view_changed)
-                tile.edited.connect(self._on_edited)
-                v.addWidget(tile, 1)
-                btns = QtWidgets.QHBoxLayout()
-                b_save = QtWidgets.QPushButton("Save")
-                b_rej = QtWidgets.QPushButton("Reject")
-                b_grid = QtWidgets.QPushButton("Show in grid")
-                b_use = QtWidgets.QPushButton("Use this frame")
-                b_use.setToolTip("Keep this frame as the crown's best among its nearest frames (saved when "
-                                 "results are saved automatically); the other frames are set aside")
-                b_use.setVisible(e["kind"] == "target" and bool(e.get("rank")))
-                b_use.clicked.connect(lambda _c=False, e=e: self._use_frame(e))
-                st = self._saved_state(e)
-                b_save.setEnabled(e["kind"] == "target" and not e["external"]
-                                  and st not in ("saved", "replaced", "browser"))
-                b_save.setVisible(self.allows_save)
-                b_rej.setEnabled(e["kind"] == "target")
-                b_grid.setEnabled(not e["external"])
-                b_save.clicked.connect(lambda _c=False, e=e: self._save(e))
-                b_rej.clicked.connect(lambda _c=False, e=e: self._reject(e))
-                b_grid.clicked.connect(lambda _c=False, e=e: self._show_in_grid(e))
-                b_rl = QtWidgets.QPushButton("⟲")
-                b_rr = QtWidgets.QPushButton("⟳")
-                for b, d, tip in ((b_rl, -90.0, "anticlockwise"), (b_rr, 90.0, "clockwise")):
-                    b.setFixedWidth(30)
-                    b.setToolTip(f"Rotate this view 90° {tip} (Ctrl + wheel: 5°). The image file is not "
-                                 f"changed; a crown moved here lands where you put it on the image.")
-                    b.clicked.connect(lambda _c=False, t=tile, d=d: t.rotate_by(d))
-                for b in (b_use, b_save, b_rej, b_grid, b_rl, b_rr):
-                    btns.addWidget(b)
-                v.addLayout(btns)
-                self.grid.addWidget(box, k // cols, k % cols)
-                self.tiles.append((tile, box))
-                if self.edit.isChecked():
-                    tile.set_editable(True)
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+        shown = self.visible[start:start + self.per_page()]
+        # the page left behind must not be read before this one
+        self._drop_queued_reads(keep={self._picture_key(e, fine) for e in shown for fine in (False, True)})
+        for k, e in enumerate(shown):
+            box = QtWidgets.QFrame()
+            box.setFrameShape(QtWidgets.QFrame.StyledPanel)
+            v = QtWidgets.QVBoxLayout(box)
+            v.setContentsMargins(3, 3, 3, 3)
+            v.setSpacing(2)
+            tile = CanopyTile(e)
+            tile.head = QtWidgets.QLabel()
+            tile.head.setToolTip(e["fp"])
+            tile.note = QtWidgets.QLabel()
+            tile.note.setWordWrap(True)
+            tile.retry_btn = QtWidgets.QPushButton("Retry")
+            tile.retry_btn.setToolTip("Read the pictures of this page that did not load again")
+            tile.retry_btn.clicked.connect(lambda _c=False: self._retry())
+            top = QtWidgets.QHBoxLayout()
+            top.addWidget(tile.note, 1); top.addWidget(tile.retry_btn)
+            v.addWidget(tile.head)
+            v.addLayout(top)
+            pic = self._shown_picture(e)
+            tile.show_outline()
+            if pic is not None:
+                tile.set_picture(*pic)
+            self._set_state(tile, loading=pic is None)
+            if pic is None:
+                self._request(e)
+            else:
+                self._request_finer(e, pic)
+            tile.view_changed.connect(self._on_view_changed)
+            tile.edited.connect(self._on_edited)
+            v.addWidget(tile, 1)
+            btns = QtWidgets.QHBoxLayout()
+            b_save = QtWidgets.QPushButton("Save")
+            b_rej = QtWidgets.QPushButton("Reject")
+            b_grid = QtWidgets.QPushButton("Show in grid")
+            b_use = QtWidgets.QPushButton("Use this frame")
+            b_use.setToolTip("Keep this frame as the crown's best among its nearest frames (saved when "
+                             "results are saved automatically); the other frames are set aside")
+            b_use.setVisible(e["kind"] == "target" and bool(e.get("rank")))
+            b_use.clicked.connect(lambda _c=False, e=e: self._use_frame(e))
+            st = self._saved_state(e)
+            b_save.setEnabled(e["kind"] == "target" and not e["external"]
+                              and st not in ("saved", "replaced", "browser"))
+            b_save.setVisible(self.allows_save)
+            b_rej.setEnabled(e["kind"] == "target")
+            b_grid.setEnabled(not e["external"])
+            b_save.clicked.connect(lambda _c=False, e=e: self._save(e))
+            b_rej.clicked.connect(lambda _c=False, e=e: self._reject(e))
+            b_grid.clicked.connect(lambda _c=False, e=e: self._show_in_grid(e))
+            b_rl = QtWidgets.QPushButton("⟲")
+            b_rr = QtWidgets.QPushButton("⟳")
+            for b, d, tip in ((b_rl, -90.0, "anticlockwise"), (b_rr, 90.0, "clockwise")):
+                b.setFixedWidth(30)
+                b.setToolTip(f"Rotate this view 90° {tip} (Ctrl + wheel: 5°). The image file is not "
+                             f"changed; a crown moved here lands where you put it on the image.")
+                b.clicked.connect(lambda _c=False, t=tile, d=d: t.rotate_by(d))
+            for b in (b_use, b_save, b_rej, b_grid, b_rl, b_rr):
+                btns.addWidget(b)
+            v.addLayout(btns)
+            self.grid.addWidget(box, k // cols, k % cols)
+            self.tiles.append((tile, box))
+            if self.edit.isChecked():
+                tile.set_editable(True)
 
     def _head_text(self, e):
         name = os.path.basename(e["fp"])

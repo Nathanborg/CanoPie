@@ -48,7 +48,7 @@ _VECTOR_TYPES = ("Feature Service", "Shapefile", "GeoPackage", "GeoJson")
 
 def _get_json(url, what, params=None):
     try:
-        resp = rm._session().get(url, params=params, timeout=(rm.CONNECT_TIMEOUT, rm.READ_TIMEOUT))
+        resp = rm.http_get(url, params=params, timeout=(rm.CONNECT_TIMEOUT, rm.READ_TIMEOUT))
     except Exception as exc:
         raise rm.RemoteError("{}: request failed: {}".format(what, type(exc).__name__)) from None
     if resp.status_code != 200:
@@ -135,7 +135,7 @@ def item_link(item):
 def download_size(item):
     """Bytes of an item's download, or None if the server does not say."""
     try:
-        r = rm._session().get(data_url(item), headers={"Range": "bytes=0-0"}, stream=True,
+        r = rm.http_get(data_url(item), headers={"Range": "bytes=0-0"}, stream=True,
                               timeout=(rm.CONNECT_TIMEOUT, rm.READ_TIMEOUT))
         m = re.match(r"bytes \d+-\d+/(\d+)", r.headers.get("Content-Range") or "")
         size = int(m.group(1)) if m else (int(r.headers["Content-Length"])
@@ -153,7 +153,7 @@ def download(item, folder, progress=None, cancelled=None):
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", item.get("name") or item["id"]) or item["id"]
     dest = os.path.join(folder, name)
     tmp = dest + ".part"
-    with rm._session().get(data_url(item), stream=True, timeout=(rm.CONNECT_TIMEOUT, rm.READ_TIMEOUT)) as r:
+    with rm.http_get(data_url(item), stream=True, timeout=(rm.CONNECT_TIMEOUT, rm.READ_TIMEOUT)) as r:
         if r.status_code != 200:
             raise rm.RemoteError("{}: download failed (HTTP {})".format(item.get("title"), r.status_code))
         total = int(r.headers.get("Content-Length") or 0) or None
