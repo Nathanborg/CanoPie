@@ -55,6 +55,10 @@ FEATURE_MAP = {
         "Export Manager under Modules; viewer and Polygon Manager menus share their entries (Edit vertices / "
         "properties, Find canopy, Lock, Polygon Stats, Polygon Info); Polygon Stats = process_polygon rows for "
         "the selected polygons (several, viewer or manager, either path spelling); old counts = Polygon Info"),
+    "test_import_from_project_ortho": (
+        "Import Polygons from Project on orthomosaics",
+        "same raster = same pixels under either project's crop, another orthomosaic = same ground, what "
+        "can't be placed is reported, photo projects keep the EXIF pipeline"),
     "test_bulk_polygons": (
         "Bulk copies: replicate, copy to next/all roots, shapefile import (polygon_bulk)",
         "crowns are copied by hard link (same fraction of the frame = same file) or, when memory is ahead of "

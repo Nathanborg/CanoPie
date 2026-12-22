@@ -9448,8 +9448,9 @@ class ProjectTab(QtWidgets.QWidget):
         cache[key] = pm
         return pm
 
-    def import_polygons_bulk(self, imported, *, parent_widget=None, on_done=None, wait=False):
-        """Install a shapefile import ({group: {filepath: record WITH points}})
+    def import_polygons_bulk(self, imported, *, parent_widget=None, on_done=None, wait=False,
+                             title="Importing shapefile"):
+        """Install an import ({group: {filepath: record WITH points}})
         through polygon_bulk: the sidecars are written off the GUI thread, the
         records become lazy (coarse ring in memory, full outline on disk), the
         crowns are drawn in chunks, and the import is one undo step.
@@ -9490,7 +9491,7 @@ class ProjectTab(QtWidgets.QWidget):
                 })
         if not jobs:
             return 0
-        return self._run_bulk_jobs(jobs, "Importing shapefile", parent_widget=parent_widget,
+        return self._run_bulk_jobs(jobs, title, parent_widget=parent_widget,
                                    wait=wait, on_done=on_done)
 
     def _run_bulk_jobs(self, jobs, title, parent_widget=None, wait=False, on_done=None):

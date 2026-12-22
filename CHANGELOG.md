@@ -5,6 +5,11 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 ## Unreleased
 
 ### Fixed
+- **Import Polygons from Project works on orthomosaics** (BUG-027). It needed a folder of photos
+  with camera GPS, so a project opened from an orthomosaic file was refused. Georeferenced images
+  are now matched by the image itself: the same orthomosaic keeps each polygon on its pixels, even
+  if the two projects crop it differently, and another orthomosaic gets it on the same ground.
+  Polygons that can't be placed are listed, not guessed. Photo projects import as before.
 - Tutorial, section 10 (Follow a crown through time): it now gives what 1.3.1's Find canopy
   dialog gives on the example with its defaults. `tree_3`, bare on the last date, is no longer
   found there (the halved registration grey; 1.3.0 found it at 0.56): it is listed as a low score,

@@ -2251,8 +2251,13 @@ class PolygonManager(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "Project Folder Missing", "Project folder is not set.")
             return
 
+        # Orthomosaics, and images opened as files, have no folder of photos
+        # with camera GPS to search: their polygons are paired by the images.
+        from . import project_import
         images_folder = getattr(parent, "current_folder_path", None)
-        if not images_folder or not os.path.isdir(images_folder):
+        project_images = self._all_project_images()
+        by_image = project_import.matches_by_image(project_images, images_folder)
+        if not by_image and (not images_folder or not os.path.isdir(images_folder)):
             QtWidgets.QMessageBox.warning(
                 self, "Images Folder Missing",
                 "Open a folder in the viewer first (so I can build the KD-tree)."
@@ -2267,6 +2272,10 @@ class PolygonManager(QtWidgets.QDialog):
             self, "Select Folder with Polygon JSONs (source)", start_dir
         )
         if not polygons_folder:
+            return
+
+        if by_image:
+            self._import_project_polygons_by_image(polygons_folder, project_images)
             return
 
         # Collect input polygon JSONs (skip any *_results.json sitting there)
@@ -2362,6 +2371,50 @@ class PolygonManager(QtWidgets.QDialog):
             return
 
         self.import_polygons_from_files(corrected_files)
+
+    def _all_project_images(self):
+        """Every image file of the project, once each."""
+        out = {}
+        for attr in ("image_data_groups", "multispectral_image_data_groups", "thermal_rgb_image_data_groups"):
+            for fps in (getattr(self.parent(), attr, None) or {}).values():
+                for fp in fps or []:
+                    if fp and os.path.isfile(fp):
+                        out.setdefault(os.path.normcase(os.path.normpath(fp)), fp)
+        return list(out.values())
+
+    def _import_project_polygons_by_image(self, polygons_folder, project_images):
+        """Import another project's polygons onto the same image, or the same
+        ground of another georeferenced one (project_import). One undo step."""
+        from . import project_import
+        parent = self.parent()
+        title = "Import Polygons from Project"
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            imported, skipped = project_import.collect(
+                polygons_folder, project_images, parent._load_ax_mods,
+                os.path.join(parent.project_folder, "polygons"))
+        except OSError as e:
+            imported, skipped = {}, []
+            logging.error("[ImportFromProject] %s", e)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        left_out = project_import.skipped_text(skipped)
+        for name, reason in skipped:
+            logging.info("[ImportFromProject] %s not imported: %s", name, reason)
+        if not imported:
+            QtWidgets.QMessageBox.warning(
+                self, "Nothing to Import",
+                left_out or "No polygon files (*_polygons.json) were found in the selected folder.")
+            return
+        n_images = len({fp for by_fp in imported.values() for fp in by_fp})
+
+        def _done(n_ok, _n_err):
+            QtWidgets.QMessageBox.information(
+                self, "Import Complete",
+                f"Imported {n_ok} polygon(s) onto {n_images} image(s)."
+                + (f"\n\n{left_out}" if left_out else ""))
+
+        parent.import_polygons_bulk(imported, parent_widget=self, on_done=_done, title=title)
 
     def collect_results_from_json(self, json_file_path, tree, filenames, coordinates):
         """
