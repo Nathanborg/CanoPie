@@ -754,7 +754,8 @@ def image_size(path):
                 wh = tuple(int(v) for v in im.size)
         except Exception:
             wh = None
-    _SIZE_CACHE[k] = (st, wh)
+    if wh is not None or not str(path).lower().endswith(".cogref"):     # remote: perhaps only the network
+        _SIZE_CACHE[k] = (st, wh)
     return wh
 
 

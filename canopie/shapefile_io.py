@@ -826,7 +826,15 @@ def _raw_image_dims(filepath):
         version = (st.st_mtime_ns, st.st_size)
     except (OSError, TypeError, ValueError):
         version = None
-    return _raw_image_dims_cached(filepath, version)
+    try:
+        return _raw_image_dims_cached(filepath, version)
+    except _RemoteDimsUnread:
+        return None, None
+
+
+class _RemoteDimsUnread(Exception):
+    """A remote header could not be read, perhaps only the network: raised so
+    that it is asked again next time, not remembered as an image without a size."""
 
 
 _raw_image_dims.cache_clear = lambda: _raw_image_dims_cached.cache_clear()
@@ -861,7 +869,7 @@ def _raw_image_dims_cached(filepath, _version):
             from .remote_tiles import georef
             return georef(filepath)[2]
         except Exception:
-            return None, None
+            raise _RemoteDimsUnread(filepath) from None
     if ext in ('.tif', '.tiff', '.cogref'):
         try:
             with tifffile.TiffFile(_tiff_open_target(filepath)) as tif:
@@ -878,6 +886,8 @@ def _raw_image_dims_cached(filepath, _version):
                     return int(pshape[0]), int(pshape[1])
         except Exception:
             pass
+    if ext == '.cogref':
+        raise _RemoteDimsUnread(filepath)
     try:
         import cv2
         img = cv2.imread(filepath)

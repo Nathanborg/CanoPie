@@ -282,6 +282,12 @@ FEATURE_MAP = {
         "examples/make_example_project.py writes the roots, images, crowns and training classes docs/tutorial.md "
         "lists; the crowns are found at the documented offsets, also with the Find canopy dialog's defaults, "
         "except tree_3 on the last date (bare: a low score, moved by hand), when its NDVI drops"),
+    "test_canopy_browser_loading": (
+        "Canopy browser on slow or unreachable images",
+        "the page opens at once with its outlines while the pictures are read in threads; leaving a page drops "
+        "its reads; a large remote window comes from an overview first; a lost connection costs one wait, not one "
+        "per tile, is shown in each tile and Retry reads the pictures once the network is back; a failed map tile "
+        "is an error, never kept as empty pixels; a service that was unreachable gets its georeference later"),
     "test_canopy_finder": (
         "Find canopy in other images (GeoTIFF)",
         "a crown goes through world coordinates (any CRS / resolution) and the .ax crop into other GeoTIFFs and the "

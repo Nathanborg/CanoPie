@@ -5,6 +5,20 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 ## Unreleased
 
 ### Fixed
+- Canopy browser: it no longer freezes while its pictures load. They were read one after another in
+  the interface's thread, so a page of six remote images waited for all six before anything was
+  drawn. The page now opens at once with the outlines, the pictures are read in threads and appear
+  as they arrive, and leaving a page drops the reads still queued for it. A large window of a remote
+  image is shown from an overview first, then at full size. A picture that cannot be read says why
+  in its tile, with a *Retry* button.
+- Remote images: a lost connection fails after one wait, not one per tile. Each map tile tried a
+  failing name lookup four times, 16 tiles at a time (49 s for 10 tiles, 196 s for 49, at ~12 s a
+  lookup). The first slow failure now marks the server unreachable for 30 s, and the reads behind it
+  fail at once.
+- Remote map services: a tile that could not be downloaded is an error. It was returned, and kept
+  until CanoPie was restarted, as empty (black) pixels, which searches and exports read as the
+  image. A service that could not be reached when first asked is no longer remembered as an image
+  without a georeference or a size.
 - Tutorial, section 10 (Follow a crown through time): it now gives what 1.3.1's Find canopy
   dialog gives on the example with its defaults. `tree_3`, bare on the last date, is no longer
   found there (the halved registration grey; 1.3.0 found it at 0.56): it is listed as a low score,
