@@ -34,6 +34,7 @@ main.py
               ├── polygon_manager.py      PolygonManager (QDialog) — polygon-group tree, import/visibility
               │     └── annotator.py      Annotator (PolygonManager subclass) — custom per-polygon properties
               ├── polygon_bulk.py         bulk crown copies (replicate, copy to roots, import) off the GUI thread
+              ├── project_import.py       places another project's polygons by image (same raster / same ground), no Qt
               ├── canopy_finder_dialog.py Find canopy in other images (dialog, worker, saved records, overlay)
               │     ├── canopy_finder.py  the search: georeference -> geo prior -> registration (no Qt)
               │     ├── canopy_finder_meta.py  EXIF/XMP camera fields, flat EXIF footprint, shared EXIF cache
