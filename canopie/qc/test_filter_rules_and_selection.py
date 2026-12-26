@@ -460,18 +460,22 @@ def test_applied_filter_narrows_the_polygon_and_ml_lists(qapp, monkeypatch):
 def test_what_a_filter_keeps():
     """PolygonFilter: kept = visible and, when some rule colours, coloured; a
     polygon the filter never saw is kept; any spelling of the image path."""
+    import os
     from canopie.polygon_manager import PolygonFilter
-    flt = PolygonFilter({("a", r"C:\d\one.tif"): {"visible": True, "color": "#f00"},
-                         ("a", r"C:\d\two.tif"): {"visible": True, "color": None},
-                         ("b", r"C:\d\one.tif"): {"visible": False, "color": None},
-                         ("c", r"C:\d\one.tif"): {"visible": True, "color": "#0f0"}})
-    assert flt.keeps("a", r"C:\d\one.tif") and flt.keeps("a", "C:/d/one.tif")
-    assert not flt.keeps("a", r"C:\d\two.tif"), "not coloured while another rule colours"
-    assert not flt.keeps("b", "C:/d/one.tif") and flt.keeps("c", r"C:\d\one.tif")
-    assert flt.keeps("new", r"C:\d\one.tif") and flt.keeps("a", r"C:\d\three.tif"), "never seen: kept"
+    d = "C:\\d\\" if os.name == "nt" else "/d/"
+    one, two, three = d + "one.tif", d + "two.tif", d + "three.tif"
+    other = "C:/d/one.tif" if os.name == "nt" else "/d/./one.tif"       # the same file, spelled another way
+    flt = PolygonFilter({("a", one): {"visible": True, "color": "#f00"},
+                         ("a", two): {"visible": True, "color": None},
+                         ("b", one): {"visible": False, "color": None},
+                         ("c", one): {"visible": True, "color": "#0f0"}})
+    assert flt.keeps("a", one) and flt.keeps("a", other)
+    assert not flt.keeps("a", two), "not coloured while another rule colours"
+    assert not flt.keeps("b", other) and flt.keeps("c", one)
+    assert flt.keeps("new", one) and flt.keeps("a", three), "never seen: kept"
     assert flt.keeps("a") and not flt.keeps("b") and flt.dropped_groups == {"b"}
-    polys = {"a": {r"C:\d\one.tif": 1, r"C:\d\two.tif": 2}, "b": {r"C:\d\one.tif": 3}, "d": {"x": 4}}
-    assert flt.keep_polygons(polys) == {"a": {r"C:\d\one.tif": 1}, "d": {"x": 4}}
+    polys = {"a": {one: 1, two: 2}, "b": {one: 3}, "d": {"x": 4}}
+    assert flt.keep_polygons(polys) == {"a": {one: 1}, "d": {"x": 4}}
     # rules that only hide: the visible ones are kept
     only_hide = PolygonFilter({("a", "f"): {"visible": False, "color": None},
                                ("b", "f"): {"visible": True, "color": None}})
