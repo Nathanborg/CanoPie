@@ -2491,9 +2491,10 @@ def test_a_browser_tile_looks_like_the_image_in_the_grid(geo_project, qapp, monk
     for _ in range(6):
         tile.wheelEvent(wheel)
     assert tile.view_scale() > 1.0 and tile.magnified(), "the wheel zoomed in: pixels again"
-    # every tile the same size, whatever the size of its window
+    # every tile the same size, whatever the size of its window (Qt gives a
+    # column one pixel more when the width does not divide evenly)
     sizes = {(t.width(), t.height()) for t, _w in b.tiles}
-    assert len(sizes) == 1, sizes
+    assert all(max(s) - min(s) <= 1 for s in zip(*sizes)), sizes
 
 
 def test_fixed_limits_map_a_window(tmp_path):

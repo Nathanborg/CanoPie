@@ -222,6 +222,28 @@ def test_a_lost_connection_costs_one_wait_not_one_per_tile(net, monkeypatch):
     assert time.perf_counter() - t0 < 0.3 and net.lookups == n
 
 
+def test_an_answer_just_before_the_connection_is_lost_does_not_double_the_wait(net, monkeypatch):
+    """time.monotonic() can move in ~16 ms steps on Windows: the answer that
+    came just before a request was taken for one that came during it, and
+    every tile waited for a second lookup (32 for 16, seen on GitHub)."""
+    from types import SimpleNamespace
+    coarse = SimpleNamespace(**{k: getattr(time, k) for k in dir(time) if not k.startswith("_")})
+    step = 0.25
+    coarse.monotonic = lambda: time.monotonic() // step * step
+    monkeypatch.setattr(rm, "time", coarse)
+    monkeypatch.setattr(rm, "QUICK_FAILURE_S", 0.3)
+    r = rr.open_reader(net.image("ortho"))
+    host = net.srv.base.split("/")[2]
+    while time.monotonic() % step > 0.02:                   # the start of a step
+        time.sleep(0.002)
+    assert rm.http_get(net.srv.base + "arcgis/rest/services/Test/MapServer?f=json", timeout=5).ok
+    assert host in rm._LAST_ANSWER
+    net.cut(lookup_s=0.8)
+    with pytest.raises(rm.RemoteError, match="tiles could not be read"):
+        r.read_window(0, 0, 1700, 1250)
+    assert net.lookups <= rm.HTTP_WORKERS
+
+
 def test_a_failed_tile_is_an_error_and_never_kept_as_empty_pixels(net):
     r = rr.open_reader(net.image("ortho"))
     ox, oy = _origin_at(ZDATA)

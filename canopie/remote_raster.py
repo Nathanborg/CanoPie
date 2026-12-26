@@ -480,7 +480,10 @@ def _session():
 
 
 _HOSTS_LOCK = threading.Lock()
-_LAST_ANSWER = {}               # host -> when it last answered (time.monotonic)
+# host -> when it last answered. perf_counter, not monotonic: that one can move
+# in ~16 ms steps on Windows, and an answer from just before a request then
+# looked as if it came during it.
+_LAST_ANSWER = {}
 _OUTAGES = {}                   # host -> (no attempt before, why)
 
 
@@ -528,11 +531,11 @@ def http_get(url, **kwargs):
             until, why = _OUTAGES.get(host, (0.0, ""))
         if time.monotonic() < until:
             raise HostUnreachable("{} cannot be reached: {}".format(host, why))
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         try:
             resp = _session().get(url, **kwargs)
         except RequestException as exc:
-            slow = time.monotonic() - t0 > QUICK_FAILURE_S
+            slow = time.perf_counter() - t0 > QUICK_FAILURE_S
             with _HOSTS_LOCK:
                 answering = _LAST_ANSWER.get(host, float("-inf")) >= t0
             if attempt < HTTP_TRIES - 1 and (not slow or (answering and attempt == 0)):
@@ -541,7 +544,7 @@ def http_get(url, **kwargs):
             _note_failure(host, t0, exc)
             raise
         with _HOSTS_LOCK:
-            _LAST_ANSWER[host] = time.monotonic()
+            _LAST_ANSWER[host] = time.perf_counter()
             _OUTAGES.pop(host, None)
         return resp
 
