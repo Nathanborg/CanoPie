@@ -17,6 +17,18 @@ from .. import crown_annotator as ca
 SQ = [[50.0, 50.0], [150.0, 50.0], [150.0, 150.0], [50.0, 150.0]]
 
 
+@pytest.fixture(autouse=True)
+def _private_connection(monkeypatch):
+    """The window saves the connection and the model: never into the user's settings."""
+    from PyQt5 import QtCore
+    from .. import crown_annotator_dialog as CAD
+    store = ("CanoPie_tests", "crown_annotator")
+    monkeypatch.setattr(CAD, "SETTINGS_ID", store)
+    QtCore.QSettings(*store).clear()
+    yield
+    QtCore.QSettings(*store).clear()
+
+
 def _mosaics(tmp_path, dates):
     """One random 200x200 picture per date, named mosaic_<date>.png."""
     import cv2

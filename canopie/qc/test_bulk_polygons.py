@@ -131,7 +131,7 @@ def test_overview_written_in_slices_is_the_same_json(tmp_path):
             for i in range(437)]
     polygon_lod.write_overview(str(tmp_path), recs)
     o = json.load(open(tmp_path / "_overview.json", encoding="utf-8"))
-    assert o["version"] == 1 and o["level"] == polygon_lod.OVERVIEW_LEVEL
+    assert o["version"] == polygon_lod.OVERVIEW_VERSION and o["level"] == polygon_lod.OVERVIEW_LEVEL
     assert [e["g"] for e in o["entries"]] == [f"g{i}" for i in range(437)]
     polygon_lod.write_overview(str(tmp_path), [])
     assert json.load(open(tmp_path / "_overview.json"))["entries"] == []

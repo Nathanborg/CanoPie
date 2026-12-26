@@ -1715,6 +1715,14 @@ class Annotator(PolygonManager):
     def _all_polygons(self):
         return getattr(self._project(), "all_polygons", {}) or {}
 
+    def _listed_polygons(self):
+        """The polygons the annotator lists: all of them, or the ones an
+        applied Polygon Manager filter kept."""
+        from .polygon_manager import polygon_filter
+        all_p = self._all_polygons()
+        flt = polygon_filter(self._project())
+        return flt.keep_polygons(all_p) if flt is not None else all_p
+
     def _root_of(self, fp):
         pt = self._project()
         fn = getattr(pt, "get_root_by_filepath", None)
@@ -2730,7 +2738,7 @@ class Annotator(PolygonManager):
 
     def _fill_polygon_tree(self):
         expanded = self._expanded_labels()
-        all_p = self._all_polygons()
+        all_p = self._listed_polygons()
         by_label = {}
         for group, fp, label, root in self.store.iter_polygons(all_p, self._root_of):
             by_label.setdefault(label, []).append((group, fp, root))
@@ -2790,7 +2798,7 @@ class Annotator(PolygonManager):
                 top.setExpanded(True)
 
     def _fill_stats(self):
-        all_p = self._all_polygons()
+        all_p = self._listed_polygons()
         stats = self.store.property_stats(all_p, self._root_of)
         todo = self.store.pending(all_p, self._root_of)
         n_poly = sum(1 for _ in self.store.iter_polygons(all_p, self._root_of))

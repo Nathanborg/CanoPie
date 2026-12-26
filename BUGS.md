@@ -44,7 +44,7 @@ The single place every known bug lives. Read this at the start of every session.
 | BUG-024 | Viewer shows red and blue swapped on this project (screen red = file Blue) | viewer | high | fixed-unverified (Stage 1, 2026-10-06/07; awaiting Nathan's check in the app) |
 | BUG-025 | CSV writes an empty `Label` row when no classification is active | extraction | low | fixed-unverified (Stage 1, 2026-10-06/07; awaiting Nathan's check in the app) |
 | BUG-026 | Re-import leaves stale `viewer.polygons` entries (5,603 for 2,802 items) that still feed the zoomed-out tiles | polygons | medium | fixed-unverified |
-| BUG-027 | "Import Polygons from Project" cannot run on an orthomosaic project (needs a folder + EXIF GPS) | polygons | high | reproduced |
+| BUG-027 | "Import Polygons from Project" cannot run on an orthomosaic project (needs a folder + EXIF GPS) | polygons | high | fixed-unverified (2026-12-22; synthetic orthomosaics only, awaiting Nathan's check in the app) |
 | BUG-028 | ML pixel export x,y are in the cropped frame, not the original image grid | ML | medium | closed by design (Nathan 2026-10-06: ML x,y stay in the export frame) |
 | BUG-029 | Fix Zoom navigation test failed once in a full run (anchor drift 0.0058) | qc / viewer | medium | open (intermittent; 1 of 2 full runs on 2026-10-05, 1 of 4 on 2026-10-06) |
 | BUG-030 | Shapefile import freezes the app ~95 s for 2,801 crowns: every sidecar written twice, by the pure-Python JSON encoder | polygons / io | high | fixed-unverified (105 s -> 18 s total, GUI 93 s -> 6.7 s) |
@@ -84,6 +84,20 @@ The single place every known bug lives. Read this at the start of every session.
 | BUG-064 | An all-viewers / root stretch naming a band an image does not have (thermal band 4 on a 3-band RGB) drew that image's band 1 with the thermal range; it now keeps its own display (Nathan, 2026-10-09) | viewer / stretch | medium | fixed-unverified (2026-10-09) |
 | BUG-065 | Bands reloaded for a preview (stretch dialog band pick, band bar, all-viewers band load) came back RAW: a cropped / rotated / resized image was shown uncropped, its polygons off the image | viewer / stretch | high | fixed-unverified (2026-10-09) |
 | ENV-001 | `canopie-env` has no Python interpreter | environment | — | open |
+
+### BUG-027 — Import Polygons from Project on orthomosaics, 2026-12-22
+- **Cause:** the folder check guards the EXIF pipeline, which lists `current_folder_path` and
+  builds a KD-tree of camera GPS. `open_image_paths` sets that path to `os.path.commonpath` of
+  the files, i.e. the TIFF itself when one is opened. Dropping the check would not help: a
+  *folder* of orthomosaics passed it and then failed with "KD-tree was not built" (GeoTIFFs hold
+  no camera GPS).
+- **Fix (`project_import.py`, `on_import_polygons_from_project`):** when every project image is
+  georeferenced, or the images were opened as files, polygons are paired by image: the same
+  raster keeps the same pixels, another georeferenced one gets the same ground (each project's
+  own `.ax` included). The source images come from the source's `project.json`. What cannot be
+  placed is left out and listed. Written by `import_polygons_bulk`: attributes kept, one undo
+  step. Every other project keeps the folder check and the EXIF pipeline.
+- **Test:** `qc/test_import_from_project_ortho.py` (8 tests; all failed before the fix).
 
 ### COG boolean crash, windowed band math, Stage 3 speed (2026-10-07)
 Nathan: "For the cogs boolean is crashing the program also do the speed work" -- "the program

@@ -371,6 +371,11 @@ def test_ctrl_drag_selects_several_crowns_while_zoomed_out(zoomed_out_viewer, qa
     QTest.mouseRelease(v.viewport(), QtCore.Qt.LeftButton, QtCore.Qt.ControlModifier, p1)
     qapp.processEvents()
     assert all(i.isSelected() for i in first), "Ctrl+drag while zoomed out did not select the crowns in the box"
+    # Qt remembers the modifiers of the last mouse press: without a plain click,
+    # keyboardModifiers() stays Ctrl and the next test's click adds to a selection
+    QTest.mouseClick(v.viewport(), QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, p1)
+    qapp.processEvents()
+    assert QtWidgets.QApplication.keyboardModifiers() == QtCore.Qt.NoModifier
 
 
 def test_a_deleted_crown_never_stays_in_the_tiles(zoomed_out_viewer, qapp):
@@ -447,6 +452,234 @@ def test_applied_filter_narrows_the_polygon_and_ml_lists(qapp, monkeypatch):
     while (pm._index_running or pm._active_filter_threads) and time.time() - t0 < 5:
         qapp.processEvents()
         time.sleep(0.01)
+    pm.deleteLater()
+    owner.deleteLater()
+    qapp.processEvents()
+
+
+def test_what_a_filter_keeps():
+    """PolygonFilter: kept = visible and, when some rule colours, coloured; a
+    polygon the filter never saw is kept; any spelling of the image path."""
+    import os
+    from canopie.polygon_manager import PolygonFilter
+    d = "C:\\d\\" if os.name == "nt" else "/d/"
+    one, two, three = d + "one.tif", d + "two.tif", d + "three.tif"
+    other = "C:/d/one.tif" if os.name == "nt" else "/d/./one.tif"       # the same file, spelled another way
+    flt = PolygonFilter({("a", one): {"visible": True, "color": "#f00"},
+                         ("a", two): {"visible": True, "color": None},
+                         ("b", one): {"visible": False, "color": None},
+                         ("c", one): {"visible": True, "color": "#0f0"}})
+    assert flt.keeps("a", one) and flt.keeps("a", other)
+    assert not flt.keeps("a", two), "not coloured while another rule colours"
+    assert not flt.keeps("b", other) and flt.keeps("c", one)
+    assert flt.keeps("new", one) and flt.keeps("a", three), "never seen: kept"
+    assert flt.keeps("a") and not flt.keeps("b") and flt.dropped_groups == {"b"}
+    polys = {"a": {one: 1, two: 2}, "b": {one: 3}, "d": {"x": 4}}
+    assert flt.keep_polygons(polys) == {"a": {one: 1}, "d": {"x": 4}}
+    # rules that only hide: the visible ones are kept
+    only_hide = PolygonFilter({("a", "f"): {"visible": False, "color": None},
+                               ("b", "f"): {"visible": True, "color": None}})
+    assert not only_hide.keeps("a", "f") and only_hide.keeps("b", "f")
+
+
+def _csv_rows(path):
+    import csv
+    with open(path, encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def test_a_filter_holds_in_the_annotator_csv_export_and_the_ml_manager(qapp, fixtures_ready, tmp_path):
+    """The polygons a Polygon Manager filter left out were still listed by
+    the annotator and still exported (CSV, the ML manager's training and
+    CSVs). Now everything goes by the filter -- and back when it is cleared."""
+    from types import SimpleNamespace
+    from canopie.annotator import Annotator
+    from canopie.machine_learning_manager import MachineLearningManager
+    from canopie.polygon_manager import polygon_filter
+    from .project_builder import build_project_tab
+
+    pt = build_project_tab(str(tmp_path))
+    pt.analysis_options = {}
+    fp = next(fp for fm in pt.all_polygons.values() for fp in fm)
+    for g in ("__kept__", "__left_out__"):
+        pt.all_polygons[g] = {fp: _rec(g, pts=[[0, 0], [10, 0], [10, 10]], root="1",
+                                      coord_space="image", image_ref_size={"w": 100, "h": 100})}
+    pm = pt.polygon_manager
+    dlg = pt.annotator = Annotator(pt)
+    dlg.show()                          # (refreshes itself when shown)
+    qapp.processEvents()
+    from canopie.annotator import norm_fp
+    assert {("__kept__", norm_fp(fp)), ("__left_out__", norm_fp(fp))} <= set(dlg._tree_rows)
+
+    pm._on_filter_finished({("__kept__", fp): {"visible": True, "color": None},
+                            ("__left_out__", fp): {"visible": False, "color": None}}, {}, [])
+    flt = polygon_filter(pt)
+    assert flt is not None and not flt.keeps("__left_out__", fp)
+    # the annotator lists it no more (refreshed by the filter itself)
+    assert ("__left_out__", norm_fp(fp)) not in dlg._tree_rows
+    assert ("__kept__", norm_fp(fp)) in dlg._tree_rows
+    # the ML manager trains on and exports only what was kept
+    snap = MachineLearningManager._snapshot_polygons_by_group(SimpleNamespace(parent_tab=pt),
+                                                              ["__kept__", "__left_out__"])
+    assert set(snap) == {"__kept__"}
+    # CSV export: the polygon left out has no row; the others are all there
+    out = pt.save_polygons_to_csv(options={"processing_params": ("sequential", 1, False)})
+    ids = {r.get("Object ID") for r in _csv_rows(out)}
+    assert "__kept__" in ids and "__left_out__" not in ids
+    assert pt._csv_filter_left_out == 1
+
+    # cleared while the annotator is hidden: it is not rebuilt then (1-2 s on a
+    # large project) but when it is shown again
+    dlg.hide()
+    pm._clear_filters()
+    assert polygon_filter(pt) is None
+    assert ("__left_out__", norm_fp(fp)) not in dlg._tree_rows
+    dlg.show()                          # (shown again)
+    qapp.processEvents()
+    assert ("__left_out__", norm_fp(fp)) in dlg._tree_rows
+    snap = MachineLearningManager._snapshot_polygons_by_group(SimpleNamespace(parent_tab=pt),
+                                                              ["__kept__", "__left_out__"])
+    assert set(snap) == {"__kept__", "__left_out__"}
+    dlg.close()
+    dlg.deleteLater()
+    qapp.processEvents()
+
+
+def test_the_rows_of_the_polygons_in_view_are_marked(zoomed_out_viewer, qapp):
+    """The Polygon Manager marks (bold, tinted) the rows of the polygons on
+    screen in the viewers, at their pan and zoom, without moving the list."""
+    from canopie.polygon_manager import PolygonManager
+    v = zoomed_out_viewer
+
+    class _Owner(QtWidgets.QWidget):
+        def __init__(self):
+            super().__init__()
+            self.all_polygons = {it.name: {"f": _rec(it.name)} for it in v.get_all_polygons()}
+            self.project_folder = None
+            self.viewer_widgets = [{"viewer": v}]
+            self.ml_manager = None
+
+    owner = _Owner()
+    pm = PolygonManager(owner)
+    owner.polygon_manager = pm
+    pm.cb_in_view.setChecked(True)
+    pm.set_polygons(owner.all_polygons)
+    lw = pm.list_widget
+
+    def marked():
+        return {lw.item(i).data(QtCore.Qt.UserRole) for i in range(lw.count()) if lw.item(i).font().bold()}
+
+    pm._watch_views()
+    assert marked() == set(owner.all_polygons), "zoomed out: every polygon is in view"
+    # zoomed in on a corner: only the polygons there
+    v.resetTransform()
+    v.centerOn(60, 60)
+    qapp.processEvents()
+    r = v.mapToScene(v.viewport().rect()).boundingRect()
+    want = {it.name for it in v.get_all_polygons()
+            if it.mapRectToScene(it.polygon.boundingRect()).intersects(r)}
+    assert 0 < len(want) < len(owner.all_polygons)
+    lw.scrollToBottom()
+    scroll = lw.verticalScrollBar().value()
+    pm._watch_views()
+    assert marked() == want
+    assert lw.verticalScrollBar().value() == scroll, "the list was moved"
+    one = next(lw.item(i) for i in range(lw.count()) if lw.item(i).data(QtCore.Qt.UserRole) in want)
+    assert one.background().color() != QtGui.QColor(QtCore.Qt.white) and one.background().style() != QtCore.Qt.NoBrush
+    assert f"({len(want):,})" in pm.cb_in_view.text()
+    # the outline's pen does not count: a pen wider than the polygons (a
+    # reduced preview) once put every polygon in every view
+    for it in v.get_all_polygons():
+        it.sceneBoundingRect = lambda: QtCore.QRectF(-1e6, -1e6, 2e6, 2e6)
+    pm._in_view_cache.clear()
+    pm._in_view_key = None
+    pm._watch_views()
+    assert marked() == want
+    # the list built again (a save, a filter) keeps the marks
+    pm._cached_list_key = None
+    pm.set_polygons(owner.all_polygons)
+    assert marked() == want
+    # off: nothing marked; on again: marked again
+    pm.cb_in_view.setChecked(False)
+    assert marked() == set()
+    pm.cb_in_view.setChecked(True)
+    pm._in_view_key = None
+    pm._watch_views()
+    assert marked() == want
+    pm.deleteLater()
+    owner.deleteLater()
+    qapp.processEvents()
+
+
+def test_the_list_can_hold_only_the_polygons_in_view(zoomed_out_viewer, qapp, monkeypatch):
+    """List only the polygons in view (Polygon Manager and Configuration
+    menu): the rows of the polygons off screen are hidden, the list follows
+    pan and zoom, actions on the selection act on the rows listed, and a
+    polygon clicked in a viewer is listed at once."""
+    from types import SimpleNamespace
+    import canopie.polygon_manager as pmod
+    from canopie.main_window import MainWindow
+    from canopie.polygon_manager import PolygonManager
+    saved = {"on": False}                     # (the user's own QSettings are left alone)
+    monkeypatch.setattr(pmod, "list_in_view_only_setting", lambda: saved["on"])
+    monkeypatch.setattr(pmod, "set_list_in_view_only_setting", lambda on: saved.update(on=bool(on)))
+    v = zoomed_out_viewer
+
+    class _Owner(QtWidgets.QWidget):
+        def __init__(self):
+            super().__init__()
+            self.all_polygons = {it.name: {"f": _rec(it.name)} for it in v.get_all_polygons()}
+            self.all_polygons["elsewhere"] = {"other.tif": _rec("elsewhere")}   # on no image shown
+            self.project_folder = None
+            self.viewer_widgets = [{"viewer": v}]
+            self.ml_manager = None
+
+    owner = _Owner()
+    pm = PolygonManager(owner)
+    owner.polygon_manager = pm
+    assert not pm.cb_list_in_view.isChecked(), "off unless chosen"
+    pm.set_polygons(owner.all_polygons)
+    lw = pm.list_widget
+
+    def listed():
+        return {lw.item(i).data(QtCore.Qt.UserRole) for i in range(lw.count()) if not lw.isRowHidden(i)}
+
+    # chosen from the Configuration menu: before the viewers are looked at, every row stays
+    MainWindow.set_list_in_view_only(SimpleNamespace(tab_widget=SimpleNamespace(
+        count=lambda: 1, widget=lambda i: owner)), True)
+    assert pm.cb_list_in_view.isChecked() and saved["on"]
+    assert listed() == set(owner.all_polygons)
+    # zoomed out: every polygon of the image shown, not the one on another image
+    pm._in_view_key = None
+    pm._watch_views()
+    drawn = {it.name for it in v.get_all_polygons()}
+    assert listed() == drawn
+    assert f"({len(drawn):,} of {len(owner.all_polygons):,})" in pm.cb_list_in_view.text()
+    # zoomed in on a corner: only the polygons there
+    v.resetTransform()
+    v.centerOn(60, 60)
+    qapp.processEvents()
+    r = v.mapToScene(v.viewport().rect()).boundingRect()
+    want = {it.name for it in v.get_all_polygons()
+            if it.mapRectToScene(it.polygon.boundingRect()).intersects(r)}
+    assert 0 < len(want) < len(drawn)
+    pm._watch_views()
+    assert listed() == want
+    # the root's polygons are all selected on navigation; the actions take the rows listed
+    lw.selectAll()
+    assert set(pm.get_selected_polygon_groups()) == want
+    # the list built again (a save, a filter) keeps listing only those
+    pm._cached_list_key = None
+    pm.set_polygons(owner.all_polygons)
+    assert listed() == want
+    # a polygon clicked in a viewer is listed at once (the timer looks every 300 ms)
+    off = sorted(drawn - want)[0]
+    pm.highlight_group(off)
+    assert off in listed() and off in pm.get_selected_polygon_groups()
+    # unticked in the manager: every row again, and the choice is kept
+    pm.cb_list_in_view.setChecked(False)
+    assert listed() == set(owner.all_polygons) and not saved["on"]
+    assert lw.count() == len(owner.all_polygons)
     pm.deleteLater()
     owner.deleteLater()
     qapp.processEvents()

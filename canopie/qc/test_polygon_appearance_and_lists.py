@@ -147,15 +147,16 @@ def test_dialog_previews_live_and_cancel_restores(qapp):
 
 
 def test_saved_style_round_trips_through_qsettings(qapp, monkeypatch):
-    monkeypatch.setattr(iv, "_POLYGON_STYLE_SETTINGS", ("CanoPieQC", "polygon_style_test"))
-    QtCore.QSettings(*iv._POLYGON_STYLE_SETTINGS).clear()
+    store = ("CanoPieQC", "polygon_style_test")
+    monkeypatch.setattr(iv, "_POLYGON_STYLE_SETTINGS", store)
+    QtCore.QSettings(*store).clear()
     try:
         apply_polygon_style(dict(POLYGON_STYLE, label_px=19, outline_width=2.5), save=True)
         apply_polygon_style(dict(iv.POLYGON_STYLE_DEFAULTS), save=False)
         st = iv.load_polygon_style()
         assert st["label_px"] == 19 and st["outline_width"] == 2.5
     finally:
-        QtCore.QSettings(*iv._POLYGON_STYLE_SETTINGS).clear()
+        QtCore.QSettings(*store).clear()
 
 
 # --------------------------------------------------------- entry points

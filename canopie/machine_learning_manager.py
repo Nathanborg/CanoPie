@@ -5158,6 +5158,12 @@ class MachineLearningManager(QtWidgets.QDialog):
         This makes ML exports immune to any UI clears/deletes that happen later.
         """
         src = getattr(self.parent_tab, "all_polygons", {}) or {}
+        # An applied Polygon Manager filter: only the polygons it kept are
+        # trained on and exported (their pixels with them).
+        from .polygon_manager import polygon_filter
+        flt = polygon_filter(self.parent_tab)
+        if flt is not None:
+            src = flt.keep_polygons({g: src[g] for g in groups if g in src})
         snap = {}
         for g in groups:
             if g in src:

@@ -855,6 +855,11 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         #: red(RGB)/blue(multispectral) pen. Set by PolygonManager's filter
         #: rules; cleared by "Clear Filters".
         self.current_color = None
+        #: QColor a TOOL marks this polygon with (Find canopy: the crown is
+        #: already found), or None. The outline takes it while no filter rule
+        #: gives a colour (current_color wins): the two never overwrite each
+        #: other. See ImageViewer.apply_polygon_marks.
+        self.status_color = None
         #: True when a filter rule hid this polygon. Distinct from Qt's own
         #: isVisible(): the LOD batch path (PolygonTileItem) and the "Show
         #: Polys" checkbox both toggle visibility too, and a filtered-out
@@ -1283,7 +1288,13 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
             return
         self._pens_style_version = _style_version[0]
         sel = _style_color("selected_color", QtCore.Qt.magenta)
-        if self.current_color is not None:
+        if self.current_color is None and self.status_color is not None and not self.is_mask_polygon:
+            # a tool's mark (the crown is already found): the outline alone
+            self._pen_base = QtGui.QPen(self.status_color)
+            self._fill_base = QtCore.Qt.transparent
+            self._pen_highlight = QtGui.QPen(sel)
+            self._fill_highlight = QtCore.Qt.transparent
+        elif self.current_color is not None:
             # A filter rule assigned an explicit color -- it wins over both
             # the mask-polygon orange and the default red/blue, so the user's
             # rule is always visibly in effect.
@@ -1304,6 +1315,19 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
             self._fill_base = QtCore.Qt.transparent
             self._pen_highlight = QtGui.QPen(sel)
             self._fill_highlight = QtCore.Qt.transparent
+
+    def set_status_color(self, color):
+        """Mark this polygon (None: no mark) -- see `status_color`. True when
+        that changed how it is drawn."""
+        if self.is_mask_polygon:
+            color = None
+        old = self.status_color
+        if (old is None) == (color is None) and (color is None or QtGui.QColor(old) == QtGui.QColor(color)):
+            return False
+        self.status_color = QtGui.QColor(color) if color is not None else None
+        self._pen_base = None  # clear the pen cache -- see _ensure_pens
+        self.update()
+        return self.current_color is None
 
     def set_filter_style(self, visible, color=None):
         """Apply a PolygonManager filter/color rule result to this item.
@@ -1834,11 +1858,16 @@ class PolygonTileItem(QtWidgets.QGraphicsItem):
         group = self._cache.get(level)
         if group is not None:
             return group
-        from .polygon_lod import decimate
+        from .polygon_lod import decimate_many, TILE_SHAPE_CELLS
         group = {}
-        tol = 2.0 ** level
-        for pts, color in self._polygons:
-            d = decimate(pts, tol) if level > 0 else pts
+        rings = [pts for pts, _color in self._polygons]
+        if level > 0:
+            # Every crown of the tile in one numpy pass. A crown smaller than
+            # the level's tolerance keeps a rough ring of its own vertices: it
+            # used to be cut to its first four, a sliver beside where the
+            # crown is -- the "triangles" of a zoomed-out view.
+            rings = decimate_many(rings, 2.0 ** level, cells=TILE_SHAPE_CELLS)
+        for d, (_pts, color) in zip(rings, self._polygons):
             c = color if color is not None else self._default_color
             key = c.rgba()
             entry = group.get(key)
@@ -3008,10 +3037,14 @@ class ImageViewer(QtWidgets.QGraphicsView):
         self._mods_cache = {}
         return {}
 
-    def _inspect_at_scene_point(self, scene_pt):
+    def _inspect_at_scene_point(self, scene_pt, hover=False):
         """
         Read pixel values from the viewer's image_data.image at the given scene point.
-        
+
+        hover=True: called for a mouse move, not a click. The project's
+        readout then never downloads a remote tile (see
+        ProjectTab.inspect_export_pixel).
+
         IMPORTANT: image_data.image is ALREADY modified (crop/rotate/hist/resize applied).
         We should NOT apply these transforms again. We only need to:
         1. Map scene coordinates to image pixel coordinates
@@ -3047,7 +3080,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
             payload = Ellipsis
             try:
                 ex, ey = self._export_pixel_index(scene_pt)
-                payload = owner.inspect_export_pixel(self, ex, ey)
+                payload = owner.inspect_export_pixel(self, ex, ey, hover=bool(hover))
             except Exception as e:
                 logging.warning(f"[Inspector] export-pixel read failed, showing the preview value: {e}")
             if payload is not Ellipsis:
@@ -3532,19 +3565,18 @@ class ImageViewer(QtWidgets.QGraphicsView):
     def smart_fit_to_scene_rect(
         self, rect, native_hw=None, *,
         max_native_scale=2.0, padding_fraction=0.20, settle_back=0.9,
+        min_fill=0.5, min_native_px=24.0,
     ):
-        """Actually ZOOM to frame this scene rect -- used only by
-        PolygonManager.zoom_to_groups ("Zoom to Polygon" / double-click)
-        when the combined target has real extent (a genuine polygon, not a
-        point -- see smart_zoom_to_scene_rect above for the point case,
-        and _select_group_in_viewers, which never calls this method at
-        all: a plain list click is pan-only, always).
+        """Actually ZOOM to frame this scene rect -- used by
+        PolygonManager.zoom_to_groups ("Zoom to Polygon" / double-click),
+        ImageViewer.zoom_to_items and the Find canopy window when the target
+        has real extent (a genuine polygon, not a point -- see
+        smart_zoom_to_scene_rect above for the point case, and
+        _select_group_in_viewers, which never calls this method at all: a
+        plain list click is pan-only, always).
 
-        One fitInView, one native-resolution-aware scale clamp, one
-        settle-back, one final centerOn -- replaces the old hardcoded
-        absolute scene-unit constants (min_dim=100.0, pad=max(50.0, ...))
-        that broke down across image resolutions/COG pyramid levels, with
-        no cap on how far fitInView could zoom in.
+        One fitInView, one resolution-aware scale clamp, one settle-back, one
+        final centerOn.
 
         rect: bounding rect of the polygon in SCENE coordinates. Expected
         to have real (non-near-zero) extent -- callers route point-like
@@ -3552,14 +3584,23 @@ class ImageViewer(QtWidgets.QGraphicsView):
         treated as "nothing to fit".
 
         native_hw: (H, W) of the FULL NATIVE raster (from
-        ProjectTab.polygon_basis_hw), used to cap zoom at max_native_scale
-        (default 200%) of NATIVE resolution -- deliberately NOT scale
-        relative to whatever pixmap happens to be cached right now
-        (self.transform().m11() alone), since on a COG that cached pixmap
-        is often a decimated preview, not the native raster. Pass None
-        when native size can't be resolved (e.g. an unsaved/synthetic
-        image with no file to probe); the cap is then skipped and
-        padding/settle-back alone apply.
+        ProjectTab.polygon_basis_hw). Scale is measured in screen pixels per
+        NATIVE pixel -- deliberately NOT relative to whatever pixmap happens
+        to be cached right now (self.transform().m11() alone), since on a COG
+        that cached pixmap is often a decimated preview, not the native
+        raster. Pass None when native size can't be resolved (e.g. an
+        unsaved/synthetic image with no file to probe); the clamp is then
+        skipped and padding/settle-back alone apply.
+
+        How far it magnifies:
+          * max_native_scale (200 % of native resolution) when the target is
+            still a good part of the view at that scale;
+          * a target that 200 % would leave small is magnified until it takes
+            `min_fill` of the view's shorter side. A crown on 1 m imagery is
+            5 - 16 pixels across: held at 200 % it came out 9 - 29 pixels on
+            screen, 1 - 6 % of the view -- "zoom to polygon is not zooming";
+          * never so far that the view shows fewer than `min_native_px` real
+            pixels across, nor past the viewer's own zoom limit.
         """
         try:
             if rect is None:
@@ -3570,38 +3611,30 @@ class ImageViewer(QtWidgets.QGraphicsView):
             cached = getattr(self, "_cached_pixmap_size", None)
             cached_pw, cached_ph = cached if cached else (0, 0)
 
-            # 1) Relative padding (percentage of the rect's own size, not a
-            # fixed scene-unit constant), plus a SMALL, purely-defensive
-            # floor so a near-zero-area rect still gets a sane nonzero
-            # starting size for fitInView instead of the old fixed
-            # min_dim=100.0.
+            # native pixels per scene unit: 1 when the picture is the raster
+            # itself, ~16 - 64 for the decimated preview of a COG
+            have_native = bool(native_hw and native_hw[0] and native_hw[1] and cached_pw)
+            per_scene = float(native_hw[1]) / float(cached_pw) if have_native else 1.0
+
+            # 1) Relative padding (a share of the rect's own size), then a
+            # floor: the view shows at least `min_native_px` REAL pixels
+            # across. It keeps fitInView from choking on a 0x0 input and a
+            # tiny target in its surroundings.
             #
-            # This floor is NOT where the native-resolution cap is
-            # enforced -- that's step 3 below, an exact post-fitInView
-            # clamp. An earlier version of this floor tried to PRE-empt the
-            # cap here too, sized off the viewport (vp_w*cached_pw /
-            # (max_native_scale*native_w)) -- but whenever the current
-            # pixmap is already close to native resolution (any plain,
-            # non-COG image: no decimated-preview gap, cached_pw≈native_w),
-            # that formula collapses to roughly "half the viewport size in
-            # scene units", disconnected from the polygon's/image's own
-            # size. Verified this is a code-quality simplification, NOT an
-            # independent bug: floor-expansion is always symmetric around
-            # the rect's own center (never moves centerOn's target), and
-            # the exact clamp in step 3 corrects the final scale to
-            # max_native_scale regardless of what the floor produced --
-            # the real "zoom lands outside the image" bug was in
-            # PolygonManager._get_polygon_scene_rect's own coordinate
-            # mapping (see canopie/qc/test_polygon_zoom.py's module
-            # docstring), not here. This floor only needs to keep
-            # fitInView from choking on a literal 0x0 input.
+            # The floor used to be 2 % of the PREVIEW's longer side. On the
+            # 2,573-px preview of a 164,598-px orthomosaic that is 3,665 real
+            # pixels: a 256-px crown was framed at 5 % of the view. Measured
+            # in real pixels it means the same on a preview and on a raster.
+            #
+            # Floor-expansion is symmetric around the rect's own centre, so
+            # it never moves centerOn's target (the "zoom lands outside the
+            # image" bug was in PolygonManager._get_polygon_scene_rect's
+            # coordinate mapping -- see canopie/qc/test_polygon_zoom.py).
             pad_x = rect.width() * padding_fraction
             pad_y = rect.height() * padding_fraction
             view_rect = rect.adjusted(-pad_x, -pad_y, pad_x, pad_y)
 
-            floor_w = floor_h = 0.0
-            if cached_pw and cached_ph:
-                floor_w = floor_h = 0.02 * max(cached_pw, cached_ph)
+            floor_w = floor_h = max(1e-6, float(min_native_px) / per_scene)
 
             if floor_w and view_rect.width() < floor_w:
                 cx = view_rect.center().x()
@@ -3618,15 +3651,31 @@ class ImageViewer(QtWidgets.QGraphicsView):
             # (including the clamp/settle-back scale adjustments) is final.
             self.fitInView(view_rect, QtCore.Qt.KeepAspectRatio)
 
-            # 3) Clamp to the native-resolution cap if fitInView overshot it.
-            if native_hw and native_hw[0] and native_hw[1] and cached_pw:
-                native_h, native_w = native_hw
+            # 3) Clamp if fitInView overshot what this target may be
+            # magnified to (see the docstring).
+            if have_native:
                 _t = self.transform()
                 cur = math.hypot(_t.m11(), _t.m12())
-                screen_px_per_native_px = cur * (cached_pw / float(native_w))
-                if screen_px_per_native_px > max_native_scale:
-                    clamp_factor = max_native_scale / screen_px_per_native_px
+                screen_px_per_native_px = cur / per_scene
+                allowed = float(max_native_scale)
+                target = max(rect.width(), rect.height()) * per_scene     # real pixels
+                vp = self.viewport().rect()
+                vp_min = float(min(vp.width(), vp.height()))
+                if target > 0 and vp_min > 0:
+                    allowed = max(allowed, float(min_fill) * vp_min / target)
+                if screen_px_per_native_px > allowed:
+                    clamp_factor = allowed / screen_px_per_native_px
                     self.scale(clamp_factor, clamp_factor)
+
+            # the wheel's own limit holds here too
+            try:
+                _t = self.transform()
+                cur = math.hypot(_t.m11(), _t.m12())
+                top = float(self.max_zoom_factor())
+                if top > 0 and cur > top:
+                    self.scale(top / cur, top / cur)
+            except Exception:
+                pass
 
             # 4) Settle back 10%.
             self.scale(settle_back, settle_back)
@@ -3636,6 +3685,11 @@ class ImageViewer(QtWidgets.QGraphicsView):
             # ordering, where centering happened BEFORE the trailing scale.
             self.centerOn(view_rect.center())
             self.setFocus()
+            # the sharp tile of the new view (a COG shows a preview until it is asked)
+            try:
+                self._trigger_highres_update()
+            except Exception:
+                pass
         except Exception as e:
             logging.debug(f"[smart_fit_to_scene_rect] failed: {e}")
 
@@ -4720,7 +4774,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
                         x0 = int(lx * scale_x); y0 = int(ly * scale_y)
                         if self._last_hover_pixel != (x0, y0):
                             self._last_hover_pixel = (x0, y0)
-                            self._inspect_at_scene_point(sp)
+                            self._inspect_at_scene_point(sp, hover=True)
             else:
                 # schedule hide after leaving image bounds
                 self._hover_hide_timer.start()
@@ -6014,6 +6068,22 @@ class ImageViewer(QtWidgets.QGraphicsView):
             # correctly (and lazily) once batching is needed again.
             self.invalidate_polygon_batch()
 
+    def apply_polygon_marks(self, colors):
+        """Mark the polygons of this viewer by name: `colors` = {group name:
+        QColor}; a polygon not named loses its mark. A mark is the outline
+        colour a tool gives a polygon (Find canopy: the crown is already
+        found on the other images), kept apart from the Polygon Manager's
+        filter colours, which win where a rule gives one. True when something
+        is drawn differently."""
+        touched = False
+        for item in self.get_all_polygons():
+            fn = getattr(item, "set_status_color", None)
+            if fn is not None and fn(colors.get(getattr(item, "name", None))):
+                touched = True
+        if touched and getattr(self, "_batch_tiles", None):
+            self.invalidate_polygon_batch()       # (lazily rebuilt: see apply_polygon_style_map)
+        return touched
+
     def clear_polygon_style(self):
         """Undo every filter/color rule in this viewer -- restores default
         red/blue outlines and full visibility."""
@@ -6407,7 +6477,9 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 arr = arr @ m + _np.array([t.dx(), t.dy()])
 
             geoms.append(arr)
-            colors.append(getattr(it, "current_color", None))
+            col = getattr(it, "current_color", None)
+            # (a tool's mark colours the tile as it colours the item)
+            colors.append(col if col is not None else getattr(it, "status_color", None))
             cxs.append(arr[:, 0].mean())
             cys.append(arr[:, 1].mean())
         if not geoms:
@@ -6531,9 +6603,12 @@ class ImageViewer(QtWidgets.QGraphicsView):
         """Select / deselect a polygon item, also while zoomed out: Qt cannot
         select an item that is hidden, and the tiles hide every item, so
         selecting from a list (Polygon Manager, ML manager, Annotator) did
-        nothing until zooming back in. The item is shown on its own first."""
+        nothing until zooming back in. The item is shown on its own first.
+        (Also a crown hidden while its image is still being drawn in chunks --
+        ProjectTab._draw_groups_chunked.)"""
         try:
-            if selected and getattr(self, "_batch_active", False)                     and not getattr(item, "_filtered_hidden", False) and self.are_polygons_visible():
+            if selected and (getattr(self, "_batch_active", False) or getattr(self, "_batch_hold", 0)) \
+                    and not getattr(item, "_filtered_hidden", False) and self.are_polygons_visible():
                 item.setVisible(True)
             item.setSelected(bool(selected))
         except RuntimeError:

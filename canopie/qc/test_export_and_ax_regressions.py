@@ -207,6 +207,36 @@ def test_write_json_safely_is_atomic(tmp_path):
             "truncates it in place; it must write a temp file and os.replace()")
 
 
+def test_write_json_safely_waits_for_a_target_held_open(tmp_path, monkeypatch):
+    """Windows refuses os.replace while the target is open elsewhere (a reader
+    thread, the indexer, antivirus) -- for a few milliseconds. The write was
+    dropped with a warning: the stretch or the edit just made was not kept.
+    It is retried; a target that stays locked still leaves the old file whole
+    and no temp file behind."""
+    import os as _os
+    pt = ProjectTab.__new__(ProjectTab)
+    target = tmp_path / "IMG_0002.ax"
+    pt._write_json_safely(str(target), {"viewer_stretch": {"mode": "percentile"}})
+    real, calls = _os.replace, []
+
+    def held(src, dst, n_fail):
+        calls.append(dst)
+        if len(calls) <= n_fail:
+            raise PermissionError(5, "Access is denied", dst)
+        return real(src, dst)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr(_os, "replace", lambda s, d: held(s, d, 2))
+    pt._write_json_safely(str(target), {"viewer_stretch": {"mode": "stddev"}})
+    assert len(calls) == 3
+    assert json.loads(target.read_text(encoding="utf-8")) == {"viewer_stretch": {"mode": "stddev"}}
+    del calls[:]
+    monkeypatch.setattr(_os, "replace", lambda s, d: held(s, d, 99))
+    pt._write_json_safely(str(target), {"viewer_stretch": {"mode": "minmax"}})
+    assert len(calls) == 5, "a target that stays locked is not waited for without end"
+    assert json.loads(target.read_text(encoding="utf-8")) == {"viewer_stretch": {"mode": "stddev"}}
+    assert [p.name for p in tmp_path.iterdir()] == ["IMG_0002.ax"], "a temp file was left behind"
+
+
 def test_write_json_safely_round_trips_and_leaves_no_temp(tmp_path):
     """Functional half: the atomic path must still actually write, must
     overwrite cleanly, and must not litter .tmp files next to the .ax."""

@@ -28,7 +28,9 @@ THE ACTUAL DESIGN (per explicit product direction)
     goes through `ImageViewer.smart_fit_to_scene_rect`: relative/
     resolution-scaled padding (never the old absolute min_dim=100.0), a
     fitInView, and a scale clamp to `max_native_scale` (200%) of NATIVE
-    resolution -- not of whatever pixmap happens to be cached right now,
+    resolution (a target that 200% would leave small is magnified until it
+    takes half of the view's shorter side: a crown on 1 m imagery is 5 - 16
+    pixels across) -- not of whatever pixmap happens to be cached right now,
     which on a COG is often a decimated preview (confirmed in this
     codebase's own comments, project_tab.py:20338-20340: a 3001x3131
     preview for a 48031x50101 native raster, a ~16x gap). Tests below
@@ -228,16 +230,23 @@ def test_smart_fit_large_polygon_zooms_out_to_fit(viewer_factory):
     assert ratio <= 2.0 + 1e-6
 
 
-def test_smart_fit_small_low_res_image_backward_compat(viewer_factory):
-    """The old min_dim=100 rarely engaged on a small image like this one --
-    confirm the new relative/floor logic still produces a sane,
-    non-degenerate fit, not a regression.
+def _share_of_view(v, rect):
+    """The larger share of the viewport's sides that `rect` takes on screen."""
+    a, b = v.mapFromScene(rect.topLeft()), v.mapFromScene(rect.bottomRight())
+    vp = v.viewport().rect()
+    return max(abs(b.x() - a.x()) / float(vp.width()), abs(b.y() - a.y()) / float(vp.height()))
+
+
+def test_smart_fit_small_polygon_on_a_low_res_image_fills_the_view(viewer_factory):
+    """A 20-pixel polygon on a small image. Held at 200 % of native it came
+    out 36 pixels on screen: "zoom to polygon is not zooming" on 1 m
+    hyperspectral scenes, where a crown is 5 - 16 pixels across. A target
+    that 200 % would leave small is magnified until it takes about half of
+    the view's shorter side.
 
     Deliberately doesn't assert tight centering here: on an image this
-    small relative to the viewport, the native-cap floor can legitimately
-    exceed the image's own extent, and Qt's centerOn() can't fully center
-    a point near the scene's edge when there's nowhere further to scroll --
-    that's expected QGraphicsView boundary behavior, not a bug."""
+    small relative to the viewport Qt's centerOn() can't fully center a
+    point near the scene's edge when there's nowhere further to scroll."""
     v = _viewer_with_image(viewer_factory, img=(500, 400))
     rect = QtCore.QRectF(240, 190, 20, 20)
 
@@ -246,7 +255,70 @@ def test_smart_fit_small_low_res_image_backward_compat(viewer_factory):
     m11 = v.transform().m11()
     assert m11 > 0 and m11 == m11 and m11 not in (float("inf"), float("-inf"))
     ratio = _screen_px_per_native_px(v, (400, 500))
+    assert ratio > 2.0, f"a 20-pixel polygon was left at {ratio:.2f}x: {20 * ratio:.0f} px on screen"
+    vp = v.viewport().rect()
+    on_screen = 20 * m11 / float(min(vp.width(), vp.height()))
+    assert 0.35 <= on_screen <= 0.75, f"the polygon takes {on_screen:.2f} of the view's shorter side"
+
+
+def test_smart_fit_a_crown_on_one_metre_imagery_is_framed(viewer_factory):
+    """The gigante hyperspectral scenes: ~1800 x 1800 pixels, a crown 16 x 14
+    pixels, a viewer 447 x 816. It was shown 29 x 26 pixels (6 % of the view)."""
+    v = _viewer_with_image(viewer_factory, w=460, h=830, img=(1799, 1809))
+    rect = QtCore.QRectF(900, 900, 16, 14)
+
+    v.smart_fit_to_scene_rect(rect, native_hw=(1809, 1799))
+
+    share = _share_of_view(v, rect)
+    assert 0.35 <= share <= 0.75, f"the crown takes {share:.2f} of the view"
+    got, mid = v.mapFromScene(rect.center()), v.viewport().rect().center()
+    assert abs(got.x() - mid.x()) <= 3 and abs(got.y() - mid.y()) <= 3
+
+
+def test_smart_fit_never_shows_fewer_than_a_few_real_pixels(viewer_factory):
+    """A 3-pixel target is not blown up to fill the view: the view keeps at
+    least 24 real pixels across, so the target stays in its surroundings."""
+    v = _viewer_with_image(viewer_factory, w=460, h=830, img=(1799, 1809))
+    rect = QtCore.QRectF(900, 900, 3, 3)
+
+    v.smart_fit_to_scene_rect(rect, native_hw=(1809, 1799))
+
+    vp = v.viewport().rect()
+    tl, br = v.mapToScene(vp.topLeft()), v.mapToScene(vp.bottomRight())
+    assert min(br.x() - tl.x(), br.y() - tl.y()) >= 24.0 - 1e-6
+    assert _share_of_view(v, rect) >= 0.08, "a small target is still magnified"
+
+
+def test_smart_fit_keeps_the_native_cap_for_a_target_that_is_large_at_200_percent(viewer_factory):
+    """The 200 % cap still holds where it leaves the target a good part of
+    the view: only a target it would leave small is magnified further."""
+    v = _viewer_with_image(viewer_factory, img=(2000, 1500))
+    rect = QtCore.QRectF(800, 600, 300, 300)
+
+    v.smart_fit_to_scene_rect(rect, native_hw=(1500, 2000))
+
+    ratio = _screen_px_per_native_px(v, (1500, 2000))
     assert ratio <= 2.0 + 1e-6, f"exceeded the native cap: {ratio:.2f}x"
+    assert _share_of_view(v, rect) >= 0.45
+
+
+def test_smart_fit_frames_a_crown_on_a_heavily_decimated_preview(viewer_factory):
+    """The gigante orthomosaic: a 2573 x 2865 preview of a 164598 x 183250
+    raster (64 real pixels per preview pixel). The view used to keep 2 % of
+    the PREVIEW's longer side in sight -- 3,665 real pixels -- so a 256-pixel
+    crown was framed at 5 % of the view. The floor is in real pixels now."""
+    import types
+    v = _viewer_with_image(viewer_factory, w=1860, h=830, img=(2573, 2865))
+    # what a COG's image carries: real pixels per preview pixel (the viewer's
+    # own zoom limit, 50 screen pixels per REAL pixel, is measured with it)
+    v.image_data = types.SimpleNamespace(display_scale=64.0)
+    rect = QtCore.QRectF(1300, 1400, 4, 3)          # 256 x 192 real pixels
+    native_hw = (183250, 164598)
+
+    v.smart_fit_to_scene_rect(rect, native_hw)
+
+    assert _share_of_view(v, rect) >= 0.35
+    assert _screen_px_per_native_px(v, native_hw) <= 2.0 + 1e-6
 
 
 def test_smart_fit_native_hw_none_skips_clamp_gracefully(viewer_factory):
@@ -644,9 +716,9 @@ def test_smart_fit_floor_is_small_and_content_relative_without_native_hw(viewer_
     br = v.mapToScene(vp.bottomRight())
     view_w, view_h = br.x() - tl.x(), br.y() - tl.y()
 
-    # The floor is 2% of the image's longest side (80 for this 4000px
-    # image) -- confirm the final view is in that ballpark, not hundreds of
-    # scene units disconnected from the image/polygon size.
+    # The view is the padded polygon (the floor, 24 real pixels, is far
+    # below it) -- confirm it is in that ballpark, not hundreds of scene
+    # units disconnected from the image/polygon size.
     assert view_w < 200 and view_h < 200
 
     # And still inside the image -- the polygon (1960-2068, 2411-2493) is

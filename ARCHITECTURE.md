@@ -34,10 +34,15 @@ main.py
               ├── polygon_manager.py      PolygonManager (QDialog) — polygon-group tree, import/visibility
               │     └── annotator.py      Annotator (PolygonManager subclass) — custom per-polygon properties
               ├── polygon_bulk.py         bulk crown copies (replicate, copy to roots, import) off the GUI thread
+              ├── project_import.py       places another project's polygons by image (same raster / same ground), no Qt
               ├── canopy_finder_dialog.py Find canopy in other images (dialog, worker, saved records, overlay)
               │     ├── canopy_finder.py  the search: georeference -> geo prior -> registration (no Qt)
               │     ├── canopy_finder_meta.py  EXIF/XMP camera fields, flat EXIF footprint, shared EXIF cache
               │     └── dsm_geometry.py   raw frames as cameras over a DSM: ray cast, prior, overlay (no Qt, no GDAL)
+              ├── crown_outliner_dialog.py  Modules > Outline crowns with Claude (window, worker, the new polygons)
+              │     └── crown_outliner.py  pictures of an area -> Claude marks the trees -> Smart Canopy edges (no Qt)
+              ├── crown_annotator_dialog.py  Modules > Annotate crowns with Claude (window, worker)
+              │     └── crown_annotator.py  the scoring, and the connection to Claude both modules use (no Qt)
               ├── machine_learning_manager.py  MachineLearningManager + RootOffsetDialog + AnalysisOptionsDialog
               ├── loaders.py              async image loading (QThreadPool/QRunnable), EXIF batch, ImageProcessor
               ├── image_data.py           ImageData — reads one image file, classifies rgb/thermal/multispectral
@@ -238,6 +243,58 @@ search with a held-out split) remain for offline work. Diagnostic on BCI (held-o
 centres 0.57, true centres 0.66, true centres and sizes 0.77; `SIZE_MODEL_BCI` (ridge on
 `size_features`) predicts each crown's size well (correlation 0.75), but finding the centres is the
 limit.
+
+**Claude connection** (`claude_connection.py`, opened by `ProjectTab.show_claude_connection`): the API key or
+login for all that asks Claude, kept by `crown_annotator_dialog.save_connection`. `check` tests a key with
+the list of models (free) and a login with one short question.
+
+**Crowns drawn again after Find canopy** (`crown_redraw.py`, no Qt; the tick in `canopy_finder_dialog.py`).
+`_on_result` leaves the saving of these rows to `_save_waiting`; `_start_redraw` hands them to `RedrawWorker`
+(`crown_redraw.run`, five dates per question, answers kept in `<project>/crown_redraw_cache`), `_apply_redrawn`
+puts an answer into its `Result` (the registered outline stays in `extra["before_redraw"]`), and `_after_search`
+goes on as without the tick. The tests (`canopie/qc/test_crown_redraw.py`) call no model.
+
+**Outline crowns with Claude** (`crown_outliner.py`, no Qt; window `crown_outliner_dialog.py`; Modules
+menu): a vision model finds the trees, Smart Canopy draws their edges. The engine works in raw file px.
+1. `prepare` cuts the area (what is on screen, a polygon or the image) into pictures (`plan_pictures`) in
+   which an ordinary crown is `CROWN_PX` (197) px wide, with a margin around the area. A picture has at
+   most 2000 px a side and 4784 patches of 28 px: Claude shrinks a larger one and answers in the shrunken
+   pixels. `look_of` / `make_photo` stretch the colours and even out the light. The example picture is
+   the spot with the most crowns drawn by hand (6 or more); from 20 on, their widths are told too.
+2. `ask_claude` sends each picture once, over HTTPS (`_ask_api`) or through `claude -p` and its Read tool
+   (`_ask_cli`), which compresses a picture to about 500 KB first. Key and login are `crown_annotator`'s.
+   Answers are kept in `<project>/crown_outliner_cache`, by picture, text, model and effort.
+3. `trace_clicks` runs `canopy_tracer.select_canopy` for each tree, with a brush of 0.6 x a user's and the
+   clicks of the trees around it erased. `merge_seams` keeps a tree marked in two pictures once,
+   `leave_out` drops trees outlined already, `tidy_outlines` removes overlaps. In `MODE_OUTLINE` the
+   outlines are Claude's own.
+4. The dialog maps the crowns back (`view_alignment.raw_to_record_pts`) and adds them with
+   `ProjectTab.import_polygons_bulk`, in one undo step. Their property `outlined_by` keeps them out of the
+   example picture and out of the comparison below.
+5. The refine pass (`refine`, `Options.refine`) is a second look. `_look_closer` shows every crown in a
+   close-up (`close_up`: 840 px, twice as wide as the outline it has, a yellow cross on the tree), eight to a
+   question, and Claude draws its border again. The old outline stays when the answer is missing, off the
+   cross, tiny or wider than a crown can be; one that reaches the edge of its picture is asked for once more
+   from further away. `snap_to_edge` lays the line on the leaves with Smart Canopy (mode clicks only).
+   `_search` then shows pictures twice as fine with the outlines so far in cyan and asks for the trees that
+   have none, which get close-ups too; `one_each` makes two outlines of one tree one. What ends the pass
+   early (no credits, three failures) is `Result.problem`, and the crowns keep the outlines they have.
+   `Options.only_refine` runs it alone on crowns made before: `Result.names` tells whose new outline each one
+   is, `Result.same` which crowns turned out to be part of another. `<project>/crown_outliner.json` keeps the
+   areas every crown was given (`made`); one with another area was corrected by hand and is left alone.
+6. `estimate` says before a run what it sends, costs and takes (`Outlook`). `TOKENS`, `THINKING` and `SPEED`
+   hold the rates per million picture px, from real answers; how many close-ups there will be follows from the
+   widths at *Most crowns are* (`_fill`). Every answer adds a line to `usage.jsonl` in the answers' folder; from
+   three of the same model, effort and kind on, those count instead.
+
+The wording of `instructions` was tested on hand-drawn crowns (129 in closed tropical forest: 79 % found,
+mean IoU 0.68 with Opus 5.6 at a high effort), so measure again after changing it. The window does that: with
+*Leave out trees that are outlined already* unticked, it tells how many of your crowns were found and their
+mean IoU. The refine pass (`close_up_text`, `search_text`) was tuned with Sonnet 5.6 at low effort on one half
+of a plot; on the other half (111 crowns, asked once) it found 78 instead of 54, mean IoU 0.63 instead of 0.44.
+The first pictures were coarse there, 8.1 cm per pixel; at 5.3 cm the first pass alone found 69 (0.55).
+The tests (`canopie/qc/test_crown_outliner.py`) call no model: a local server answers from the picture it
+is sent, so a wrong scale or offset puts the crowns in the wrong place.
 
 **Point items carry SUB-PIXEL precision, and must keep it.** `EditablePolygonItem.polygon`
 holds genuine scene coordinates; `EditablePointItem.points` is pixmap-LOCAL instead, so a true
@@ -630,6 +687,7 @@ reprojected.
 | Add a menu action / global command | `main_window.py` `setup_menu` / `setup_main_toolbar`, then a delegate method on `ProjectTab` |
 | Change how images are grouped into roots | `ProjectTab.open_folder` / `load_*_images_from_folder`, root offset logic |
 | Change polygon drawing/editing UX | `image_viewer.py` (`EditablePolygonItem`, `start_drawing_with_group_name`, mouse events) |
+| Change what Claude is told or shown when it outlines crowns | `crown_outliner.instructions` / `picture_image` / `example_image`; compare on hand-drawn crowns before and after (see "Outline crowns with Claude" under Polygons) |
 | Add/adjust an image edit | `image_editor_dialog.py` + `ProjectTab.apply_aux_modifications` / `_apply_ax_to_raw` + `.ax` schema |
 | Add a vegetation index / band function | `utils.py` (add helper + expose in `__all__`) and/or `performance.FastBandMathEngine` |
 | Change CSV/EXIF/thumbnail export | export worker classes + `save_polygons_to_csv` / `extract_exif_to_csv` / `save_all_thumbnails` in `project_tab.py` |

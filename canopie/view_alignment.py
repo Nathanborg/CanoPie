@@ -102,18 +102,175 @@ def spot_residuals(M, spots):
     return out
 
 
-def fit_similarity(spots, min_spots=2, side_px=None, reject=True):
+#: a spot farther from the fit of the majority than this many times the
+#: majority's own spread is a mismatch (_consensus)
+CONSENSUS_K = 6.0
+CONSENSUS_MAX_PAIRS = 400
+#: with a georeference (`prior`), the spots' own scale and rotation replace
+#: the georeference's only when they predict a left-out spot this much better
+PRIOR_GAIN = 0.8
+
+
+def _spot_w(spot, k):
+    return np.full(k, max(1e-3, float(spot.get("weight", 1.0))) / k)
+
+
+def _sim_fit(spots, idx):
+    """(M, reflected): weighted least-squares similarity of spots[idx]."""
+    src = np.vstack([np.asarray(spots[i]["src"], np.float64).reshape(-1, 2) for i in idx])
+    dst = np.vstack([np.asarray(spots[i]["dst"], np.float64).reshape(-1, 2) for i in idx])
+    w = np.concatenate([_spot_w(spots[i], len(np.asarray(spots[i]["src"]).reshape(-1, 2))) for i in idx])
+    return _umeyama(src, dst, w)
+
+
+def _prior_linear(prior):
+    """The 2x2 part of a prior (raw reference px -> raw image px by the
+    georeference), or None when it is not usable."""
+    if prior is None:
+        return None
+    try:
+        A = np.asarray(prior, np.float64)[:2, :2]
+    except Exception:
+        return None
+    if A.shape != (2, 2) or not np.isfinite(A).all() or abs(np.linalg.det(A)) < 1e-9:
+        return None
+    return A
+
+
+def _shift_fit(spots, idx, A):
+    """The georeference's scale and rotation (A, 2x2) with the weighted mean
+    shift of spots[idx]."""
+    num, den = np.zeros(2), 0.0
+    for i in idx:
+        src = np.asarray(spots[i]["src"], np.float64).reshape(-1, 2)
+        dst = np.asarray(spots[i]["dst"], np.float64).reshape(-1, 2)
+        w = max(1e-3, float(spots[i].get("weight", 1.0)))
+        num += w * (dst - src @ A.T).mean(0)
+        den += w
+    M = np.empty((2, 3))
+    M[:, :2] = A
+    M[:, 2] = num / den
+    return M
+
+
+def _global_fit(spots, idx, model, A):
+    """(M, reflected) of spots[idx] under `model` ("similarity" | "shift")."""
+    if model == "shift" and A is not None:
+        return _shift_fit(spots, idx, A), False
+    return _sim_fit(spots, idx)
+
+
+def _global_model(spots, idx, prior):
+    """"similarity" (the spots' own shift, rotation and scale) or "shift" (the
+    georeference's rotation and scale, the spots' shift).
+
+    Two orthomosaics with a georeference already agree in scale and rotation
+    to a fraction of a percent; what they lack is a shift, and local
+    distortions. A similarity fitted to the spots reads those distortions as
+    scale and rotation, which costs little between the spots and a lot away
+    from them: five spots in the west of a mosaic pair gave a scale of 1.023,
+    and crowns 6000 px to the east landed 23-27 m off where the shift alone
+    puts them within 1-4 m. On 30 orthomosaics with 60 spots each the shift
+    alone also predicted a left-out spot better than the spots' similarity
+    (29 of 30). So with a prior the shift is used, unless the similarity
+    predicts a left-out spot clearly better (PRIOR_GAIN): a georeference that
+    really is off in scale or rotation. Fewer than three spots cannot tell."""
+    A = _prior_linear(prior)
+    if A is None:
+        return "similarity"
+    if len(idx) < 3:
+        return "shift"
+
+    def _loo(model):
+        e = []
+        for j in range(len(idx)):
+            M, _r = _global_fit(spots, idx[:j] + idx[j + 1:], model, A)
+            e.append(spot_residuals(M, [spots[idx[j]]])[0])
+        return float(math.sqrt(np.mean(np.square(e))))
+
+    return "similarity" if _loo("similarity") < PRIOR_GAIN * _loo("shift") else "shift"
+
+
+def _consensus(spots, idx, side_px):
+    """`idx` without the gross mismatches, judged against the fit of the
+    MAJORITY of the spots instead of the fit of all the others.
+
+    Leave-one-out against a least-squares fit finds one wrong spot. Two or
+    more hide each other: whichever is left out, the fit of the rest still
+    holds a wrong spot and is dragged by it, so every spot looks about as bad
+    and none is dropped. (Seven hand-drawn spots on a pair of thermal mosaics,
+    two of them matched 26-33 m away with the best scores: all seven were kept
+    and the alignment put the crowns 21-27 m off.)
+
+    The similarity of every pair of spots is tried (CONSENSUS_MAX_PAIRS at
+    most); the one the larger half of the spots agrees with best is kept
+    (least median of squares) and refitted on that half. The half is
+    (n + 3) // 2 spots: one more than a bare majority, because three spots
+    of five always fit some similarity well. The half's own spread -- its
+    worst residual -- is the yardstick: a spot farther from the fit than
+    CONSENSUS_K times it, and than half a spot, is out. The margin is wide on
+    purpose: a mosaic's local distortion is no mismatch (on 30 orthomosaics
+    of one forest with 60 spots each it drops no spot the leave-one-out tests
+    keep), and the finer judgement stays with those tests. Spots marked
+    "keep" always stay, and so do all of them when no majority agrees (a
+    large spread)."""
+    n = len(idx)
+    if n < 4:
+        return list(idx)
+    h = (n + 3) // 2
+    S = [np.asarray(spots[i]["src"], np.float64).reshape(-1, 2) for i in idx]
+    D = [np.asarray(spots[i]["dst"], np.float64).reshape(-1, 2) for i in idx]
+    W = [_spot_w(spots[i], len(p)) for i, p in zip(idx, S)]
+    PS, PD = np.vstack(S), np.vstack(D)
+    seg = np.repeat(np.arange(n), [len(p) for p in S])
+    cnt = np.bincount(seg, minlength=n).astype(np.float64)
+
+    def _res(M):
+        d = apply(M, PS) - PD
+        return np.bincount(seg, weights=np.hypot(d[:, 0], d[:, 1]), minlength=n) / cnt
+
+    def _fit_of(sel):
+        return _umeyama(np.vstack([S[k] for k in sel]), np.vstack([D[k] for k in sel]),
+                        np.concatenate([W[k] for k in sel]))[0]
+
+    pairs = [(a, b) for a in range(n) for b in range(a + 1, n)]
+    if len(pairs) > CONSENSUS_MAX_PAIRS:
+        step = len(pairs) / float(CONSENSUS_MAX_PAIRS)
+        pairs = [pairs[int(k * step)] for k in range(CONSENSUS_MAX_PAIRS)]
+    best = None
+    for a, b in pairs:
+        r = _res(_fit_of((a, b)))
+        key = float(np.partition(r, h - 1)[h - 1])
+        if np.isfinite(key) and (best is None or key < best[0]):
+            best = (key, r)
+    if best is None:
+        return list(idx)
+    r = best[1]
+    for _ in range(3):                      # refit on the half that agrees best
+        r = _res(_fit_of(np.argsort(r, kind="stable")[:h]))
+    spread = float(np.partition(r, h - 1)[h - 1])
+    lim = max(CONSENSUS_K * spread, 0.5 * float(side_px or 0.0))
+    return [i for k, i in enumerate(idx) if r[k] <= lim or spots[i].get("keep")]
+
+
+def fit_similarity(spots, min_spots=2, side_px=None, reject=True, prior=None):
     """Least-squares similarity (no reflection) from matched spots.
 
     spots: [{"src": (k, 2) points, "dst": (k, 2) points, "weight": float,
              "keep": bool (never dropped as an outlier: a pair the user chose)}]
     -- every spot contributes all its corners, so even two spots fix the
-    rotation well. Outliers are dropped one spot at a time while the worst
-    residual exceeds max(3 x the median, 1.5 % of the spot side) and at least
-    three spots remain.
+    rotation well. Outliers: first the spots far from what the majority agrees
+    on (_consensus: several wrong spots at once), then one spot at a time
+    while the worst residual exceeds max(3 x the median, 1.5 % of the spot
+    side) and at least three spots remain.
+
+    prior: 2x3 raw reference px -> raw image px by the georeference of the two
+    images (None without one). With it the fit keeps the georeference's scale
+    and rotation and takes the shift from the spots, unless the spots' own
+    similarity is clearly better (_global_model); "model" says which.
 
     Returns {"M", "used" (bool per spot), "rms_px", "residuals", "reflected",
-    "n_used"} or None when fewer than `min_spots` spots are usable."""
+    "n_used", "model"} or None when fewer than `min_spots` spots are usable."""
     use = [i for i, s in enumerate(spots) if s.get("dst") is not None and len(s.get("src", [])) >= 1]
     if len(use) < int(min_spots):
         return None
@@ -124,14 +281,11 @@ def fit_similarity(spots, min_spots=2, side_px=None, reject=True):
             side_px = 100.0
 
     def _fit(idx):
-        src = np.vstack([np.asarray(spots[i]["src"], np.float64).reshape(-1, 2) for i in idx])
-        dst = np.vstack([np.asarray(spots[i]["dst"], np.float64).reshape(-1, 2) for i in idx])
-        w = np.concatenate([np.full(len(np.asarray(spots[i]["src"]).reshape(-1, 2)),
-                                    max(1e-3, float(spots[i].get("weight", 1.0)))
-                                    / len(np.asarray(spots[i]["src"]).reshape(-1, 2))) for i in idx])
-        return _umeyama(src, dst, w)
+        return _sim_fit(spots, idx)
 
     idx = list(use)
+    if reject:
+        idx = _consensus(spots, idx, side_px)
     M, refl = _fit(idx)
     while reject and len(idx) > 3:
         # leave-one-out: a wrong spot drags a plain least-squares fit toward
@@ -151,13 +305,16 @@ def fit_similarity(spots, min_spots=2, side_px=None, reject=True):
             break
         idx.pop(k)
         M, refl = _fit(idx)
+    model = _global_model(spots, idx, prior)
+    if model == "shift":
+        M, refl = _global_fit(spots, idx, model, _prior_linear(prior))
     res_all = spot_residuals(M, [spots[i] if i in use else {"src": [[0, 0]], "dst": [[0, 0]]}
                                   for i in range(len(spots))])
     used = [i in idx for i in range(len(spots))]
     r_used = [res_all[i] for i in idx]
     rms = float(math.sqrt(np.mean(np.square(r_used)))) if r_used else float("nan")
     return {"M": M, "used": used, "rms_px": rms, "residuals": res_all, "reflected": bool(refl),
-            "n_used": len(idx)}
+            "n_used": len(idx), "model": model}
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -264,7 +421,7 @@ def _local_sigma(spots, idx, side_px):
     return float(max(0.7 * nn, 1.5 * float(side_px or 0.0), 1.0))
 
 
-def fit_alignment(spots, mode="local", min_spots=2, side_px=None):
+def fit_alignment(spots, mode="local", min_spots=2, side_px=None, prior=None):
     """The fit used by viewer alignment.
 
     mode "global": fit_similarity (one shift, rotation and scale).
@@ -274,6 +431,9 @@ def fit_alignment(spots, mode="local", min_spots=2, side_px=None):
                    the local counterpart of fit_similarity's test, which would
                    otherwise throw out every spot that sits in a distorted
                    part of the mosaic).
+
+    prior: the georeference's own transform (fit_similarity); the global part
+    then keeps its scale and rotation unless the spots clearly say otherwise.
 
     Returns fit_similarity's dict plus "mode", "local" (the field or None),
     "warp" ({"M", "local"}) and "loo_px" (RMS error of each spot as predicted
@@ -285,13 +445,13 @@ def fit_alignment(spots, mode="local", min_spots=2, side_px=None):
         except Exception:
             side_px = 100.0
     if mode != "local":
-        g = fit_similarity(spots, min_spots=min_spots, side_px=side_px)
+        g = fit_similarity(spots, min_spots=min_spots, side_px=side_px, prior=prior)
         if g is None:
             return None
         g.update(mode="global", local=None, warp={"M": np.asarray(g["M"]).tolist()},
-                 loo_px=_loo_global(spots, g, side_px))
+                 loo_px=_loo_global(spots, g, side_px, prior))
         return g
-    g = fit_similarity(spots, min_spots=min_spots, side_px=side_px, reject=False)
+    g = fit_similarity(spots, min_spots=min_spots, side_px=side_px, reject=False, prior=prior)
     if g is None:
         return None
     idx = [i for i, u in enumerate(g["used"]) if u]
@@ -299,9 +459,12 @@ def fit_alignment(spots, mode="local", min_spots=2, side_px=None):
         g.update(mode="global", local=None, warp={"M": np.asarray(g["M"]).tolist()}, loo_px=float("nan"))
         return g
 
+    A = _prior_linear(prior)
+    model = ["similarity"]
+
     def _glob(ix):
-        r = fit_similarity([spots[i] for i in ix], min_spots=1, side_px=side_px, reject=False)
-        return np.asarray(r["M"], np.float64), bool(r["reflected"])
+        M_, r_ = _global_fit(spots, list(ix), model[0], A)
+        return np.asarray(M_, np.float64), bool(r_)
 
     def _loo(ix, M):
         sig = _local_sigma(spots, ix, side_px)
@@ -320,6 +483,9 @@ def fit_alignment(spots, mode="local", min_spots=2, side_px=None):
     g0 = fit_similarity(spots, min_spots=min_spots, side_px=side_px, reject=True)
     inl = sorted(set(i for i, u in enumerate(g0["used"]) if u)
                  | set(i for i in idx if spots[i].get("keep")))
+    # the georeference's scale and rotation, or the spots' own: judged on the
+    # spots that passed the test
+    model[0] = _global_model(spots, inl if len(inl) >= 3 else idx, prior)
     if len(inl) >= 3:
         # 2. a spot the global test dropped only because it sits in a
         #    distorted part of the mosaic comes back when the field of the
@@ -363,19 +529,19 @@ def fit_alignment(spots, mode="local", min_spots=2, side_px=None):
     return {"M": M, "used": [i in idx for i in range(len(spots))],
             "rms_px": float(math.sqrt(np.mean(np.square(r_used)))),
             "residuals": res_all, "reflected": refl, "n_used": len(idx),
-            "mode": "local", "local": local, "warp": warp,
+            "mode": "local", "local": local, "warp": warp, "model": model[0],
             "loo_px": float(math.sqrt(np.mean(np.square(errs))))}
 
 
-def _loo_global(spots, g, side_px):
+def _loo_global(spots, g, side_px, prior=None):
     idx = [i for i, u in enumerate(g["used"]) if u]
     if len(idx) < 3:
         return float("nan")
+    A, model = _prior_linear(prior), g.get("model", "similarity")
     errs = []
     for j in range(len(idx)):
-        rest = [spots[i] for i in idx[:j] + idx[j + 1:]]
-        r = fit_similarity(rest, min_spots=1, side_px=side_px, reject=False)
-        errs.append(spot_residuals(r["M"], [spots[idx[j]]])[0])
+        M, _r = _global_fit(spots, idx[:j] + idx[j + 1:], model, A)
+        errs.append(spot_residuals(M, [spots[idx[j]]])[0])
     return float(math.sqrt(np.mean(np.square(errs))))
 
 

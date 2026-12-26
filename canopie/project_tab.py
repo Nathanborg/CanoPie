@@ -166,6 +166,67 @@ class _CoordinateResolveWorker(QtCore.QThread):
         self.done.emit(out, time.time() - t0)
 
 
+# ------------------------------------------------------------ export crash log
+# A CSV export turns faulthandler on, so that a hard crash in its worker
+# threads leaves a traceback on disk -- for the export's duration only, and
+# for the crashing thread only. It used to stay on after the export, dumping
+# ALL threads: Windows raises harmless COM exceptions on its own threads
+# (RPC_E_DISCONNECTED 0x80010108, RPC_E_SERVER_DIED_DNE 0x80010012, e.g. as a
+# window goes), faulthandler took each for a crash and walked the main
+# thread's frames from that foreign thread while they changed -- an access
+# violation, at exit or at any moment after an export. The background export
+# also closed the log file but left faulthandler writing to its descriptor,
+# which the next file opened gets.
+_EXPORT_CRASH_LOG = {"n": 0, "file": None}
+_EXPORT_CRASH_LOG_LOCK = threading.Lock()
+
+
+def _export_crash_log_begin(path):
+    """Turn faulthandler on for an export, writing to ``path``; pair every
+    call with _export_crash_log_end(). Left alone when something else turned
+    it on (python -X faulthandler, pytest). Returns the open log file, or
+    None."""
+    import faulthandler
+    with _EXPORT_CRASH_LOG_LOCK:
+        st = _EXPORT_CRASH_LOG
+        if st["n"] == 0:
+            st["file"] = None
+            try:
+                if not faulthandler.is_enabled():
+                    f = open(path, "a", buffering=1, encoding="utf-8", errors="replace")
+                    try:
+                        faulthandler.enable(file=f, all_threads=False)
+                    except Exception:
+                        f.close()
+                        raise
+                    st["file"] = f
+            except Exception as e:
+                logging.debug("[export] crash log not on: %s", e)
+        st["n"] += 1
+        return st["file"]
+
+
+def _export_crash_log_end():
+    """The export is over: faulthandler off (before its file closes) once the
+    last export running ends -- if an export turned it on."""
+    import faulthandler
+    with _EXPORT_CRASH_LOG_LOCK:
+        st = _EXPORT_CRASH_LOG
+        if st["n"] <= 0:
+            return
+        st["n"] -= 1
+        if st["n"] == 0 and st["file"] is not None:
+            f, st["file"] = st["file"], None
+            try:
+                faulthandler.disable()
+            except Exception:
+                pass
+            try:
+                f.close()
+            except Exception:
+                pass
+
+
 class ExportWorker(QtCore.QThread):
     """
     Background worker thread for CSV polygon export.
@@ -201,6 +262,8 @@ class ExportWorker(QtCore.QThread):
         self.output_path = output_path
         self.opts = opts or {}
         self.polygons_to_process = polygons_to_process or []
+        # polygons an applied Polygon Manager filter left out of this export
+        self._filter_left_out = int(getattr(project_tab, "_csv_filter_left_out", 0) or 0)
         self.exif_data_dict = exif_data_dict or {}
         self.exif_tags = exif_tags or []
         self.model_loaded = model_loaded
@@ -224,19 +287,19 @@ class ExportWorker(QtCore.QThread):
             pass
 
     def run(self):
-        import os, csv, json, time, logging, tempfile, faulthandler, threading
+        import os, csv, json, time, logging, tempfile, threading
 
-        # Enable a faulthandler dump to disk for true hard-crashes (segfault/access violation).
-        fh = None
+        # A faulthandler dump to disk for true hard crashes (segfault/access
+        # violation), while the export runs (see _export_crash_log_begin). Not
+        # in snapshot_dir: the open log kept that folder from being removed.
+        fh = _export_crash_log_begin(os.path.join(tempfile.gettempdir(),
+                                                  "canopie_csv_export_faulthandler.log"))
         try:
-            d = self.snapshot_dir or tempfile.gettempdir()
-            fh_path = os.path.join(d, "canopie_csv_export_faulthandler.log")
-            fh = open(fh_path, "a", encoding="utf-8", errors="replace")
-            faulthandler.enable(file=fh, all_threads=True)
-            fh.write("\n\n===== CSV EXPORT START {} =====\n".format(time.strftime("%Y-%m-%d %H:%M:%S")))
-            fh.flush()
+            if fh is not None:
+                fh.write("\n\n===== CSV EXPORT START {} =====\n".format(time.strftime("%Y-%m-%d %H:%M:%S")))
+                fh.flush()
         except Exception:
-            fh = None
+            pass
 
         # Reduce risk of OpenMP / BLAS / OpenCV / sklearn thread interactions (esp. on Windows).
         try:
@@ -600,8 +663,10 @@ class ExportWorker(QtCore.QThread):
                 mem_note = (f"; WARNING: {len(_skipped)} image(s) skipped, no rows written for them. "
                             f"{next(iter(_skipped.values()))}")
 
+            flt_note = (f"; {self._filter_left_out} polygon(s) left out by the Polygon Manager's filter"
+                        if self._filter_left_out else "")
             self.finished.emit(self.output_path, True,
-                               f"Exported {len(all_keys)} columns ({errors} errors){rf_note}{ab_note}{mem_note}{shp_note}")
+                               f"Exported {len(all_keys)} columns ({errors} errors){rf_note}{ab_note}{mem_note}{shp_note}{flt_note}")
 
         except Exception as e:
             self.finished.emit(self.output_path, False, str(e))
@@ -660,9 +725,9 @@ class ExportWorker(QtCore.QThread):
                 if fh is not None:
                     fh.write("\n===== CSV EXPORT END {} =====\n".format(time.strftime("%Y-%m-%d %H:%M:%S")))
                     fh.flush()
-                    fh.close()
             except Exception:
                 pass
+            _export_crash_log_end()             # (faulthandler off, then the file closes)
 
 
 
@@ -3355,6 +3420,30 @@ def _binary_stretch_bounds(sample, lo, hi):
         return lo, hi
 
 
+def _display_stack_positions(sp, img):
+    """The positions, in the array `img`, of the channels a stretch draws --
+    what _compute_stretched_preview's _pick_display_stack picks: the `lo` /
+    `hi` of the bounds it computes are in this order. None if it cannot be told."""
+    try:
+        if img is None or getattr(img, "ndim", 0) not in (2, 3):
+            return None
+        if img.ndim == 2:
+            return [0]
+        C = int(img.shape[2])
+
+        def at(b, default):
+            return max(0, min(C - 1, int(default if b is None else b)))
+        mode = str(getattr(sp, "display_mode", None) or "auto").lower()
+        if mode == "single":
+            return [at(getattr(sp, "display_band", None), 0)]
+        if mode == "rgb" and C >= 3:
+            return [at(getattr(sp, "r_band", None), 0), at(getattr(sp, "g_band", None), 1),
+                    at(getattr(sp, "b_band", None), 2)]
+        return [0, 1, 2] if C >= 3 else [0]
+    except Exception:
+        return None
+
+
 def _stretch_signature(sp):
     """What a stretch maps with -- mode, percentiles / sigma / range, and which
     bands it shows. Kept with the preview's bounds (viewer._preview_stretch_bounds)
@@ -4133,8 +4222,59 @@ class _SliderPreviewTooltip(QtWidgets.QWidget):
         self.update()  # force repaint
 
 
-def _load_and_make_thumb(fp):
-    """Load any image (8/16-bit, 1-N bands, TIFF/PNG/JPG, stack/single) -> 8-bit RGB thumbnail."""
+#: A raster that cannot be read by window (no tiles / strips the reader takes)
+#: gets a slider thumbnail only when decoding it whole stays under this.
+_THUMB_MAX_DECODE_BYTES = 256 * 1024 * 1024
+#: Longest side a thumbnail is read at (shown at 200 x 150).
+_THUMB_READ_PX = 256
+
+
+def _thumb_window_read(fp, bands=None, allow_remote=True):
+    """(array (h, w, C <= 3) or None, handled): a small copy of a TIFF / remote
+    COG for a thumbnail, read through raster_reader -- the coarsest overview,
+    or every n-th pixel, of three bands only.
+
+    The thumbnail used to decode the WHOLE file (tifffile.asarray) and then
+    copy it three more times to stretch it: a 284-band 1922 x 1796 float32
+    scene is 3.9 GB decoded, ~16 GB at the peak, for a 128 px picture -- on
+    the GUI thread whenever the root slider was pressed. That is what took
+    the program down on a hyperspectral root.
+
+    handled=True means "do not fall back to a whole decode": the file was read
+    here, or it is too large / remote to read any other way."""
+    if not allow_remote and str(fp).lower().endswith(".cogref"):
+        return None, True                # even its header is a network read
+    try:
+        from . import raster_reader as RR
+        profile = RR.probe(fp)
+    except Exception:
+        profile = None
+    if profile is None:
+        return None, False
+    if getattr(profile, "remote", False) and not allow_remote:
+        return None, True
+    if not profile.is_windowable:
+        return None, profile.bytes_if_fully_loaded > _THUMB_MAX_DECODE_BYTES
+    try:
+        rd = RR.open_reader(fp, profile)
+        if rd is None:
+            return None, profile.bytes_if_fully_loaded > _THUMB_MAX_DECODE_BYTES
+        level = rd.overview_for(_THUMB_READ_PX)
+        lh, lw, n = rd.level_shape(level)[:3]
+        step = max(1, int(max(lh, lw)) // _THUMB_READ_PX)
+        use = [int(b) for b in (bands or []) if 0 <= int(b) < n][:3] or list(range(min(3, int(n))))
+        return np.asarray(rd.read_bands_full(use, level=level, step=step)), True
+    except Exception as e:
+        logging.debug("[thumb] windowed read of %s failed: %s", fp, e)
+        return None, profile.bytes_if_fully_loaded > _THUMB_MAX_DECODE_BYTES
+
+
+def _load_and_make_thumb(fp, bands=None, allow_remote=True):
+    """Load any image (8/16-bit, 1-N bands, TIFF/PNG/JPG, stack/single) -> 8-bit RGB thumbnail.
+
+    bands: the file bands to show as R, G, B (0-based; the viewer's display
+    bands), else the first three. allow_remote=False: a remote image (.cogref)
+    is not fetched (the caller is on the GUI thread)."""
     import os
     import numpy as np
     import cv2
@@ -4144,13 +4284,28 @@ def _load_and_make_thumb(fp):
     ext = os.path.splitext(fp)[1].lower()
     is_native_rgb = False
 
+    # Strategy 0: a windowed read (tiled / striped TIFF, COG, remote COG) --
+    # never the whole file
+    if ext in ('.tif', '.tiff', '.cogref'):
+        img, handled = _thumb_window_read(fp, bands, allow_remote)
+        if img is not None and getattr(img, "size", 0):
+            is_native_rgb = True
+        else:
+            img = None
+            if handled or ext == '.cogref':
+                return None
+
     # Strategy 1: tifffile preflight with ensure_hwc for stack/multiband TIFFs
-    if ext in ('.tif', '.tiff'):
+    if img is None and ext in ('.tif', '.tiff'):
         try:
             import tifffile
             from .raster_reader import ensure_hwc
             with tifffile.TiffFile(fp) as tf:
-                axes = (tf.series[0].axes or "").upper() if tf.series else ""
+                series = tf.series[0] if tf.series else None
+                axes = (series.axes or "").upper() if series is not None else ""
+                nbytes = int(np.prod(series.shape)) * np.dtype(series.dtype).itemsize if series is not None else 0
+                if nbytes > _THUMB_MAX_DECODE_BYTES:
+                    return None          # too large to decode whole for a thumbnail
                 arr = np.squeeze(tf.asarray())
                 img = ensure_hwc(arr, axes=axes)
                 is_native_rgb = True
@@ -4203,7 +4358,7 @@ def _load_and_make_thumb(fp):
                 arr = np.zeros_like(arr)
         else:
             arr = np.zeros_like(arr)
-        img = np.clip(arr, 0, 255).astype(np.uint8)
+        img = np.clip(np.nan_to_num(arr, nan=0.0, posinf=255.0, neginf=0.0), 0, 255).astype(np.uint8)
 
     # Channel selection & RGB conversion
     if img.ndim == 2:
@@ -5038,7 +5193,12 @@ class ProjectTab(QtWidgets.QWidget):
                 try:
                     v._preview_stretch_bounds = (
                         {"img_id": id(base_img), "engine": "C0", "lo": _b_out["lo"], "hi": _b_out["hi"],
-                         "sp_sig": _stretch_signature(effective_params)}
+                         "sp_sig": _stretch_signature(effective_params),
+                         # as _render_with_viewer_stretch records them: without
+                         # the positions the canopy browser could not tell which
+                         # band a limit was for, and after a stretch applied from
+                         # the dialog it drew its tiles with limits of its own
+                         "positions": _display_stack_positions(effective_params, base_img)}
                         if "lo" in _b_out else None)
                 except Exception:
                     pass
@@ -6250,7 +6410,16 @@ class ProjectTab(QtWidgets.QWidget):
         event.acceptProposedAction()
 
     def _set_nav_enabled(self, enabled: bool):
-        """Enable/disable navigation controls. When disabled, blocks rapid key presses."""
+        """Enable/disable the Previous / Next navigation while a root loads
+        (when disabled, blocks rapid key presses).
+
+        The root slider is NOT disabled with them. It says which root the user
+        wants, and a move made while a root loads is carried out
+        (load_image_group queues it; the last one wins). It used to be greyed
+        for the length of every load -- a click on it did nothing -- and a move
+        still waiting its quarter-second (_debounced_jump) when a load began
+        was thrown away AFTER the slider had been moved: the slider then showed
+        one root and the grid another."""
         # Store state for event filtering
         self._nav_controls_enabled = enabled
         
@@ -6265,21 +6434,41 @@ class ProjectTab(QtWidgets.QWidget):
                 except Exception:
                     pass
         
-        # Also disable slider during loading
-        if hasattr(self, "group_slider"):
+        # The slider is never greyed by a load (see the docstring); it is
+        # switched back on here as before, for the paths that switch it off
+        # themselves (a filter that left no root).
+        if enabled and hasattr(self, "group_slider"):
             try:
-                self.group_slider.setEnabled(enabled)
+                self.group_slider.setEnabled(True)
             except Exception:
                 pass
-        
-        # Cancel any pending debounced navigation when disabling
+
+        # A move waiting its quarter-second is dropped only when the slider no
+        # longer shows it (another navigation overtook it). One the slider
+        # still shows is kept: _execute_debounced_nav carries it out.
         if not enabled:
-            try:
-                if hasattr(self, '_nav_debounce_timer') and self._nav_debounce_timer is not None:
-                    self._nav_debounce_timer.stop()
-                self._nav_pending_target = None
-            except Exception:
-                pass
+            self._drop_overtaken_nav()
+
+    def _drop_overtaken_nav(self):
+        """Forget the root waiting in _debounced_jump when the slider no longer
+        shows it. True when a move is still waiting afterwards."""
+        target = getattr(self, "_nav_pending_target", None)
+        if target is None:
+            return False
+        sl = getattr(self, "group_slider", None)
+        try:
+            shown = int(sl.value()) if sl is not None else target
+        except Exception:
+            shown = target
+        if shown == target:
+            return True
+        try:
+            if getattr(self, "_nav_debounce_timer", None) is not None:
+                self._nav_debounce_timer.stop()
+        except Exception:
+            pass
+        self._nav_pending_target = None
+        return False
 
     def _imagedata_or_fallback(self, filepath):
         """
@@ -6894,6 +7083,39 @@ class ProjectTab(QtWidgets.QWidget):
         
         return (filepath, file_mtime, ax_mtime, sp_hash)
 
+    def _remember_pixmap_bounds(self, cache_key, viewer):
+        """Keep, with a picture put in _pixmap_cache, the stretch limits it was
+        mapped with (viewer._preview_stretch_bounds).
+
+        A root shown again takes its pictures from _pixmap_cache, and nothing
+        is rendered: the new viewer had no limits. A zoom tile then mapped the
+        window it read by that window's own percentiles (zooming into a large
+        raster changed its contrast from the picture around it, BUG-007 D2
+        again), and the canopy browser, which draws a tile with the limits of
+        its image's viewer, had none to take. Called with _pixmap_cache_lock
+        held."""
+        cache = self.__dict__.setdefault("_pixmap_bounds_cache", {})
+        for k in [k for k in cache if k not in self._pixmap_cache]:
+            cache.pop(k, None)              # its picture has left the cache
+        b = getattr(viewer, "_preview_stretch_bounds", None)
+        img = getattr(getattr(viewer, "image_data", None), "image", None)
+        if isinstance(b, dict) and img is not None and b.get("img_id") == id(img):
+            cache[cache_key] = {k: v for k, v in b.items() if k != "img_id"}
+        else:
+            cache.pop(cache_key, None)
+
+    def _restore_pixmap_bounds(self, cache_key, viewer, image_data):
+        """The limits of a picture taken from _pixmap_cache, set on the viewer
+        that now shows it (the cache key covers the file, its .ax and the
+        stretch: the same picture, the same limits)."""
+        try:
+            b = (getattr(self, "_pixmap_bounds_cache", None) or {}).get(cache_key)
+            img = getattr(image_data, "image", None)
+            if b and img is not None:
+                viewer._preview_stretch_bounds = dict(b, img_id=id(img))
+        except Exception:
+            logging.debug("the cached picture's stretch limits were not restored", exc_info=True)
+
     def _get_imgdata_cache_key(self, filepath):
         """
         Generate cache key for transformed ImageData.
@@ -7048,6 +7270,12 @@ class ProjectTab(QtWidgets.QWidget):
 
         self.crownAnnotateAct = QtWidgets.QAction("Annotate crowns with Claude…", self)
         self.crownAnnotateAct.triggered.connect(self.show_crown_annotator)
+
+        self.crownOutlineAct = QtWidgets.QAction("Outline crowns with Claude…", self)
+        self.crownOutlineAct.triggered.connect(self.show_crown_outliner)
+
+        self.claudeConnectionAct = QtWidgets.QAction("Claude connection (API key or login)…", self)
+        self.claudeConnectionAct.triggered.connect(lambda: self.show_claude_connection())
 
         self.exportManagerAct = QtWidgets.QAction("Export Manager", self)
         self.exportManagerAct.setShortcut(QKeySequence("Ctrl+E"))
@@ -7437,7 +7665,9 @@ class ProjectTab(QtWidgets.QWidget):
         modules_menu.addAction(self.showMapAct)
         modules_menu.addAction(self.machineLearningManagerAct)
         modules_menu.addAction(self.annotatorAct)
+        modules_menu.addAction(self.crownOutlineAct)
         modules_menu.addAction(self.crownAnnotateAct)
+        modules_menu.addAction(self.claudeConnectionAct)
         modules_menu.addAction(self.exportManagerAct)
         modules_menu.addAction(self.randomShapesAct)
         modules_menu.addSeparator()
@@ -7474,6 +7704,7 @@ class ProjectTab(QtWidgets.QWidget):
 
         # --- Slider Preview Tooltip ---
         self._root_thumbnails = {}  # idx -> QPixmap
+        self._root_thumb_failed = set()   # roots whose first image gives no thumbnail
         self._slider_preview = _SliderPreviewTooltip(self)
         self._thumb_gen_running = False
         self._preview_active = False  # True only while user is dragging the slider
@@ -7481,35 +7712,13 @@ class ProjectTab(QtWidgets.QWidget):
 
 
     def _on_slider_action(self, action: int):
-        """
-        Called for groove clicks (page steps), keyboard nudges, etc.
-        For single-clicks the handle isn't 'down', so jump immediately.
-        Avoid spamming loads during an active drag (SliderMove while down).
-        """
+        """Groove clicks (page steps), keyboard nudges, the wheel: keep the
+        label on the slider's new position. The value itself has not changed
+        yet when Qt emits this (actionTriggered comes before valueChanged), so
+        the jump is left to _on_slider_value_changed, which follows."""
         if not hasattr(self, "group_slider"):
             return
-        
-        # Skip if navigation disabled or loading
-        if not getattr(self, "_nav_controls_enabled", True):
-            return
-        if getattr(self, "_load_busy", False):
-            return
-
-        # Always keep the label in sync
-        val = self.group_slider.value()
-        self.update_slider_label(val)
-
-        # If it's a page/single step (typical for groove-click), jump now.
-        # Skip SliderMove while dragging; that case is handled by sliderReleased.
-        if action in (
-            QAbstractSlider.SliderSingleStepAdd,
-            QAbstractSlider.SliderSingleStepSub,
-            QAbstractSlider.SliderPageStepAdd,
-            QAbstractSlider.SliderPageStepSub,
-            QAbstractSlider.SliderToMinimum,
-            QAbstractSlider.SliderToMaximum,
-        ):
-            self._debounced_jump(val)
+        self.update_slider_label(self.group_slider.sliderPosition())
 
 
 
@@ -7523,15 +7732,12 @@ class ProjectTab(QtWidgets.QWidget):
         else:
             # print(f"DEBUG: valueChanged {value}, active=False -> SKIP")
             pass
-        # Skip if navigation disabled or loading
-        if not getattr(self, "_nav_controls_enabled", True):
-            return
-        if getattr(self, "_load_busy", False):
-            return
-        # If the user clicked the groove (not dragging), sliderDown is False -> jump immediately
+        # If the user clicked the groove (not dragging), sliderDown is False -> jump.
+        # Also while a root is loading: the slider is the one control that says
+        # where the user wants to be, so its move is queued, not dropped.
         if hasattr(self, "group_slider") and not self.group_slider.isSliderDown():
             self._hide_root_preview()
-            self._debounced_jump(value)
+            self._debounced_jump(value, from_slider=True)
 
     def _on_slider_pressed(self):
         """Show preview immediately when user presses on the slider."""
@@ -7577,6 +7783,16 @@ class ProjectTab(QtWidgets.QWidget):
         idx = max(0, min(idx, total - 1))
 
         if idx == getattr(self, "current_root_index", 0):
+            # Already there. The slider may still show a root a debounced move
+            # was about to go to: this request is the later one, so the slider
+            # comes back and that move is dropped.
+            sl = getattr(self, "group_slider", None)
+            if sl is not None and not sl.isSliderDown() and sl.value() != idx:
+                sl.blockSignals(True)
+                sl.setValue(idx)
+                sl.blockSignals(False)
+                self.update_slider_label(idx)
+            self._drop_overtaken_nav()
             return
 
         # PERFORMANCE FIX: Only sync/save polygons if this root was actually modified
@@ -7621,8 +7837,10 @@ class ProjectTab(QtWidgets.QWidget):
             self.group_slider.setValue(idx)
             self.group_slider.blockSignals(False)
         self.update_slider_label(idx)
+        self._drop_overtaken_nav()
 
-        # Load the new group
+        # Load the new group. While another root is loading this queues the
+        # request (load_image_group: the last one wins).
         try:
             self.load_image_group(self.multispectral_root_names[idx])
         except Exception as e:
@@ -7978,19 +8196,24 @@ class ProjectTab(QtWidgets.QWidget):
         thumbs = self._root_thumbnails.get(idx)
         error_msg = None
 
-        if not thumbs and files_in_root:
-            # JIT Fallback: try synchronous load of first image
+        if not thumbs and files_in_root and idx not in self._root_thumb_failed:
+            # JIT Fallback: synchronous load of the first image -- a small
+            # windowed read (see _thumb_window_read); a remote image is not
+            # fetched here, on the GUI thread
             try:
-                qimg = _load_and_make_thumb(files_in_root[0])
+                fp0 = files_in_root[0]
+                qimg = _load_and_make_thumb(fp0, self._thumb_bands(fp0), allow_remote=False)
                 if qimg:
                     thumbs = [QtGui.QPixmap.fromImage(qimg)]
                     self._root_thumbnails[idx] = thumbs  # cache it
                 else:
-                    error_msg = "Read Failed"
+                    # no picture (remote, too large to decode, unreadable): the
+                    # header alone, and not tried again at every slider step
+                    self._root_thumb_failed.add(idx)
             except Exception as e:
                 error_msg = f"Err: {e}"
-                import traceback
-                traceback.print_exc()
+                self._root_thumb_failed.add(idx)
+                logging.debug("[thumb] preview of root %s failed", idx, exc_info=True)
 
         if error_msg:
             preview.show_message(f"Root {root_id}: {error_msg}")
@@ -8027,6 +8250,17 @@ class ProjectTab(QtWidgets.QWidget):
         preview.show()
         preview.raise_()
 
+    def _thumb_bands(self, fp):
+        """The file bands a slider thumbnail shows: the viewer's display bands
+        (the image's .ax), else None for the first three."""
+        try:
+            b = (self._load_ax_json(fp) or {}).get("display_bands")
+            if isinstance(b, (list, tuple)) and b:
+                return [int(x) for x in b][:3]
+        except Exception:
+            pass
+        return None
+
     def _hide_root_preview(self):
         """Hide the slider preview tooltip by destroying it."""
         preview = getattr(self, "_slider_preview", None)
@@ -8053,8 +8287,9 @@ class ProjectTab(QtWidgets.QWidget):
         for idx, rn in enumerate(root_names):
             files = ms_groups.get(rn, [])
             if files:
-                # Take up to 4 files for multi-thumbnail display
-                batch = files[:min(4, len(files))]
+                # Take up to 4 files for multi-thumbnail display, each with the
+                # bands its viewer shows (read here: the worker has no .ax access)
+                batch = [(fp, self._thumb_bands(fp)) for fp in files[:min(4, len(files))]]
                 tasks.append((idx, batch))
 
         if not tasks:
@@ -8062,6 +8297,7 @@ class ProjectTab(QtWidgets.QWidget):
 
         self._thumb_gen_running = True
         self._root_thumbnails.clear()
+        self._root_thumb_failed.clear()
 
         class _ThumbWorker(QtCore.QRunnable):
             """Background worker to generate thumbnails without blocking UI."""
@@ -8086,9 +8322,9 @@ class ProjectTab(QtWidgets.QWidget):
                     total_ok = 0
                     for idx, filepaths in self.tasks:
                         qimages = []
-                        for fp in filepaths:
+                        for fp, bands in filepaths:
                             try:
-                                qimg = _load_and_make_thumb(fp)
+                                qimg = _load_and_make_thumb(fp, bands)
                                 if qimg is not None and not qimg.isNull():
                                     qimages.append(qimg)
                                     total_ok += 1
@@ -8639,6 +8875,7 @@ class ProjectTab(QtWidgets.QWidget):
                     # materialises on the exact-geometry keys, and this must
                     # not.
                     is_lod_pts = False
+                    lod_level = None
                     pts = None
                     if isinstance(polygon_data, polygon_lod.LazyPolygonRecord) \
                             and not polygon_data.is_materialised:
@@ -8646,6 +8883,7 @@ class ProjectTab(QtWidgets.QWidget):
                         if dp:
                             pts = dp
                             is_lod_pts = True
+                            lod_level = dict.get(polygon_data, 'display_level')
                     if pts is None:
                         pts = polygon_data.get('points') or []
                         # Same display rule for records already in memory (e.g.
@@ -8657,10 +8895,11 @@ class ProjectTab(QtWidgets.QWidget):
                         if len(pts) >= polygon_lod.MIN_POINTS_FOR_LOD and \
                                 str(polygon_data.get('type') or 'polygon').lower() != 'point':
                             try:
-                                red = polygon_lod.decimate(pts, 2.0 ** polygon_lod.OVERVIEW_LEVEL)
+                                red, red_level = polygon_lod.overview_ring(pts)
                                 if len(red) < len(pts):
-                                    pts = red.tolist()
+                                    pts = red
                                     is_lod_pts = True
+                                    lod_level = red_level
                             except Exception:
                                 pass
                     if not pts:
@@ -8696,6 +8935,7 @@ class ProjectTab(QtWidgets.QWidget):
 
                     # -- Generate QPolygonF --
                     qpoly = None
+                    xy_img = None       # the ring as an array, in image pixels
                     
                     # DEBUG: Log coordinate scaling info for geometry changes
                     if logging.getLogger().isEnabledFor(logging.DEBUG):
@@ -8731,7 +8971,7 @@ class ProjectTab(QtWidgets.QWidget):
 
                             # numpy fill instead of one QPointF per vertex
                             # (image_viewer.qpolygonf_from_xy)
-                            _xy = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+                            _xy = xy_img = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
                             if not is_identity:
                                 _xy = _xy * (final_sx, final_sy)
                             poly_item_space = qpolygonf_from_xy(_xy)
@@ -8813,9 +9053,14 @@ class ProjectTab(QtWidgets.QWidget):
                             # Kept in memory and on disk, so widening the crop
                             # again brings it back on its tree.
                             try:
-                                _a = np.asarray(pts, dtype=float).reshape(-1, 2)
-                                if (_a[:, 0].max() <= 0.0 or _a[:, 0].min() >= ref_w
-                                        or _a[:, 1].max() <= 0.0 or _a[:, 1].min() >= ref_h):
+                                # (the array made for the outline above: a
+                                # second np.asarray of the same list was a
+                                # tenth of the time to draw a crown)
+                                _a = xy_img if xy_img is not None else \
+                                    np.asarray(pts, dtype=float).reshape(-1, 2)
+                                _lo = _a.min(axis=0); _hi = _a.max(axis=0)
+                                if (_hi[0] <= 0.0 or _lo[0] >= ref_w
+                                        or _hi[1] <= 0.0 or _lo[1] >= ref_h):
                                     logging.debug("[load_polygons] polygon '%s' is outside the "
                                                   "current frame -- not drawn", ident)
                                     continue
@@ -8837,6 +9082,11 @@ class ProjectTab(QtWidgets.QWidget):
                                 viewer.add_polygon(qpoly, ident)
                         if new_item is not None and name and name != ident:
                             new_item.display_name = name
+                        if new_item is not None and is_lod_pts and lod_level is not None:
+                            # the level this ring is good for (finer than the
+                            # overview's for a small crown): what the zoom
+                            # refine compares with -- see polygon_lod.SHAPE_CELLS
+                            new_item._lod_level = int(lod_level)
 
                         # Track added group to prevent duplicates within this batch
                         if ident:
@@ -9448,8 +9698,9 @@ class ProjectTab(QtWidgets.QWidget):
         cache[key] = pm
         return pm
 
-    def import_polygons_bulk(self, imported, *, parent_widget=None, on_done=None, wait=False):
-        """Install a shapefile import ({group: {filepath: record WITH points}})
+    def import_polygons_bulk(self, imported, *, parent_widget=None, on_done=None, wait=False,
+                             title="Importing shapefile"):
+        """Install an import ({group: {filepath: record WITH points}})
         through polygon_bulk: the sidecars are written off the GUI thread, the
         records become lazy (coarse ring in memory, full outline on disk), the
         crowns are drawn in chunks, and the import is one undo step.
@@ -9490,7 +9741,7 @@ class ProjectTab(QtWidgets.QWidget):
                 })
         if not jobs:
             return 0
-        return self._run_bulk_jobs(jobs, "Importing shapefile", parent_widget=parent_widget,
+        return self._run_bulk_jobs(jobs, title, parent_widget=parent_widget,
                                    wait=wait, on_done=on_done)
 
     def _run_bulk_jobs(self, jobs, title, parent_widget=None, wait=False, on_done=None):
@@ -9637,22 +9888,39 @@ class ProjectTab(QtWidgets.QWidget):
                 if draw:
                     self._draw_groups_chunked(v, groups)
 
-    def _draw_groups_chunked(self, viewer, groups, chunk=250):
+    def _draw_groups_chunked(self, viewer, groups, chunk=250, hold_paint=False, on_end=None):
         """load_polygons for `groups` a chunk per event-loop turn, so drawing
-        thousands of crowns never blocks the window for long."""
+        thousands of crowns never blocks the window for long.
+
+        `hold_paint`: the crowns stay hidden until the last chunk is in, and
+        the zoomed-out tiles are built right then, before any repaint. For
+        the draw of a whole image (_schedule_polygons_for_viewer): shown
+        chunk by chunk, every crown drawn so far was painted again one item
+        at a time on each repaint in between -- more work than the chunks
+        themselves (14,126 item paints for 5,724 crowns, measured).
+
+        Returns the function that ends the draw early (it puts the viewer's
+        repainting back); None when there was nothing to draw. `on_end` is
+        called once when the draw ends, however it ends."""
         from PyQt5 import sip
         groups = sorted(groups)
         idata = getattr(viewer, "image_data", None)
         fp = getattr(idata, "filepath", None)
         if not groups or not fp:
-            return
+            return None
         try:
             ax_cfg = self._load_ax_json(fp) or {}
         except Exception:
             ax_cfg = None
-        state = {"i": 0}
+        state = {"i": 0, "done": False}
         timer = QtCore.QTimer(self)
-        timer.setInterval(0)
+        # Single shot, started again after each chunk: the next chunk waits
+        # behind whatever the event loop already holds (input, repaints, other
+        # timers). A repeating timer queued a timeout for every interval that
+        # passed DURING a chunk, so with three viewers drawing a 5 ms timer was
+        # not served for 1.1 s (measured).
+        timer.setSingleShot(True)
+        timer.setInterval(1 if hold_paint else 0)
         if not hasattr(self, "_chunk_draw_timers"):
             self._chunk_draw_timers = set()
         self._chunk_draw_timers.add(timer)
@@ -9660,17 +9928,36 @@ class ProjectTab(QtWidgets.QWidget):
         viewer._batch_hold = getattr(viewer, "_batch_hold", 0) + 1
 
         def _stop():
-            timer.stop()
-            self._chunk_draw_timers.discard(timer)
-            timer.deleteLater()
+            if state["done"]:
+                return
+            state["done"] = True
+            try:
+                timer.stop()
+                self._chunk_draw_timers.discard(timer)
+                timer.deleteLater()
+            except Exception:
+                pass
             try:
                 if not sip.isdeleted(viewer):
                     viewer._batch_hold = max(0, getattr(viewer, "_batch_hold", 1) - 1)
                     if not viewer._batch_hold:
                         viewer.invalidate_polygon_batch()
-                        viewer.viewport().update()
+                        if hold_paint:
+                            # tiles now, not after a first repaint that draws
+                            # every crown as an item of its own
+                            viewer._sync_polygon_batch()
+                    if hold_paint and not getattr(viewer, "_batch_active", False):
+                        # not tiled (zoomed in, or another draw still holds
+                        # the tiles): the crowns hidden below draw themselves
+                        viewer._set_batch_active(False)
+                    viewer.viewport().update()
             except Exception:
-                pass
+                logging.debug("[bulk] ending the chunked draw failed", exc_info=True)
+            if on_end is not None:
+                try:
+                    on_end()
+                except Exception:
+                    logging.debug("[bulk] on_end failed", exc_info=True)
 
         def _tick():
             try:
@@ -9682,16 +9969,25 @@ class ProjectTab(QtWidgets.QWidget):
                 part = groups[state["i"]:state["i"] + chunk]
                 state["i"] += chunk
                 if part:
+                    n0 = len(getattr(viewer, "polygons", ()) or ())
                     self.load_polygons(viewer, cur, ax_cfg=ax_cfg, only_groups=set(part))
+                    if hold_paint:
+                        for rec in viewer.polygons[n0:]:
+                            it = rec.get("item") if isinstance(rec, dict) else None
+                            if it is not None and not it.isSelected():
+                                it.setVisible(False)
                 if state["i"] >= len(groups):
                     _stop()
                     viewer.viewport().update()
+                elif not state["done"]:
+                    timer.start()
             except Exception:
                 logging.debug("[bulk] chunked draw failed", exc_info=True)
                 _stop()
 
         timer.timeout.connect(_tick)
         timer.start()
+        return _stop
 
     def _undo_bulk_add(self, entries):
         from . import polygon_bulk
@@ -12509,7 +12805,19 @@ class ProjectTab(QtWidgets.QWidget):
                 json.dump(data, f, indent=4)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, path)
+            # Windows: os.replace fails while the target is open elsewhere (a
+            # reader thread, the indexer, antivirus) -- for a few milliseconds.
+            # The write was then dropped with a warning: a stretch or an edit
+            # the user had just made was not kept. Retried, as the polygon
+            # writer does (polygon_lod.dump_sidecar); never written in place.
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.03 * (attempt + 1))
             tmp = None
         except Exception as e:
             logging.warning(f"Failed to write {path}: {e}")
@@ -17682,12 +17990,19 @@ class ProjectTab(QtWidgets.QWidget):
         # Keep the first spelling encountered per (group_name, normalised
         # path); later spellings of the same file are the same polygon.
         _seen_group_fp = set()
+        # An applied Polygon Manager filter: only the polygons it kept are exported.
+        from .polygon_manager import polygon_filter
+        _flt = polygon_filter(self)
+        _n_left_out = 0
         for group_name, polygons_data in self.all_polygons.items():
             # Skip if this group_name is a mask polygon
             if group_name in mask_polygon_names_to_exclude:
                 logging.debug(f"[CSV export] Skipping mask polygon group: {group_name}")
                 continue
             for filepath, polygon_dict in polygons_data.items():
+                if _flt is not None and not _flt.keeps(group_name, filepath):
+                    _n_left_out += 1
+                    continue
                 # Also check polygon name within the dict
                 poly_name = polygon_dict.get("name", group_name) if isinstance(polygon_dict, dict) else group_name
                 if poly_name in mask_polygon_names_to_exclude:
@@ -17701,6 +18016,9 @@ class ProjectTab(QtWidgets.QWidget):
                 _seen_group_fp.add(dedupe_key)
                 polygons_to_process.append((group_name, filepath, polygon_dict))
         
+        if _n_left_out:
+            logging.info(f"[CSV export] {_n_left_out} polygon(s) left out by the Polygon Manager's filter")
+        self._csv_filter_left_out = _n_left_out
         _t_preprocess_end = time.perf_counter()
         logging.info(f"[CSV export] Pre-processing took {_t_preprocess_end - _t_preprocess_start:.2f}s "
                     f"({len(polygons_to_process)} polygons, {len(unique_ax_files)} .ax files)")
@@ -18021,25 +18339,17 @@ class ProjectTab(QtWidgets.QWidget):
             _joblib.parallel_backend('threading', n_jobs=1)
         except Exception:
             pass
+        # A faulthandler dump to disk for true hard crashes, while this export
+        # runs (see _export_crash_log_begin; off again where the export flag
+        # is cleared, below).
+        _log_dir = None
         try:
-            import faulthandler as _faulthandler
-            import tempfile as _tempfile
-            import os as _os
-            if not getattr(self, "_csv_export_faulthandler_enabled", False):
-                _log_dir = None
-                try:
-                    _log_dir = _os.path.dirname(save_path) if save_path else None
-                except Exception:
-                    _log_dir = None
-                if not _log_dir or not _os.path.isdir(_log_dir):
-                    _log_dir = _tempfile.gettempdir()
-                _fp = _os.path.join(_log_dir, "canopie_export_faulthandler.log")
-                _fh = open(_fp, "a", buffering=1, encoding="utf-8", errors="replace")
-                _faulthandler.enable(file=_fh, all_threads=True)
-                setattr(self, "_csv_export_faulthandler_enabled", True)
-                setattr(self, "_csv_export_faulthandler_file", _fh)
+            _log_dir = os.path.dirname(save_path) if save_path else None
         except Exception:
-            pass
+            _log_dir = None
+        if not _log_dir or not os.path.isdir(_log_dir):
+            _log_dir = tempfile.gettempdir()
+        _export_crash_log_begin(os.path.join(_log_dir, "canopie_export_faulthandler.log"))
 
         # Mark export active so polygon coordinate mapping NEVER consults live viewers.
         try:
@@ -18805,6 +19115,7 @@ class ProjectTab(QtWidgets.QWidget):
             setattr(self, "_is_exporting", False)
         except Exception:
             pass
+        _export_crash_log_end()
 
         if progress_dialog is not None:
             progress_dialog.setValue(progress_dialog.maximum() or 100)
@@ -21185,7 +21496,10 @@ class ProjectTab(QtWidgets.QWidget):
             
             if cache_key in self._export_image_cache:
                 cached = self._export_image_cache[cache_key]
-                logging.info(f"[_get_export_image] CACHE HIT for {os.path.basename(filepath)}, returning shape {cached[0].shape if cached[0] is not None else None}")
+                # debug: hover Inspect asks on every mouse move -- as INFO it
+                # filled the app log (2 MB every ~40 s) and rotated the rest away
+                logging.debug("[_get_export_image] CACHE HIT for %s, returning shape %s", os.path.basename(filepath),
+                              cached[0].shape if cached[0] is not None else None)
                 # Restore cached NoData mask for process_polygon to use
                 if len(cached) > 2:
                     self._last_export_nodata_mask = cached[2]
@@ -24204,6 +24518,36 @@ class ProjectTab(QtWidgets.QWidget):
         dlg.activateWindow()
         return dlg
 
+    def show_claude_connection(self, parent=None):
+        """The API key or login for all that asks Claude (claude_connection.py); open windows follow."""
+        from .claude_connection import ClaudeConnectionDialog
+        from .crown_annotator_dialog import show_saved_connection
+        ClaudeConnectionDialog(parent or self).exec_()
+        for name, follow in (("_crown_annotate_dialog", show_saved_connection),
+                             ("_crown_outline_dialog", show_saved_connection),
+                             ("_canopy_finder_dialog", lambda d: d._show_key())):
+            dlg = getattr(self, name, None)
+            try:
+                if dlg is not None:
+                    follow(dlg)
+            except RuntimeError:            # the Qt side was deleted
+                pass
+
+    def show_crown_outliner(self):
+        """Open 'Outline crowns with Claude' (crown_outliner_dialog.py)."""
+        from .crown_outliner_dialog import CrownOutlineDialog
+        dlg = getattr(self, "_crown_outline_dialog", None)
+        try:
+            if dlg is None:
+                dlg = self._crown_outline_dialog = CrownOutlineDialog(self)
+            dlg.show()                      # it reads the project as it is now when it becomes active
+        except RuntimeError:                # the Qt side was deleted
+            dlg = self._crown_outline_dialog = CrownOutlineDialog(self)
+            dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
     def _annotator_polygon_click(self, item, viewer):
         """True if the open Annotator took this click (see _on_viewer_polygon_pressed)."""
         dlg = getattr(self, "annotator", None)
@@ -24218,8 +24562,9 @@ class ProjectTab(QtWidgets.QWidget):
         """ImageViewer.polygon_click_listener: a polygon or point was pressed.
 
         The open Polygon Manager and ML manager select that polygon's row and
-        scroll to it (Ctrl adds to their selection, as it does in the viewer);
-        then the Annotator may take the click. True means the Annotator took it."""
+        scroll to it (Ctrl adds to their selection, as it does in the viewer),
+        and so does the Find canopy window's Polygons list; then the Annotator
+        may take the click. True means the Annotator took it."""
         group = getattr(item, "name", None)
         if group:
             additive = bool(QtWidgets.QApplication.keyboardModifiers() & QtCore.Qt.ControlModifier)
@@ -24234,6 +24579,16 @@ class ProjectTab(QtWidgets.QWidget):
                     pass
                 except Exception:
                     logging.debug("[lists] highlight in %s failed", attr, exc_info=True)
+            # the Find canopy window's Polygons list goes to the crown too
+            w = getattr(self, "_canopy_finder_dialog", None)
+            if w is not None:
+                try:
+                    if w.isVisible() and hasattr(w, "highlight_group"):
+                        w.highlight_group(group)
+                except RuntimeError:            # the window was deleted
+                    pass
+                except Exception:
+                    logging.debug("[lists] highlight in the canopy finder failed", exc_info=True)
         return self._annotator_polygon_click(item, viewer)
 
     def _annotator_record_changed(self, group, filepath):
@@ -24625,18 +24980,27 @@ class ProjectTab(QtWidgets.QWidget):
                         item.setSelected(True)
 
 
-    def _debounced_jump(self, target_idx: int):
+    def _debounced_jump(self, target_idx: int, from_slider: bool = False):
         """
         Debounced navigation - prevents freezing when user rapidly presses nav keys.
         Only the LAST requested index is navigated to after a short delay.
+
+        from_slider: the request is the root slider's own position. It is
+        accepted while a root is loading too (the keys and buttons are not:
+        a held key would run through many roots).
+
+        Once a request is accepted the slider shows it, and it IS carried out
+        (_execute_debounced_nav), unless the slider has been moved elsewhere
+        by then.
         """
         from PyQt5 import QtCore
         
         # Skip if navigation disabled or loading - don't even queue
-        if not getattr(self, "_nav_controls_enabled", True):
-            return
-        if getattr(self, "_load_busy", False):
-            return
+        if not from_slider:
+            if not getattr(self, "_nav_controls_enabled", True):
+                return
+            if getattr(self, "_load_busy", False):
+                return
         
         # Clamp target
         total = len(self.multispectral_root_names)
@@ -24644,8 +25008,11 @@ class ProjectTab(QtWidgets.QWidget):
             return
         target_idx = max(0, min(target_idx, total - 1))
         
-        # Skip if already at target
+        # Skip if already at target (a move still waiting for another root is
+        # dropped: the slider is back on the root shown)
         if target_idx == getattr(self, 'current_root_index', -1):
+            if from_slider:
+                self._drop_overtaken_nav()
             return
         
         # Store the pending target
@@ -24670,15 +25037,17 @@ class ProjectTab(QtWidgets.QWidget):
         self._nav_debounce_timer.start(250)
 
     def _execute_debounced_nav(self):
-        """Execute the actual navigation after debounce delay."""
-        # Skip if navigation disabled or loading
-        if not getattr(self, "_nav_controls_enabled", True):
+        """Execute the actual navigation after debounce delay.
+
+        Also while a root is loading: the slider already shows this root, so
+        dropping the move here (as was done) left the slider on one root and
+        the grid on another. _jump_to_index -> load_image_group queues it
+        behind the load in flight. Only a move the slider no longer shows is
+        dropped."""
+        if not self._drop_overtaken_nav():
             self._nav_pending_target = None
             return
-        if getattr(self, "_load_busy", False):
-            self._nav_pending_target = None
-            return
-        
+
         target = getattr(self, '_nav_pending_target', None)
         if target is None:
             return
@@ -27118,9 +27487,12 @@ class ProjectTab(QtWidgets.QWidget):
 
         def _record_preview_bounds(engine, b):
             try:
+                # "positions": which channels of the array lo / hi are for (the
+                # canopy browser draws its tiles with these limits)
                 viewer._preview_stretch_bounds = {"img_id": id(cv_img), "engine": engine,
                                                   "lo": b["lo"], "hi": b["hi"],
-                                                  "sp_sig": _stretch_signature(sp)}
+                                                  "sp_sig": _stretch_signature(sp),
+                                                  "positions": _display_stack_positions(sp, cv_img)}
             except Exception:
                 pass
 
@@ -28403,6 +28775,9 @@ class ProjectTab(QtWidgets.QWidget):
                     with self._pixmap_cache_lock:
                         if cache_key in self._pixmap_cache:
                             pixmap = self._pixmap_cache[cache_key]
+                            # ...and the limits it was mapped with (see
+                            # _remember_pixmap_bounds)
+                            self._restore_pixmap_bounds(cache_key, viewer, image_data)
 
             if pixmap is not None:
                 cache_hits.append((rec, pixmap))
@@ -28465,6 +28840,7 @@ class ProjectTab(QtWidgets.QWidget):
                                             oldest = next(iter(self._pixmap_cache))
                                             del self._pixmap_cache[oldest]
                                         self._pixmap_cache[ck] = pixmap
+                                        self._remember_pixmap_bounds(ck, viewer)
                                 except Exception:
                                     pass
                             viewer.set_image(pixmap, defer_fit=True)
@@ -30496,33 +30872,21 @@ class ProjectTab(QtWidgets.QWidget):
         self.go_to_root_id(rid)
 
     def go_to_root_id(self, rid: int):
+        """Go to the root with numeric id `rid` (the slider's release, the
+        *Go to root* box, the canopy finder).
+
+        _jump_to_index does all of it: it saves the root being left when it
+        has unsaved polygons, moves the slider and label, and loads the root.
+        This used to go on after that call and do it all a second time: the
+        second load_image_group found the first still running, cancelled it
+        and queued the same root again -- every release of the slider loaded
+        its root twice -- and a release on the root already shown reloaded
+        it."""
         idx = self._index_for_root_id(rid)
         if idx is None:
             print(f"No multispectral root for root ID {rid}.")
             return
-        self._jump_to_index(idx)    
-
-        # Save current polygons before leaving
-        if 0 <= self.current_root_index < len(self.multispectral_root_names):
-            try:
-                cur_root = self.multispectral_root_names[self.current_root_index]
-                self.save_polygons_to_json(root_name=cur_root)
-            except Exception:
-                pass
-
-        # Jump
-        self.current_root_index = idx
-
-        # Update slider without re-triggering sliderReleased
-        block = self.group_slider.blockSignals(True)
-        self.group_slider.setValue(idx)
-        self.group_slider.blockSignals(block)
-
-        # Keep label in sync
-        self.update_slider_label(idx)
-
-        # Load the new group
-        self.load_image_group(self.multispectral_root_names[idx])
+        self._jump_to_index(idx)
 
   
     def save_polygon_group_to_file(self, group_name, filepath, polygon_data):
@@ -31839,20 +32203,30 @@ class ProjectTab(QtWidgets.QWidget):
         # indirection is what makes decimated geometry impossible to leak into
         # statistics or export.
         t0 = time.perf_counter()
-        level, entries = polygon_lod.read_overview(polygons_dir)
+        level, entries, ov_version = polygon_lod.read_overview(polygons_dir, with_version=True)
         if entries:
             result = {}
             n_lazy = 0
+            n_collapsed = 0
             covered = set()
+            # The directory listing above already says which sidecars exist: one
+            # os.path.exists per entry was 0.9 s of opening 7,728 crowns.
+            on_disk = set(fnames)
             for e in entries:
                 group = e.get('g')
                 fp = e.get('f')
                 if not group or not fp:
                     continue
                 base = os.path.splitext(os.path.basename(fp))[0]
-                src = os.path.join(polygons_dir, f"{group}_{base}_polygons.json")
-                if not os.path.exists(src):
+                src_name = f"{group}_{base}_polygons.json"
+                src = os.path.join(polygons_dir, src_name)
+                if src_name not in on_disk and not os.path.exists(src):
                     continue        # file deleted since the overview was written
+                if polygon_lod.entry_is_degenerate(e, ov_version):
+                    # written before rings were protected from collapsing (the
+                    # triangles on coarse rasters): its sidecar is read below
+                    n_collapsed += 1
+                    continue
                 covered.add(os.path.basename(src))
                 result.setdefault(group, {})[fp] = polygon_lod.LazyPolygonRecord({
                     'name': e.get('n', group),
@@ -31862,7 +32236,7 @@ class ProjectTab(QtWidgets.QWidget):
                     'coord_space': e.get('cs', 'image'),
                     'image_ref_size': e.get('rs') or {},
                     'display_points': e.get('p') or [],
-                    'display_level': level,
+                    'display_level': e.get('l', level),
                     'full_point_count': e.get('np', 0),
                 }, src, pinned=tuple(e.get('pin') or ()))
                 n_lazy += 1
@@ -31890,8 +32264,15 @@ class ProjectTab(QtWidgets.QWidget):
                                 m_group, m_fp, m_data = item
                                 result.setdefault(m_group, {})[m_fp] = m_data
                     logging.info("[load_polygons_from_dir] overview missed %d "
-                                 "sidecar(s) (newly drawn?); read them directly",
-                                 len(missing))
+                                 "sidecar(s) (newly drawn?%s); read them directly",
+                                 len(missing),
+                                 f" {n_collapsed} with a collapsed outline" if n_collapsed else "")
+                if n_collapsed:
+                    # so the next open does not read them again
+                    try:
+                        self._write_polygon_overview(result)
+                    except Exception as e:
+                        logging.warning("[load_polygons_from_dir] overview repair failed: %s", e)
                 logging.info("[load_polygons_from_dir] overview: %d group(s) "
                              "lazily in %.3fs (level %s)",
                              len(result), time.perf_counter() - t0, level)
@@ -31948,8 +32329,8 @@ class ProjectTab(QtWidgets.QWidget):
                         'coord_space': dict.get(data, 'coord_space', 'image'),
                         'image_ref_size': dict.get(data, 'image_ref_size') or {},
                         'points': [None] * int(dict.get(data, 'full_point_count', 0) or 0),
-                        'lod': {str(dict.get(data, 'display_level', polygon_lod.OVERVIEW_LEVEL)):
-                                dict.get(data, 'display_points') or []},
+                        '_overview': (dict.get(data, 'display_points') or [],
+                                      dict.get(data, 'display_level', polygon_lod.OVERVIEW_LEVEL)),
                         '_pin': data.pinned,
                     }))
                 else:
@@ -32190,9 +32571,14 @@ class ProjectTab(QtWidgets.QWidget):
 
             lazy = isinstance(rec, polygon_lod.LazyPolygonRecord) and not rec.is_materialised
             disp_lvl = dict.get(rec, 'display_level', ov) if lazy else None
+            disp_lvl = ov if disp_lvl is None else int(disp_lvl)
             pts = None
-            if lazy and target is not None and target >= int(disp_lvl or ov):
+            new_level = target
+            if lazy and target is not None and target >= disp_lvl:
+                if cur == disp_lvl:
+                    continue        # already its overview ring: nothing coarser is held
                 pts = dict.get(rec, 'display_points') or None      # no IO needed
+                new_level = disp_lvl
             if pts is None:
                 if lazy:
                     # Full geometry still on disk: read it OFF the GUI thread;
@@ -32220,7 +32606,7 @@ class ProjectTab(QtWidgets.QWidget):
             if qpoly is None or qpoly.isEmpty():
                 continue
             it.polygon = qpoly                 # setter invalidates the geometry caches
-            it._lod_level = target
+            it._lod_level = new_level
             swapped += 1
         if swapped:
             # The zoomed-out tiles are NOT invalidated: a refined crown is the
@@ -34010,7 +34396,7 @@ class ProjectTab(QtWidgets.QWidget):
             act.setChecked(False)         
 
 
-    def inspect_export_pixel(self, viewer, ex, ey):
+    def inspect_export_pixel(self, viewer, ex, ey, hover=False):
         """The Inspect readout: what CSV export and the ML manager read at
         EXPORT pixel (ex, ey) of the viewer's image -- full resolution, named
         like the CSV columns (R, G, B, band_4 ..., expression text), NoData per
@@ -34029,6 +34415,12 @@ class ProjectTab(QtWidgets.QWidget):
 
         Returns {"values", "names", "channel_nodata", "is_nodata", "pixel"},
         or None when (ex, ey) is outside the exported frame.
+
+        hover=True: the readout follows the mouse (ImageViewer.mouseMoveEvent).
+        On a remote image it never downloads: the value is exact when the
+        full-resolution tile under the cursor is already in memory (a view at
+        full resolution read it), else the preview's, marked "~". A click
+        (hover=False) still fetches the exact value in the background.
         """
         import numpy as np
         from .band_layout import file_band_names
@@ -34075,10 +34467,18 @@ class ProjectTab(QtWidgets.QWidget):
                 # runs on every mouse move -- on Drive that froze the window
                 # ~1 s per pixel crossed). Show the preview's value now, fetch
                 # the tile in the background, redo the readout when it lands.
-                if (threading.current_thread() is threading.main_thread()
+                if ((hover or threading.current_thread() is threading.main_thread())
                         and hasattr(img, "fetch_bytes")
                         and img.fetch_bytes([(ex, ey, ex + 1, ey + 1)]) > 0):
-                    self._inspect_remote_later(viewer, img, ex, ey)
+                    # Hover: no download at all. It fetched the full-resolution
+                    # tile under the cursor at every tile the mouse crossed --
+                    # on the pearson Drive COG (512 px tiles of 4 x uint16,
+                    # ~0.9 MB each) a 4 s sweep over a zoomed-out view pulled
+                    # 3.7 MB of level-0 tiles while the view itself showed
+                    # level 4, and they shared the connection with the
+                    # view's own read.
+                    if not hover:
+                        self._inspect_remote_later(viewer, img, ex, ey)
                     return self._inspect_preview_payload(idata, ex, ey, eh, ew)
                 self._inspect_want = None          # an exact value is shown: drop pending redo
                 cols = img.read_window(ex, ey, ex + 1, ey + 1)
@@ -35970,6 +36370,41 @@ class ProjectTab(QtWidgets.QWidget):
         poly_item = QtGui.QPolygonF([QtCore.QPointF(x * sx, y * sy) for (x, y) in pts_image])
         return pixitem.mapToScene(poly_item)
     # --- Delayed polygon loading helpers ---------------------------------
+    #: An image with at least this many crowns still to draw gets them a slice
+    #: per event-loop turn (_draw_groups_chunked) instead of in one call. Four
+    #: viewers of ~2,000 crowns each drew back to back when a root opened: the
+    #: window did not answer for 0.7-1.2 s (measured, gigante_AVUELO).
+    _CHUNK_DRAW_MIN = 1000
+    _CHUNK_DRAW_SIZE = 400
+
+    def _viewer_polygons_drawn(self, viewer, fp):
+        """The crowns of `viewer`, showing `fp`, are all in: the end of the load
+        _schedule_polygons_for_viewer started, in one call or in slices. The
+        Find canopy window, while it holds results, selects its crown -- and
+        zooms onto it -- in a viewer that has come to another image
+        (CanopyFinderDialog.viewer_drawn)."""
+        pm = getattr(self, "polygon_manager", None)
+        if pm is not None and hasattr(pm, "polygons_drawn"):
+            pm.polygons_drawn(viewer)               # (its rows in view)
+        dlg = getattr(self, "_canopy_finder_dialog", None)
+        if dlg is None:
+            return
+        try:
+            dlg.viewer_drawn(viewer, fp)
+        except Exception:
+            logging.debug("[canopy_finder] viewer_drawn failed", exc_info=True)
+
+    def _end_chunked_poly_load(self, viewer):
+        """End `viewer`'s chunked draw, if one is running (its crowns are
+        shown as they stand)."""
+        stops = getattr(self, "_poly_chunk_stops", None)
+        stop = stops.pop(viewer, None) if stops else None
+        if stop is not None:
+            try:
+                stop()
+            except Exception:
+                logging.debug("[poly_load] ending a chunked draw failed", exc_info=True)
+
     def _cancel_all_scheduled_poly_loads(self):
         """Stop any pending delayed polygon loads."""
         timers = getattr(self, "_poly_load_timers", {})
@@ -35979,6 +36414,8 @@ class ProjectTab(QtWidgets.QWidget):
             except Exception:
                 pass
         self._poly_load_timers = {}
+        for v in list(getattr(self, "_poly_chunk_stops", None) or {}):
+            ProjectTab._end_chunked_poly_load(self, v)
 
     def _schedule_polygons_for_viewer(self, viewer, image_data, delay_ms=300, nav_seq=None):
         from PyQt5 import QtCore, QtWidgets
@@ -35990,6 +36427,7 @@ class ProjectTab(QtWidgets.QWidget):
         if old:
             try: old.stop(); old.deleteLater()
             except Exception: pass
+        ProjectTab._end_chunked_poly_load(self, viewer)
 
         timer = QtCore.QTimer(self)
         timer.setSingleShot(True)
@@ -36023,6 +36461,29 @@ class ProjectTab(QtWidgets.QWidget):
                              fp_now, getattr(idata, "filepath", None))
                 return
 
+            # Many crowns: a slice per event-loop turn, so the window keeps
+            # answering while they are drawn (see _CHUNK_DRAW_MIN).
+            try:
+                ProjectTab._end_chunked_poly_load(self, v)
+                have = {getattr(it, "name", None) for it in v.get_all_polygons()}
+                ap = self.all_polygons
+                # (the index may still name a group that is gone)
+                todo = {gn for gn, k in self._poly_index_lookup(fp_now)
+                        if k in (ap.get(gn) or ())} - have
+            except Exception:
+                todo = ()
+            if todo and len(todo) >= getattr(self, "_CHUNK_DRAW_MIN", 1000):
+                size = max(getattr(self, "_CHUNK_DRAW_SIZE", 400), -(-len(todo) // 20))
+                if not hasattr(self, "_poly_chunk_stops"):
+                    self._poly_chunk_stops = {}
+                stops = self._poly_chunk_stops
+                stop = self._draw_groups_chunked(
+                    v, todo, chunk=size, hold_paint=True,
+                    on_end=lambda: (stops.pop(v, None), ProjectTab._viewer_polygons_drawn(self, v, fp_now)))
+                if stop is not None:
+                    stops[v] = stop
+                    return
+
             sc = getattr(v, "scene", lambda: None)()
             old_index = sc.itemIndexMethod() if sc else None
             old_mode  = v.viewportUpdateMode() if hasattr(v, "viewportUpdateMode") else None
@@ -36043,6 +36504,7 @@ class ProjectTab(QtWidgets.QWidget):
                     v.viewport().update()
                 except Exception:
                     pass
+            ProjectTab._viewer_polygons_drawn(self, v, fp_now)
 
         timer.timeout.connect(go)
         self._poly_load_timers[viewer] = timer
@@ -36695,6 +37157,8 @@ class ProjectTab(QtWidgets.QWidget):
             # Clear stale thumbnails
             if hasattr(self, '_root_thumbnails'):
                 self._root_thumbnails.clear()
+            if hasattr(self, '_root_thumb_failed'):
+                self._root_thumb_failed.clear()
             self._thumb_gen_running = False
             self._preview_active = False
             self._hide_root_preview()
@@ -36720,6 +37184,8 @@ class ProjectTab(QtWidgets.QWidget):
             # Old thumbnails are for old indices; must regenerate
             if hasattr(self, '_root_thumbnails'):
                 self._root_thumbnails.clear()
+            if hasattr(self, '_root_thumb_failed'):
+                self._root_thumb_failed.clear()
             self._thumb_gen_running = False  # Reset flag so regeneration can start
             self._preview_active = False
             self._hide_root_preview()  # Destroy any visible tooltip

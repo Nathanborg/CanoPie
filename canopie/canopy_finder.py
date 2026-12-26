@@ -246,27 +246,45 @@ def _mtime(path):
         return 0.0
 
 
+#: frames whose calibration failed on an error in this session (_calibrate_frame)
+_CALIB_UNREAD = set()
+
+
 @functools.lru_cache(maxsize=512)
 def _georef_cached(path, _mtime_key):
+    """GeoRef, or None for a file that HAS no georeference. Raises when the
+    file could not be read (an exception is not kept by the cache)."""
     from .shapefile_io import get_geotiff_transform, epsg_from_geotiff, _raw_image_dims
     if not str(path).lower().endswith((".tif", ".tiff", ".cogref")):
         return None
-    tr, wkt = get_geotiff_transform(path)
+    tr, wkt = get_geotiff_transform(path, strict=True)
     if not tr or not (tr[1] * tr[5] - tr[2] * tr[4]):
         return None
-    try:
-        h, w = _raw_image_dims(path)
-    except Exception:
-        h = w = None
+    h, w = _raw_image_dims(path)
     if not (h and w):
-        return None
+        raise OSError(f"the size of {os.path.basename(str(path))} was not read")
     return GeoRef(path=path, transform=tuple(float(v) for v in tr), epsg=epsg_from_geotiff(path),
                   crs_wkt=wkt, raw_w=int(w), raw_h=int(h))
 
 
+def georef_known(path):
+    """(GeoRef or None, known). `known` is False when the file could not be
+    read -- a network drive that stalled, a remote file that did not answer --
+    which says nothing about its georeference: the answer is then neither kept
+    for the session nor to be stored as "a plain TIFF". It was both: one
+    failed read of a remote orthomosaic made it an image without a place,
+    until the file changed (a .cogref never does)."""
+    try:
+        return _georef_cached(str(path), _mtime(path)), True
+    except Exception as e:
+        logging.info("[canopy_finder] the georeference of %s was not read: %s", os.path.basename(str(path)), e)
+        return None, False
+
+
 def georef(path):
-    """GeoRef of a GeoTIFF, or None (not a TIFF / no ModelTiepoint+PixelScale)."""
-    return _georef_cached(str(path), _mtime(path))
+    """GeoRef of a GeoTIFF, or None (not a TIFF / no ModelTiepoint+PixelScale /
+    not read: see georef_known)."""
+    return georef_known(path)[0]
 
 
 class NotLocated(ValueError):
@@ -496,6 +514,8 @@ def _calibrate_frame(path, cancel=None, span=3):
     hit = M.get_calibration(key)
     if hit is not None:
         return hit if hit.get("gsd_m") else None
+    if key in _CALIB_UNREAD:
+        return None                     # (a frame could not be read: not tried again this session)
     members = M.collection_members(path)
     norm = [os.path.normcase(m) for m in members]
     try:
@@ -520,6 +540,7 @@ def _calibrate_frame(path, cancel=None, span=3):
                     or pos[m] == pos[seg[ref]]]
             seg = keep
     best = None
+    unread = False
     if len(seg) >= 2:
         # pair shifts along the stretch; a weak pair splits it into runs
         pairs = []
@@ -538,6 +559,7 @@ def _calibrate_frame(path, cancel=None, span=3):
                     (sx, sy), score = shifts[k]
             except Exception as e:
                 why = f"pair registration failed: {e}"
+                unread = True                # an error, not a measurement (a frame not read)
                 pairs.append(None)
                 continue
             if score < 0.3:
@@ -593,8 +615,14 @@ def _calibrate_frame(path, cancel=None, span=3):
     if best is not None:
         for m in seg:
             k = "frame|" + os.path.normcase(os.path.abspath(m))
-            if M.get_calibration(k) is None:
+            cur = M.get_calibration(k)
+            if cur is None or not cur.get("gsd_m"):         # (a failure kept before gives way)
                 M.put_calibration(k, dict(best, via=os.path.basename(path)))
+    elif unread:
+        # a pair raised (a frame of the stretch could not be read): kept as a
+        # failure it stayed one for good -- the cache is on disk and nothing
+        # overwrote it. Not tried again in this session, asked again in the next.
+        _CALIB_UNREAD.add(key)
     else:
         M.put_calibration(key, {"failed": why})
     M.save()
@@ -900,6 +928,81 @@ def _reader(path):
         return None
 
 
+#: the share of a crown that must lie on data for it to be IN a georeferenced
+#: image (the search, and the check of which crowns are missing where)
+CROWN_DATA_MIN = 0.25
+#: pixels across the reduced "is there data here" picture of an image (data_mask)
+DATA_MASK_PX = 1024
+#: the decoded bytes that picture may cost; a file dearer than this has none
+DATA_MASK_MAX_BYTES = 96 * 1024 * 1024
+_DATA_MASK = {}               # (path, mtime) -> (mask, sx, sy), the last DATA_MASK_KEEP asked
+DATA_MASK_KEEP = 24
+_DATA_MASK_LOCK = threading.Lock()
+
+
+def data_mask(path):
+    """Where the FILE holds data, reduced: (mask (h, w) bool, sx, sy), raw pixel
+    (x, y) being mask[int(y / sy), int(x / sx)]. A GeoTIFF's frame is not its
+    data: a flight line turned in its raster leaves empty corners, a mosaic is
+    empty around its plot -- a crown there is in the frame and in no pixel.
+
+    A pixel holds data when ANY of up to three bands spread over the file is a
+    number, not the file's nodata and not 0 (lenient: one empty band of a cube
+    does not empty the picture). None when that is not cheap to know (not a
+    tiled TIFF, a large raster without overviews) or the read fails -- which
+    is not kept, and the caller then goes by the frame alone."""
+    key = (os.path.normcase(os.path.abspath(str(path))), _mtime(path))
+    with _DATA_MASK_LOCK:
+        hit = _DATA_MASK.get(key)
+        if hit is not None:
+            return hit
+    rd = _reader(path)
+    if rd is None:
+        return None
+    try:
+        ih, iw, n = (list(rd.level_shape(0)) + [1])[:3]
+        level = 0
+        for L in range(int(getattr(rd.profile, "n_levels", 1) or 1)):
+            lh, lw = rd.level_shape(L)[:2]
+            if max(lw, lh) >= DATA_MASK_PX:
+                level = L                         # the coarsest level still that wide
+        lh, lw = rd.level_shape(level)[:2]
+        step = max(1, int(max(lw, lh) // DATA_MASK_PX))
+        n = int(n or 1)
+        bands = [0, 1, 2][:n] if n <= 4 else sorted({n // 6, n // 2, (5 * n) // 6})
+        if getattr(rd, "_memmap", None) is None:
+            lv = rd._levels[level]
+            # every tile (or strip) that holds a sampled pixel is decoded whole
+            rows = len({y // lv["th"] for y in range(0, lh, step)})
+            cols = len({x // lv["tw"] for x in range(0, lw, step)})
+            planes = len(bands) if lv.get("planar") == 2 else 1
+            if rows * cols * planes * int(lv["tile_bytes"]) > DATA_MASK_MAX_BYTES:
+                return None
+        a = np.asarray(rd.read_window(0, 0, lw, lh, bands=bands, level=level, step=step))
+        if a.ndim == 2:
+            a = a[:, :, None]
+        ok = np.ones(a.shape, bool)
+        if np.issubdtype(a.dtype, np.floating):
+            ok &= np.isfinite(a)
+        nd = file_nodata(path)
+        if nd is not None:
+            try:
+                ok &= a != np.asarray(nd, dtype=a.dtype)
+            except Exception:
+                pass
+        ok &= a != 0
+        mask = np.ascontiguousarray(ok.any(axis=2))
+        out = (mask, iw / float(mask.shape[1]), ih / float(mask.shape[0]))
+    except Exception:
+        logging.debug("[canopy_finder] data mask of %s", path, exc_info=True)
+        return None
+    with _DATA_MASK_LOCK:
+        while len(_DATA_MASK) >= DATA_MASK_KEEP:
+            _DATA_MASK.pop(next(iter(_DATA_MASK)))
+        _DATA_MASK[key] = out
+    return out
+
+
 def read_raw_window(path, x0, y0, x1, y1, bands=None, factor=1.0):
     """Raw window [y0:y1, x0:x1] (level-0 pixels), ZERO-PADDED where it leaves the
     raster, plus its real-pixel mask -- so the caller's origin is always (x0, y0).
@@ -1021,9 +1124,13 @@ class Frames:
 
     def _lazy_locked(self, key, fp, ax):
         lz = self._lazy.get(key)
+        rd = _reader(fp)
+        if lz is not None and rd is not None and getattr(lz, "_reader", rd) is not rd:
+            # the reader cache (8 files) closed the reader this one reads
+            # through: a remote file then failed with "I/O operation on closed file"
+            lz = None
         if lz is None:
             from .lazy_analysis import LazyAnalysis
-            rd = _reader(fp)
             vals, masks = [], []
             if self.pt is not None:
                 try:
@@ -1086,13 +1193,24 @@ class Frames:
             with rlock:
                 img, info = self.pt._get_export_image(fp)
             if img is None:
+                err = (info or {}).get("error")
+                wh = _file_wh(fp)
+                if wh and _geometry_active(ax, *wh):
+                    # the window is in the frame the .ax makes (cropped, rotated,
+                    # resized): the raw file holds another place at these pixels.
+                    # It was read all the same, and the crown matched there.
+                    raise IOError(f"the edits (.ax) of {os.path.basename(fp)} could not be replayed"
+                                  + (f" ({err})" if err else ""))
                 logging.warning("[canopy_finder] %s: the .ax replay failed (%s) -- raw pixels used",
-                                os.path.basename(fp), (info or {}).get("error"))
+                                os.path.basename(fp), err)
                 return self.read(fp, {}, x0, y0, x1, y1, bands, factor, zero_is_nodata)
             src = img
             H, W = (img.height, img.width) if hasattr(img, "read_window") else img.shape[:2]
             nfile = file_band_count(fp)
         bands = list(range(min(3, nfile))) if bands is None else [int(b) for b in bands if 0 <= int(b) < nfile]
+        k = int(factor) if factor >= 2.0 else 1
+        if k >= 2 and h > 0 and w > 0 and bands:
+            return self._read_reduced(src, rlock, bands, x0, y0, x1, y1, W, H, k, zero_is_nodata)
         out = np.zeros((h, w, len(bands)), np.float32)
         real = np.zeros((h, w), bool)
         cx0, cy0, cx1, cy1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
@@ -1112,6 +1230,56 @@ class Frames:
         if zero_is_nodata:
             v &= (np.nan_to_num(out) != 0).any(axis=2)
         return np.nan_to_num(out, nan=0.0), v, (1.0, 1.0), (float(x0), float(y0))
+
+    #: bytes one strip of a reduced read may hold at full resolution
+    REDUCED_STRIP_BYTES = 64 * 1024 * 1024
+
+    def _read_reduced(self, src, rlock, bands, x0, y0, x1, y1, W, H, k, zero_is_nodata):
+        """read() of an image with edits (.ax), one returned pixel per k x k
+        frame pixels: their mean, invalid where any of them is. `factor` was
+        ignored for these images -- the window came back whole at full
+        resolution, so a reduced look at a large edited image (the stretch of
+        a browser tile, the wide window of a search) allocated all of it. It
+        is read in strips of bounded size, each reduced as it is read."""
+        hh, ww = -(-(y1 - y0) // k), -(-(x1 - x0) // k)
+        nb = len(bands)
+        out = np.zeros((hh, ww, nb), np.float32)
+        valid = np.zeros((hh, ww), bool)
+        cx0, cx1 = max(0, x0), min(W, x0 + ww * k)
+        if cx1 > cx0:
+            lazy = hasattr(src, "read_window")
+            try:
+                n_all = int(src.shape[2]) if lazy else nb       # a window reader returns every band
+            except Exception:
+                n_all = nb
+            per_row = 4 * max(nb, n_all) * max(cx1 - cx0, ww * k) * k
+            rows = max(1, int(self.REDUCED_STRIP_BYTES // max(1, per_row)))
+            for j0 in range(0, hh, rows):
+                j1 = min(hh, j0 + rows)
+                fy0, fy1 = y0 + j0 * k, y0 + j1 * k              # the frame rows of this strip
+                cy0, cy1 = max(0, fy0), min(H, fy1)
+                if cy1 <= cy0:
+                    continue
+                if lazy:
+                    with rlock:
+                        win = src.read_window(cx0, cy0, cx1, cy1)
+                    block = np.dstack([np.asarray(win[b], np.float32) for b in bands])
+                    del win
+                else:
+                    a = np.asarray(src[cy0:cy1, cx0:cx1])
+                    if a.ndim == 2:
+                        a = a[:, :, None]
+                    block = a[:, :, bands].astype(np.float32)
+                ok = np.isfinite(block).all(axis=2)
+                if zero_is_nodata:
+                    ok &= (np.nan_to_num(block) != 0).any(axis=2)
+                buf = np.zeros(((j1 - j0) * k, ww * k, nb), np.float32)
+                okb = np.zeros(buf.shape[:2], bool)
+                buf[cy0 - fy0:cy1 - fy0, cx0 - x0:cx1 - x0] = np.nan_to_num(block, nan=0.0)
+                okb[cy0 - fy0:cy1 - fy0, cx0 - x0:cx1 - x0] = ok
+                out[j0:j1] = buf.reshape(j1 - j0, k, ww, k, nb).mean(axis=(1, 3))
+                valid[j0:j1] = okb.reshape(j1 - j0, k, ww, k).all(axis=(1, 3))
+        return out, valid, (float(k), float(k)), (float(x0), float(y0))
 
 
 def _file_wh(fp):
@@ -1149,6 +1317,31 @@ def to_uint8(arr, valid, lo=0.5, hi=99.5):
             p1 = p0 + 1.0
         out[:, :, b] = np.clip((np.nan_to_num(band, nan=p0) - p0) * (255.0 / (p1 - p0)), 0, 255).astype(np.uint8)
     return out
+
+
+def to_uint8_limits(arr, lo, hi):
+    """`arr` (h, w, C) mapped band by band from lo..hi to 0..255, clipped and
+    rounded as the grid viewer does: fixed limits (those the viewer draws the
+    image with), not this array's own percentiles. `lo` / `hi`: one value for
+    every band, or one per band."""
+    a = np.asarray(arr)
+    if a.ndim == 2:
+        a = a[:, :, None]
+    C = a.shape[2]
+    lo = np.asarray(lo, np.float32).ravel()
+    hi = np.asarray(hi, np.float32).ravel()
+    if lo.size == 1:
+        lo = np.repeat(lo, C)
+    if hi.size == 1:
+        hi = np.repeat(hi, C)
+    if lo.size != C or hi.size != C:
+        raise ValueError(f"{lo.size} / {hi.size} limits for {C} band(s)")
+    lo = np.nan_to_num(lo, nan=0.0, posinf=0.0, neginf=0.0)
+    hi = np.nan_to_num(hi, nan=1.0, posinf=1.0, neginf=1.0)
+    lo, hi = np.minimum(lo, hi), np.maximum(lo, hi)
+    den = np.maximum(hi - lo, 1e-12)
+    y = (np.nan_to_num(a.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0) - lo) / den
+    return (np.clip(y, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -1635,6 +1828,20 @@ def _match_bands(n, cfg):
     return list(range(min(3, n)))
 
 
+def target_bands(target_fp, src_bands):
+    """The bands of `target_fp` that stand for the source's `src_bands`: the
+    same indices when the target has every one of them, otherwise its own
+    first three (an RGB orthomosaic searched from a 284-band scene shown as
+    bands 54, 34, 18 has none of them). Never empty for a readable image:
+    whoever reads a target for display or matching asks here, not the source."""
+    n = file_band_count(target_fp)
+    src_bands = [int(b) for b in (src_bands or [])]
+    tb = _match_bands(n, {"bands": src_bands})
+    if not tb or len(tb) != len(src_bands):
+        tb = _match_bands(n, {"bands": None})
+    return tb
+
+
 _DEFAULT_FRAMES = Frames()
 
 
@@ -1928,22 +2135,43 @@ def neighbour_shift(lat, lon, shifts, k=5, min_n=3, max_m=250.0):
             "spread_m": float(np.median(np.hypot(*(a - med).T)))}
 
 
+#: Crowns the neighbour fallback is fitted from: the nearest to the crown being
+#: placed. The fit (view_alignment.fit_alignment, local) is made for tens of
+#: spots -- its leave-one-out tests grow with the square and the cube of their
+#: number -- and it is a transform AROUND the crown anyway. A project with every
+#: crown outlined on both images handed it 1,600 of them: one crown had not
+#: finished after 100 s, and the search looked frozen (gigante, 2026-12-19).
+NEIGHBOUR_MAX = 40
+
+
 def _neighbour_prior(src, tg, records, min_pairs=3):
     """Source raw px -> target raw px around this crown, from other crowns
     outlined on both images (view_alignment.fit_alignment, local, mismatched
-    pairs rejected): {"A" (2x3), "used", "given"}, or None with fewer than
-    `min_pairs` usable pairs."""
+    pairs rejected) -- the NEIGHBOUR_MAX nearest to the crown: {"A" (2x3),
+    "used", "given"}, or None with fewer than `min_pairs` usable pairs."""
     if not records:
         return None
     from . import view_alignment as VA
-    pairs = []
+    c0 = np.asarray(src.raw_pts, np.float64).reshape(-1, 2).mean(axis=0)
+    cand = []
     for k, item in enumerate(records):
         try:
             a = np.asarray(src.geo.from_record(item["src"]), np.float64).reshape(-1, 2)
+        except Exception:
+            continue
+        if len(a) < 3 or not np.isfinite(a).all():
+            continue
+        cand.append((float(np.hypot(*(a.mean(axis=0) - c0))), k, a, item))
+    cand.sort(key=lambda x: x[:2])
+    pairs = []
+    for _d, k, a, item in cand:
+        if len(pairs) >= NEIGHBOUR_MAX:
+            break
+        try:
             b = np.asarray(tg.from_record(item["dst"]), np.float64).reshape(-1, 2)
         except Exception:
             continue
-        if len(a) != len(b) or len(a) < 3 or not (np.isfinite(a).all() and np.isfinite(b).all()):
+        if len(a) != len(b) or not np.isfinite(b).all():
             continue
         pairs.append({"group": str(item.get("group", k)), "src": a, "dst": b, "status": "found",
                       "weight": float(item.get("weight", 1.0) or 1.0)})
@@ -2277,9 +2505,7 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
             tc = np.vstack(tcs)
             wx0, wy0 = np.floor(tc.min(axis=0)) - 2
             wx1, wy1 = np.ceil(tc.max(axis=0)) + 2
-            tb = _match_bands(file_band_count(target_fp), {"bands": src.bands})
-            if len(tb) != len(src.bands):
-                tb = _match_bands(file_band_count(target_fp), {"bands": None})
+            tb = target_bands(target_fp, src.bands)
             f_t = f * s                                          # target px per work px (>= ~1)
             win, wvalid, (fx, fy), (ox, oy) = frames.read(target_fp, target_ax, wx0, wy0, wx1, wy1, tb,
                                                           factor=f_t if f_t > 1.5 else 1.0,
@@ -2344,7 +2570,7 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
                     # away (exhaustive) -- and that outline was saved.
                     under = Treal[Rw:Rw + ch_w, Rw:Rw + cw_w]
                     cm = cmask_w[:under.shape[0], :under.shape[1]]
-                    if cm.any() and float(under[cm].mean()) < 0.25:
+                    if cm.any() and float(under[cm].mean()) < CROWN_DATA_MIN:
                         res.status = "outside_footprint"
                         res.message = (f"no data under the crown in this image ({100 * float(under[cm].mean()):.0f} % "
                                        f"valid: mosaic edge or gap)")
@@ -2584,8 +2810,30 @@ def lower_priority(process=False):
         return False
 
 
+def _exit_with_parent():
+    """End this worker process when the application that started it is gone.
+    A worker waits for its next search on a queue that never closes: after the
+    application had crashed (or been killed) its workers stayed, idle, for as
+    long as the computer was on (three of them, six hours after the crash of
+    2026-12-19)."""
+    import multiprocessing as mp
+    parent = mp.parent_process()
+    if parent is None:
+        return False
+
+    def watch():
+        try:
+            parent.join()                 # returns when the parent has ended
+        except Exception:
+            return
+        os._exit(0)
+    threading.Thread(target=watch, name="canopie-parent-watch", daemon=True).start()
+    return True
+
+
 def _process_init(cache_dir):
     global _FULL_BYTES
+    _exit_with_parent()
     lower_priority(process=True)
     cv2.setNumThreads(1)
     from . import canopy_finder_meta as M
@@ -2906,13 +3154,14 @@ def _crop_geo(src, scale=(1.0, 1.0)):
     return g, gt
 
 
-def _write_crop(src, arr, path, fmt, keep_u8, scale=(1.0, 1.0)):
+def _write_crop(src, arr, path, fmt, keep_u8, scale=(1.0, 1.0), bands=None):
     """One crop over the source crown window, at `scale` x the source crop's
     resolution: a GeoTIFF with that grid's georeference (all bands), or a JPEG
-    of the shown bands."""
+    of the shown bands -- `bands` (of the image the crop is from), by default
+    the source's."""
     r0, c0, _r1, _c1 = src.bbox
     if fmt == "jpg":
-        q = _jpeg_u8(arr, src.bands, keep_u8)
+        q = _jpeg_u8(arr, src.bands if bands is None else bands, keep_u8)
         img = q[:, :, 0] if q.shape[2] == 1 else cv2.cvtColor(q, cv2.COLOR_RGB2BGR)
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
         if not ok:
@@ -3041,7 +3290,7 @@ def export_image_coordinates(src, results, folder):
     return written
 
 
-def export_crowns(src, results, out_dir, fmt="tif", frames=None, saved=None):
+def export_crowns(src, results, out_dir, fmt="tif", frames=None, saved=None, bands_of=None):
     """The crown of `src` in every image it was found in, as crops ALIGNED on
     the source crown crop -- same ground extent and orientation -- each at its
     own image's resolution (a finer target gives a larger crop: nothing is
@@ -3135,7 +3384,18 @@ def export_crowns(src, results, out_dir, fmt="tif", frames=None, saved=None):
         tstem = os.path.splitext(os.path.basename(r.target_fp))[0]
         name = f"{group}_{k:02d}_{_safe(tstem)}{ext}"
         t_u8 = keep_u8 and file_dtype_is_u8(r.target_fp)
-        written.append(_write_crop(src, a, os.path.join(d, name), fmt, t_u8, scale=sc))
+        # a JPEG shows the bands of the image the crop is FROM (`bands_of`: the
+        # bands it is displayed with), not the source's indices in it: a
+        # 284-band scene found from an RGB orthomosaic was written with its
+        # bands 1-3
+        tb = None
+        try:
+            tb = list(bands_of(r.target_fp) or []) if bands_of is not None else None
+        except Exception:
+            logging.debug("[canopy_finder] display bands of %s not told", r.target_fp, exc_info=True)
+        if not tb:
+            tb = target_bands(r.target_fp, src.bands)
+        written.append(_write_crop(src, a, os.path.join(d, name), fmt, t_u8, scale=sc, bands=tb))
         jname = polygon_file(
             name, crop_pts * np.asarray(sc), (a.shape[1], a.shape[0]),
             {"role": "target", "image": r.target_fp, "status": r.status,

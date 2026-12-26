@@ -283,3 +283,101 @@ def test_lazy_records_are_not_rewritten_by_the_disk_gate():
     assert "is_materialised" in src, (
         "_ensure_all_polygons_on_disk does not skip untouched lazy records, so "
         "it materialises every polygon it was meant to avoid reading")
+
+
+# ---------------------------------------------------------------------------
+# A crown smaller than a level's tolerance keeps its shape
+# ---------------------------------------------------------------------------
+def _circle(r, n, cx=500.0, cy=500.0):
+    t = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    return np.column_stack((cx + r * np.cos(t), cy + r * np.sin(t)))
+
+
+@pytest.mark.parametrize("r,n", [(1.5, 12), (2, 30), (3, 40), (5, 63)])
+def test_a_small_crown_is_stored_whole_in_the_overview(r, n):
+    """On a 3.4 m hyperspectral scene a crown is 3-10 px across: the 16 px
+    overview level cut 4,280 of 5,724 of them to their first four vertices --
+    the "triangles" of the first view (gigante_AVUELO)."""
+    ring, level = L.overview_ring(_circle(r, n))
+    assert len(ring) == n and level == L.FULL_LEVEL
+    assert np.abs(np.asarray(ring) - _circle(r, n)).max() <= 10 ** -L.COORD_DECIMALS
+
+
+def test_a_dense_small_crown_is_simplified_on_its_own_scale():
+    pts = _circle(3, 200)
+    ring, level = L.overview_ring(pts)
+    a = np.asarray(ring)
+    assert 16 <= len(a) < 200, len(a)
+    assert np.allclose(a.max(axis=0) - a.min(axis=0), 6.0, atol=0.5), "the ring no longer covers the crown"
+    # the level it reports covers the tolerance it was simplified with
+    assert L.FULL_LEVEL < level < L.OVERVIEW_LEVEL
+    assert 2.0 ** level >= L.effective_tolerance(pts, 2.0 ** L.OVERVIEW_LEVEL) - 1e-9
+
+
+def test_the_overview_level_never_understates_the_error():
+    """The zoom refine reads the level as the ring's worst error: a 200 px crown
+    simplified at 12.5 px is level 4 (16 px), not 3 (8 px) -- at 3 it was left
+    at 4 device px of error where the refine should have swapped it."""
+    for r in (20, 60, 100, 127, 128, 400):
+        pts = _circle(r, 900)
+        _ring_, level = L.overview_ring(pts)
+        used = L.effective_tolerance(pts, 2.0 ** L.OVERVIEW_LEVEL)
+        assert 2.0 ** level >= used - 1e-9, (r, level, used)
+        assert level <= L.OVERVIEW_LEVEL
+
+
+@pytest.mark.parametrize("cells", [L.SHAPE_CELLS, L.TILE_SHAPE_CELLS])
+@pytest.mark.parametrize("tol", [0.5, 4, 16, 64, 256])
+def test_decimate_never_returns_a_sliver(tol, cells):
+    """Too few survivors used to give `pts[:4]`: four consecutive vertices, a
+    sliver beside the crown."""
+    for r, n in ((1.5, 8), (2, 30), (4, 64), (20, 200), (150, 600)):
+        pts = _circle(r, n)
+        red = L.decimate(pts, tol, cells)
+        ext = red.max(axis=0) - red.min(axis=0)
+        assert (ext >= 2 * r * 0.6).all(), (r, n, tol, len(red), ext)
+        assert len(red) >= L.MIN_RING_POINTS
+
+
+def test_decimate_many_is_decimate_ring_by_ring():
+    rng = np.random.default_rng(7)
+    rings = []
+    for _k in range(400):
+        n = int(rng.integers(1, 300))
+        r = float(rng.choice([0.0, 1.5, 4.0, 30.0, 300.0]))
+        t = np.linspace(0, 2 * np.pi, n)
+        c = rng.uniform(0, 2000, 2)
+        rings.append(np.column_stack((c[0] + r * np.cos(t) * rng.uniform(.7, 1.3, n),
+                                      c[1] + r * np.sin(t) * rng.uniform(.7, 1.3, n))))
+    for cells in (L.TILE_SHAPE_CELLS, L.SHAPE_CELLS):
+        for tol in (0.5, 2, 16, 256):
+            one = [L.decimate(r_, tol, cells) for r_ in rings]
+            many = L.decimate_many(rings, tol, cells)
+            assert len(one) == len(many)
+            assert all(a.shape == b.shape and np.array_equal(a, b) for a, b in zip(one, many)), (tol, cells)
+    assert L.decimate_many([], 4.0) == []
+
+
+def test_the_overview_carries_each_rings_own_level(tmp_path):
+    small, big = _circle(3, 200).tolist(), _circle(400, 900).tolist()
+    recs = [("small", IMG, {'name': 'small', 'type': 'polygon', 'points': small}),
+            ("big", IMG, {'name': 'big', 'type': 'polygon', 'points': big}),
+            ("tiny", IMG, {'name': 'tiny', 'type': 'polygon', 'points': _circle(2, 20).tolist()})]
+    L.write_overview(str(tmp_path), recs)
+    level, entries, version = L.read_overview(str(tmp_path), with_version=True)
+    assert version == L.OVERVIEW_VERSION and level == L.OVERVIEW_LEVEL
+    by = {e['g']: e for e in entries}
+    assert by['big'].get('l', level) == level
+    assert by['small']['l'] < level and by['tiny']['l'] == L.FULL_LEVEL
+    assert len(by['tiny']['p']) == 20
+    assert L.read_overview(str(tmp_path)) == (level, entries)          # the two-value form is unchanged
+
+
+def test_a_collapsed_entry_of_an_old_overview_is_told_apart():
+    cut = {'g': 'c', 'f': IMG, 't': 'polygon', 'np': 30, 'p': [[1, 1], [2, 1], [2, 2], [1, 2]]}
+    assert L.entry_is_degenerate(cut, 1)
+    assert not L.entry_is_degenerate(cut, L.OVERVIEW_VERSION), "written with the cap: it is what it is"
+    assert not L.entry_is_degenerate(dict(cut, np=4), 1), "a real four-vertex polygon"
+    assert not L.entry_is_degenerate(dict(cut, p=[[0, 0]] * 12), 1)
+    assert not L.entry_is_degenerate(dict(cut, t='point', np=1, p=[[1, 1]]), 1)
+

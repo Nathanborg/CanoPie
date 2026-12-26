@@ -286,3 +286,51 @@ def test_overview_covered_polygons_still_load_lazily(tmp_path):
     assert isinstance(rec, polygon_lod.LazyPolygonRecord), (
         "overview-covered polygons must still come back as lazy records; "
         "reading them all eagerly is the 44x regression this path exists to avoid")
+
+
+# ---------------------------------------------------------------------------
+# An overview written before the ring-size cap: its collapsed rings are re-read
+# ---------------------------------------------------------------------------
+def test_an_old_overview_with_collapsed_rings_is_repaired_on_load(tmp_path):
+    """gigante_AVUELO: 4,280 of 5,724 crowns of the 3.4 m scenes were stored as
+    their first four vertices (16 px tolerance, crowns 3-10 px) and drew as
+    slivers and triangles on the first view. Opening the project reads those
+    crowns from their sidecars again and rewrites the overview."""
+    import math
+    from .. import polygon_lod
+    poly_dir = tmp_path / "polygons"
+    poly_dir.mkdir(parents=True)
+    base = os.path.splitext(os.path.basename(IMG))[0]
+    rings, records = {}, []
+    for i in range(40):
+        r = 2.0 + (i % 5)                              # 4 - 12 px across
+        ring = [[round(100 + 30 * i + r * math.cos(2 * math.pi * k / 30), 2),
+                 round(200 + r * math.sin(2 * math.pi * k / 30), 2)] for k in range(30)]
+        g = f"crown_{i}"
+        rings[g] = ring
+        data = {'name': g, 'group': g, 'root': '', 'type': 'polygon', 'coord_space': 'image',
+                'image_ref_size': {'w': 1922, 'h': 1796}, 'points': ring, 'properties': {}}
+        (poly_dir / f"{g}_{base}_polygons.json").write_text(json.dumps(data), encoding="utf-8")
+        records.append((g, IMG, data))
+    polygon_lod.write_overview(str(poly_dir), records)
+    ov_path = poly_dir / polygon_lod.OVERVIEW_NAME
+    old = json.loads(ov_path.read_text(encoding="utf-8"))
+    old["version"] = 1                                  # as the release before wrote it
+    for e in old["entries"]:
+        e["p"] = e["p"][:4]
+        e.pop("l", None)
+    ov_path.write_text(json.dumps(old), encoding="utf-8")
+
+    got = _tab(tmp_path)._load_polygons_from_dir()
+    assert set(got) == set(rings)
+    for g, ring in rings.items():
+        rec = got[g][IMG]
+        shown = dict.get(rec, 'display_points') or rec.get('points')
+        assert len(shown) == 30, f"{g} still draws as {len(shown)} vertices"
+    new = json.loads(ov_path.read_text(encoding="utf-8"))
+    assert new["version"] == polygon_lod.OVERVIEW_VERSION
+    assert all(len(e["p"]) == 30 for e in new["entries"]), "the overview was not rewritten whole"
+    # ...so the next open takes it as it is
+    again = _tab(tmp_path)._load_polygons_from_dir()
+    assert all(len(dict.get(again[g][IMG], 'display_points') or []) == 30 for g in rings)
+
