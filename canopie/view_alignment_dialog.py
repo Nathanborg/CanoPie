@@ -15,6 +15,7 @@ _update_row, _drop_temp_outline, save_all, export); saving is hidden there
 (`browser_allows_save = False`): spots are not crowns.
 """
 import logging
+import math
 import os
 import time
 
@@ -35,8 +36,42 @@ def _affine_from_3(P, Q):
     return np.linalg.solve(X, np.asarray(Q, np.float64)).T
 
 
+def geo_prior(ref_geo, ref_ax, tg, tgt_ax):
+    """raw reference px -> raw image px by the georeference of the two images
+    (2x3), or None when either has none. The fit keeps its scale and rotation
+    unless the spots clearly say otherwise (VA.fit_alignment's `prior`)."""
+    try:
+        if ref_geo is None or tg is None or not ref_geo.located or not tg.located:
+            return None
+        P = np.array([[0.0, 0.0], [float(ref_geo.raw_w), 0.0], [0.0, float(ref_geo.raw_h)]])
+        Q = np.asarray(CF.map_px(ref_geo, tg, P), np.float64)
+        rw, rh = int(ref_geo.ref_w or ref_geo.raw_w), int(ref_geo.ref_h or ref_geo.raw_h)
+        tw, th = int(tg.ref_w or tg.raw_w), int(tg.ref_h or tg.raw_h)
+        A = _affine_from_3(VA.export_to_raw(P, ref_ax, rw, rh), VA.export_to_raw(Q, tgt_ax, tw, th))
+        return A if np.isfinite(A).all() else None
+    except Exception:
+        logging.debug("[view alignment] no georeference prior", exc_info=True)
+        return None
+
+
+def spots_disagree(fit, pairs):
+    """True when the spots kept by a fit predict one another worse than half a
+    spot: some of them are matched in the wrong place, and the alignment is
+    not to be trusted before they are checked."""
+    loo = fit.get("loo_px", float("nan"))
+    try:
+        side = float(np.median([np.ptp(np.asarray(p["src"], np.float64).reshape(-1, 2), axis=0).max()
+                                for p, u in zip(pairs, fit.get("used") or []) if u and p.get("dst") is not None]))
+    except Exception:
+        return False
+    return bool(np.isfinite(loo) and np.isfinite(side) and side > 0 and loo > 0.5 * side)
+
+
 class AlignmentDialog(QtWidgets.QDialog):
     browser_allows_save = False
+    #: a spot is its four corners, matched one for one (refit): the browser
+    #: does not offer the tools that give an outline other vertices
+    browser_outline_tools = False
 
     def __init__(self, pt, ref_viewer, target_fps=None, spot_scene_pts=None, cfg=None):
         super().__init__(pt, QtCore.Qt.Window)
@@ -307,6 +342,13 @@ class AlignmentDialog(QtWidgets.QDialog):
                "angle_range": 5.0, "search_radius_pct": 25.0, "angle_range_pixel": 5.0,
                "buffer_ratio": 0.1, "min_buffer": 10, "context_ring_ratio": 0.3,
                "max_context_ring": 1500, "min_ncc": 0.2}
+        if self.source.currentData() == "polygons" and self.spot_scene_pts is None:
+            # a drawn crown is far smaller than an automatic spot (5-25 m against
+            # 25-60 m): matched with 10 % of margin over a 40 m radius it lands on
+            # look-alike crowns, with good scores. Half a spot of forest on every
+            # side gives it the window an automatic spot has.
+            W, H = self._export_wh()
+            cfg["min_context_ring"] = int(math.ceil(VA.spot_side_px(W, H, self._gsd()) / 2.0))
         cfg.update(self.extra_cfg)
         return cfg
 
@@ -489,7 +531,8 @@ class AlignmentDialog(QtWidgets.QDialog):
         self.table.setRowCount(len(self.targets))
         for row, t in enumerate(self.targets):
             pairs, tg = self._spot_pairs(t)
-            fit = VA.fit_alignment(pairs, mode=self.fit_mode.currentData(), min_spots=2)
+            fit = VA.fit_alignment(pairs, mode=self.fit_mode.currentData(), min_spots=2,
+                                   prior=geo_prior(self.ref_geo, self.ref_ax, tg, t["ax"]))
             name = QtWidgets.QTableWidgetItem(os.path.basename(t["fp"]))
             name.setToolTip(t["fp"])
             self.table.setItem(row, 0, name)
@@ -518,12 +561,16 @@ class AlignmentDialog(QtWidgets.QDialog):
                 warn.append("only %d spots: check it" % fit["n_used"])
             if fit["reflected"]:
                 warn.append("mirrored?")
+            if spots_disagree(fit, pairs):
+                warn.append("the spots disagree: check them in the browser")
             loo = fit.get("loo_px", float("nan"))
             vals = [f"{fit['n_used']} / {len(pairs)}  ({n_ok} matched)",
                     f"{fit['rms_px']:.1f} px" + (f" ({rms_m:.2f} m)" if rms_m is not None else ""),
                     (f"{loo:.1f} px" + (f" ({loo_m:.2f} m)" if loo_m is not None else ""))
                     if np.isfinite(loo) else "",
-                    f"{s:.4f}", f"{ang:+.2f}°", "; ".join(warn) or fit.get("mode", "ok")]
+                    f"{s:.4f}", f"{ang:+.2f}°",
+                    "; ".join(warn) or (fit.get("mode", "ok")
+                                        + (", georeference's scale" if fit.get("model") == "shift" else ""))]
             for c, txt in enumerate(vals, 1):
                 self.table.setItem(row, c, QtWidgets.QTableWidgetItem(txt))
         self._set_busy(False)
@@ -609,6 +656,7 @@ class AlignmentDialog(QtWidgets.QDialog):
                            "mode": f.get("mode", "global"), "rms_px": float(f["rms_px"]),
                            "rms_m": f.get("rms_m"), "loo_px": float(loo) if np.isfinite(loo) else None,
                            "loo_m": f.get("loo_m"), "n_used": int(f["n_used"]), "spots": spots,
+                           "model": f.get("model", "similarity"),
                            "method": self.method.currentData(), "created": time.strftime("%Y-%m-%d %H:%M:%S")}
         missing = [os.path.basename(t["fp"]) for t in self.targets if t["fp"] not in self.fits]
         root = self.pt.get_root_by_filepath(self.ref_fp) if hasattr(self.pt, "get_root_by_filepath") else None
@@ -654,6 +702,7 @@ class PolygonRefitDialog(QtWidgets.QDialog):
         self.rows = []              # [{"group", "fp", "src", "dst", "kind", "offset", "copy"}]
         self.new = {}               # target fp -> fit
         self._gsd = {}
+        self._priors = {}
         self._build_ui()
         self._collect()
         self.resize(820, 520)
@@ -722,6 +771,17 @@ class PolygonRefitDialog(QtWidgets.QDialog):
                 g = None
             self._gsd[fp] = g
         return self._gsd[fp]
+
+    def _prior_of(self, fp):
+        """The georeference's transform reference -> fp (geo_prior), kept."""
+        if fp not in self._priors:
+            try:
+                load = self.pt._load_ax_mods if hasattr(self.pt, "_load_ax_mods") else (lambda _fp: {})
+                rax, tax = load(self.ref_fp) or {}, load(fp) or {}
+                self._priors[fp] = geo_prior(CF.frame_for(self.ref_fp, ax=rax), rax, CF.frame_for(fp, ax=tax), tax)
+            except Exception:
+                self._priors[fp] = None
+        return self._priors[fp]
 
     def _px(self, v, fp):
         if v is None or not np.isfinite(v):
@@ -828,7 +888,8 @@ class PolygonRefitDialog(QtWidgets.QDialog):
                               "weight": 2.0, "keep": True})
             if spot_side is None:
                 spot_side = float(np.median([np.ptp(r["src"], axis=0).max() for r in crowns]))
-            fit = VA.fit_alignment(pairs, mode=entry.get("mode") or "local", min_spots=2, side_px=spot_side)
+            fit = VA.fit_alignment(pairs, mode=entry.get("mode") or "local", min_spots=2, side_px=spot_side,
+                                   prior=self._prior_of(fp))
             self.result.setItem(row, 0, QtWidgets.QTableWidgetItem(os.path.basename(fp)))
             self.result.setItem(row, 1, QtWidgets.QTableWidgetItem(str(len(crowns))))
             if fit is None:
@@ -862,7 +923,7 @@ class PolygonRefitDialog(QtWidgets.QDialog):
                       "rms_px": float(f["rms_px"]), "rms_m": f["rms_px"] * g if g else None,
                       "loo_px": float(loo) if np.isfinite(loo) else None,
                       "loo_m": float(loo) * g if g and np.isfinite(loo) else None,
-                      "n_used": int(f["n_used"]), "spots": spots,
+                      "n_used": int(f["n_used"]), "spots": spots, "model": f.get("model", "similarity"),
                       "n_crowns": sum(1 for p in f["pairs"] if p["status"] == "crown"),
                       "updated": time.strftime("%Y-%m-%d %H:%M:%S")})
             targets[fp] = e

@@ -76,6 +76,85 @@ def test_a_wrong_spot_is_left_out():
     assert np.abs(VA.apply(f["M"], [[500, 500]]) - VA.apply(M, [[500, 500]])).max() < 1.0
 
 
+# Seven crowns drawn as spots on a pair of thermal orthomosaics (Nathan,
+# C:/Nova pasta (34), 2026-12-03): centre and side in reference px, the match's
+# displacement in px, its score. The first five agree to within the mosaics'
+# own distortion (about 25 px); the last two were matched 26-33 m away, on
+# look-alike crowns, one of them with the best score of all.
+_THERMAL = [((2070, 1025), 90, (204.4, 117.0), 0.38), ((766, 671), 40, (169.1, 70.8), 0.53),
+            ((2879, 1646), 60, (217.7, 132.0), 0.41), ((1052, 1353), 84, (186.8, 128.6), 0.30),
+            ((2855, 930), 150, (201.9, 89.0), 0.30), ((2103, 1499), 60, (-13.3, 132.3), 0.64),
+            ((2642, 691), 90, (-60.3, 129.4), 0.34)]
+_THERMAL_GEO = np.array([[1.0, 0.0, 158.4], [0.0, 1.0, 107.2]])       # the two georeferences
+
+
+def _thermal_spots(rows=_THERMAL):
+    out = []
+    for (cx, cy), side, d, score in rows:
+        h = side / 2.0
+        sq = np.array([[cx - h, cy - h], [cx + h, cy - h], [cx + h, cy + h], [cx - h, cy + h]], np.float64)
+        out.append({"src": sq, "dst": sq + np.asarray(d), "weight": max(0.3, score)})
+    return out
+
+
+def test_wrong_spots_cannot_hide_each_other():
+    """Leave-one-out against a least-squares fit finds one wrong spot; two drag
+    every fit they are in and none stands out. The majority's fit judges them."""
+    spots = _thermal_spots()
+    for mode in ("global", "local"):
+        f = VA.fit_alignment(spots, mode=mode)
+        assert f["used"] == [True] * 5 + [False] * 2, (mode, f["used"])
+        assert f["rms_px"] < 30.0, (mode, f["rms_px"])
+    assert VA.fit_similarity(spots)["used"] == [True] * 5 + [False] * 2
+    # a third of many spots wrong, each its own way
+    M = _sim(1.0, 0.5, 40.0, -25.0)
+    many = _spots(M, n=15, seed=3, noise=0.4)
+    rng = np.random.default_rng(4)
+    for k in (1, 4, 7, 10, 13):
+        many[k]["dst"] = many[k]["dst"] + rng.uniform(60, 200, 2) * rng.choice([-1, 1], 2)
+    f = VA.fit_similarity(many)
+    assert [k for k, u in enumerate(f["used"]) if not u] == [1, 4, 7, 10, 13]
+    assert np.abs(f["M"] - M).max() < 1.0
+    # a spot the user marked is kept, whatever the majority says
+    spots[5]["keep"] = True
+    assert VA.fit_alignment(spots, mode="local")["used"][5]
+    # no majority (two against two): nothing to judge by, nothing dropped by it
+    half = _thermal_spots([_THERMAL[0], _THERMAL[1], _THERMAL[5], _THERMAL[6]])
+    assert VA._consensus(half, [0, 1, 2, 3], 80.0) == [0, 1, 2, 3]
+    # the mosaics' own distortion is no mismatch
+    bent = _bent_spots()
+    assert VA._consensus(bent, list(range(len(bent))), 120.0) == list(range(len(bent)))
+
+
+def test_the_georeference_keeps_its_scale_away_from_the_spots():
+    """Two georeferenced mosaics differ by a shift and by local distortions. A
+    similarity fitted to spots that sit in one corner reads the distortions as
+    scale and rotation and carries them across the image."""
+    good = _thermal_spots(_THERMAL[:5])                          # all in the west
+    far = np.array([[8600.0, 3900.0]])                           # a crown 6000 px east of them
+    want = VA.apply(_THERMAL_GEO, far) + (38.0, 0.0)             # the shift the spots agree on
+    free = VA.fit_alignment(good, mode="local")
+    geo = VA.fit_alignment(good, mode="local", prior=_THERMAL_GEO)
+    assert free["model"] == "similarity" and geo["model"] == "shift"
+    assert np.abs(np.asarray(geo["M"])[:, :2] - _THERMAL_GEO[:, :2]).max() < 1e-9
+    assert np.hypot(*(VA.warp_forward(geo["warp"], far) - want)[0]) < 25.0
+    assert np.hypot(*(VA.warp_forward(free["warp"], far) - want)[0]) > 100.0, "the spots' own scale was right?"
+    # the wrong spots are still found first, and the global fit takes the same choice
+    f = VA.fit_alignment(_thermal_spots(), mode="global", prior=_THERMAL_GEO)
+    assert f["used"] == [True] * 5 + [False] * 2 and f["model"] == "shift"
+    assert np.isfinite(f["loo_px"]) and f["loo_px"] < 60.0
+    # a georeference that really is off in scale and rotation: the spots say so
+    M = _sim(1.02, 1.0, 150.0, 90.0)
+    spread = _spots(M, n=8, seed=2, noise=0.5)
+    f = VA.fit_alignment(spread, mode="local", prior=_THERMAL_GEO)
+    assert f["model"] == "similarity" and np.abs(np.asarray(f["M"]) - M).max() < 1.0
+    # fewer than three spots cannot overrule it; without a georeference nothing changes
+    two = VA.fit_alignment(spread[:2], mode="local", prior=_THERMAL_GEO)
+    assert two["model"] == "shift" and two["n_used"] == 2
+    assert VA.fit_alignment(spread[:2], mode="local")["model"] == "similarity"
+    assert VA.fit_alignment(spread, mode="global", prior=[[0, 0, 0], [0, 0, 0]])["model"] == "similarity"
+
+
 def test_two_spots_are_enough_one_is_not():
     M = _sim(0.8, 10.0, 5.0, 5.0)
     assert VA.fit_similarity(_spots(M, n=2)) is not None
@@ -408,7 +487,11 @@ def test_polygons_drawn_on_the_reference_can_be_the_spots(aligned, qapp):
     try:
         assert len(pt._view_align_polygon_records(sc.src)) == 6
         dlg = AlignmentDialog(pt, aligned.vs, [sc.tgt], cfg={"processes": False})
+        assert "min_context_ring" not in dlg._cfg()
         dlg.set_source("polygons")
+        # a drawn crown is matched with the window of an automatic spot
+        W, H = dlg._export_wh()
+        assert dlg._cfg()["min_context_ring"] == math.ceil(VA.spot_side_px(W, H, dlg._gsd()) / 2.0) > 40
         dlg.n_spots.setValue(5)
         dlg.start()
         t0 = time.monotonic()
@@ -450,6 +533,27 @@ def test_a_rotated_view_draws_smoothly(viewer_factory, qapp):
     v.viewport().repaint()
     qapp.processEvents()
     assert v.renderHints() & smooth, "a rotated, zoomed-out view draws nearest-neighbour"
+
+
+def test_spots_that_disagree_are_flagged(aligned):
+    """The table says so when the spots kept by a fit predict one another worse
+    than half a spot (the alignment of test_wrong_spots_cannot_hide_each_other,
+    before its two wrong spots were found: 173 px for 87 px spots)."""
+    from ..view_alignment_dialog import spots_disagree, geo_prior
+    pairs = _thermal_spots()
+    assert spots_disagree({"loo_px": 172.7, "used": [True] * 7}, pairs)
+    assert not spots_disagree(VA.fit_alignment(pairs, mode="local", prior=_THERMAL_GEO), pairs)
+    assert not spots_disagree({"loo_px": float("nan"), "used": [True] * 7}, pairs)
+    # the dialog's own fit: no warning, and the prior it gave is the georeference's transform
+    dlg, sc = aligned.dlg, aligned.scene
+    f = dlg.fits[sc.tgt]
+    assert not spots_disagree(f, f["pairs"]) and f["model"] in ("shift", "similarity")
+    from .. import canopy_finder as CF
+    tg = CF.frame_for(sc.tgt, ax={})
+    A = geo_prior(dlg.ref_geo, dlg.ref_ax, tg, {})
+    P = np.array([[100.0, 80.0], [400.0, 300.0]])
+    assert np.abs(VA.apply(A, P) - np.asarray(CF.map_px(dlg.ref_geo, tg, P))).max() < 0.5
+    assert geo_prior(None, {}, tg, {}) is None
 
 
 def test_a_kept_pair_is_never_dropped():

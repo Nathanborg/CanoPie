@@ -39,8 +39,18 @@ from .. import project_tab as project_tab_module
 
 
 # ---------------------------------------------------------------------------
-# KNOWN LIMITATION: a residual native-crash flakiness in THIS dev environment
+# The residual native-crash flakiness described below: FOUND (2026-12-23)
 # ---------------------------------------------------------------------------
+# It was faulthandler itself. Dumping ALL threads (pytest's faulthandler
+# plugin; and, until that same day, the CSV export's own crash log), it takes Windows'
+# harmless COM exceptions -- RPC_E_DISCONNECTED 0x80010108 and
+# RPC_E_SERVER_DIED_DNE 0x80010012, raised on Windows' own threads as shown
+# windows go -- for crashes, and walks the main thread's frames from that
+# foreign thread while they change: an access violation, exit code 139, with
+# a trace of "whatever the MAIN thread was doing". pytest_configure below
+# keeps faulthandler to the crashing thread's traceback; pytest_unconfigure
+# turns it off before os._exit. The history, as first written:
+#
 # Despite the QTimer/viewer/executor cleanup in this file (and disabling
 # NumExpr/Numba above, which measurably helped), this suite can still hit a
 # genuine native-level RACE CONDITION on this environment (Windows + Python
@@ -74,6 +84,27 @@ _reporter = _QCReporter(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                      "last_run_report.txt"))
 
 
+@pytest.hookimpl(trylast=True)
+def pytest_configure(config):
+    """After pytest's faulthandler plugin turned faulthandler on (dumping ALL
+    threads), keep it on for the crashing thread only: see "FOUND" above. A
+    real crash in a test still prints that test's traceback."""
+    import faulthandler
+    import sys
+    if not faulthandler.is_enabled():
+        return
+    fd = None
+    try:
+        from _pytest.faulthandler import fault_handler_stderr_fd_key
+        fd = config.stash.get(fault_handler_stderr_fd_key, None)
+    except Exception:
+        fd = None
+    try:
+        faulthandler.enable(file=fd if fd is not None else sys.__stderr__, all_threads=False)
+    except Exception:
+        pass
+
+
 def pytest_runtest_logreport(report):
     _reporter.record(report)
 
@@ -98,11 +129,18 @@ def pytest_unconfigure(config):
     # os._exit() discards Python's buffered output: when stdout is a pipe (CI,
     # a log file) the collection errors and the failure details were lost.
     import sys
+    import faulthandler
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
         except Exception:
             pass
+    # The process tearing down its windows and COM raises those harmless
+    # exceptions again: none of them is a crash to report.
+    try:
+        faulthandler.disable()
+    except Exception:
+        pass
     os._exit(_exit_status["code"])
 
 

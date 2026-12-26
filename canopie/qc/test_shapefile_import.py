@@ -288,3 +288,23 @@ def test_vectorized_coordinate_reprojection():
     for x, y in res:
         assert isinstance(x, float)
         assert isinstance(y, float)
+
+
+def test_long_field_names_come_back_on_import(tmp_path):
+    """A DBF field name holds ten characters: write_shapefile keeps the full
+    names in `<stem>_fields.csv`, and read_dbf gives them back. It never did:
+    the module used `csv` without importing it, the NameError was swallowed
+    at debug level, and every import came back with the truncated names."""
+    stem = str(tmp_path / "crowns")
+    feats = [{"geometry": [(0, 0), (1, 0), (1, 1), (0, 0)],
+              "properties": {"a_very_long_field_name": 1.5, "another_long_field": "x", "name": "t1"}}]
+    write_shapefile(feats, stem, shape_type=5, legend_path=stem + "_fields.csv")
+    assert os.path.exists(stem + "_fields.csv")
+    rec = read_dbf(stem + ".dbf")[0]
+    assert set(rec) == {"a_very_long_field_name", "another_long_field", "name"}
+    assert abs(rec["a_very_long_field_name"] - 1.5) < 1e-6 and rec["another_long_field"] == "x"
+    assert set(read_shapefile(stem + ".shp")[0]["properties"]) == set(rec)
+    # without the legend: the names as the DBF holds them
+    os.remove(stem + "_fields.csv")
+    short = read_dbf(stem + ".dbf")[0]
+    assert "name" in short and all(len(k) <= 10 for k in short) and "a_very_long_field_name" not in short

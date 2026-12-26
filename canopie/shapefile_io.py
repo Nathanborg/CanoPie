@@ -1,5 +1,6 @@
 import os
 import re
+import csv
 import struct
 import math
 import json
@@ -436,9 +437,13 @@ def write_shapefile(features, output_path, crs_wkt=None, shape_type=5, legend_pa
         logging.warning(f"Error writing DBF file: {e}")
 
 
-def get_geotiff_transform(filepath):
+def get_geotiff_transform(filepath, strict=False):
     """
     Extract affine transform from GeoTIFF using tifffile.TiffFile.
+
+    (None, None) for a file without a georeference -- and, unless `strict`,
+    also for a file that could not be read. `strict`: a file that could not
+    be read raises, so the caller can tell the two apart.
     """
     from .remote_tiles import is_tile_pointer, georef
     if is_tile_pointer(filepath):
@@ -448,6 +453,8 @@ def get_geotiff_transform(filepath):
             return tr, (wkt_for_epsg(epsg) if epsg else None)
         except Exception as e:
             logging.warning(f"Failed to read the tile service's georeference for {filepath}: {e}")
+            if strict:
+                raise
             return None, None
     try:
         with tifffile.TiffFile(_tiff_open_target(filepath)) as tif:
@@ -490,6 +497,8 @@ def get_geotiff_transform(filepath):
                 return transform_list, crs_wkt
     except Exception as e:
         logging.warning(f"Failed to read GeoTIFF transform for {filepath}: {e}")
+        if strict:
+            raise
         
     return None, None
 
@@ -826,7 +835,15 @@ def _raw_image_dims(filepath):
         version = (st.st_mtime_ns, st.st_size)
     except (OSError, TypeError, ValueError):
         version = None
-    return _raw_image_dims_cached(filepath, version)
+    try:
+        return _raw_image_dims_cached(filepath, version)
+    except _RemoteDimsUnread:
+        return None, None
+
+
+class _RemoteDimsUnread(Exception):
+    """A remote header could not be read, perhaps only the network: raised so
+    that it is asked again next time, not remembered as an image without a size."""
 
 
 _raw_image_dims.cache_clear = lambda: _raw_image_dims_cached.cache_clear()
@@ -861,7 +878,7 @@ def _raw_image_dims_cached(filepath, _version):
             from .remote_tiles import georef
             return georef(filepath)[2]
         except Exception:
-            return None, None
+            raise _RemoteDimsUnread(filepath) from None
     if ext in ('.tif', '.tiff', '.cogref'):
         try:
             with tifffile.TiffFile(_tiff_open_target(filepath)) as tif:
@@ -878,6 +895,8 @@ def _raw_image_dims_cached(filepath, _version):
                     return int(pshape[0]), int(pshape[1])
         except Exception:
             pass
+    if ext == '.cogref':
+        raise _RemoteDimsUnread(filepath)
     try:
         import cv2
         img = cv2.imread(filepath)

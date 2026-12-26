@@ -389,6 +389,38 @@ class MainWindow(QMainWindow):
             "Label size (fixed on screen or growing with zoom), colours, outline width")
         self.polygonAppearanceAct.triggered.connect(self.open_polygon_appearance)
         config_menu.addAction(self.polygonAppearanceAct)
+        # the Polygon Manager's list: every polygon, or only those in view
+        from .polygon_manager import list_in_view_only_setting
+        self.listInViewOnlyAct = QAction("Polygon Manager: List Only the Polygons in View", self)
+        self.listInViewOnlyAct.setCheckable(True)
+        self.listInViewOnlyAct.setChecked(list_in_view_only_setting())
+        self.listInViewOnlyAct.setStatusTip(
+            "The Polygon Manager lists only the polygons drawn in the part of a viewer on screen, "
+            "following pan and zoom")
+        self.listInViewOnlyAct.toggled.connect(self.set_list_in_view_only)
+        config_menu.addAction(self.listInViewOnlyAct)
+        config_menu.aboutToShow.connect(self._sync_configuration_menu)
+
+    def _sync_configuration_menu(self):
+        """The tick follows the box in the Polygon Manager (it may have changed there)."""
+        from .polygon_manager import list_in_view_only_setting
+        act = self.listInViewOnlyAct
+        act.blockSignals(True)
+        act.setChecked(list_in_view_only_setting())
+        act.blockSignals(False)
+
+    def set_list_in_view_only(self, on):
+        """Configuration > Polygon Manager: List Only the Polygons in View, for
+        every open project."""
+        from .polygon_manager import set_list_in_view_only_setting
+        set_list_in_view_only_setting(on)
+        for index in range(self.tab_widget.count()):
+            pm = getattr(self.tab_widget.widget(index), "polygon_manager", None)
+            if pm is not None and hasattr(pm, "set_list_in_view_only"):
+                try:
+                    pm.set_list_in_view_only(on)
+                except RuntimeError:            # a window deleted meanwhile
+                    pass
 
     def open_polygon_appearance(self):
         from .image_viewer import open_polygon_appearance
@@ -750,8 +782,11 @@ class MainWindow(QMainWindow):
                     logging.info(f"CSV export cancelled or started in background for project '{current_tab.project_name}'.")
                     return
                 # Foreground export completed successfully
+                left_out = int(getattr(current_tab, "_csv_filter_left_out", 0) or 0)
+                note = (f"\n\n{left_out} polygon(s) left out by the Polygon Manager's filter "
+                        f"(Clear Filters there to export them too)." if left_out else "")
                 QMessageBox.information(self, "Save Successful",
-                                        f"CSV saved for project '{current_tab.project_name}'.\n\n{saved_path}")
+                                        f"CSV saved for project '{current_tab.project_name}'.\n\n{saved_path}{note}")
                 logging.info(f"CSV saved for project '{current_tab.project_name}' at: {saved_path}")
             except Exception as e:
                 QMessageBox.critical(self, "Save Error",

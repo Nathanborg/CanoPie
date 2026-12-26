@@ -55,6 +55,10 @@ FEATURE_MAP = {
         "Export Manager under Modules; viewer and Polygon Manager menus share their entries (Edit vertices / "
         "properties, Find canopy, Lock, Polygon Stats, Polygon Info); Polygon Stats = process_polygon rows for "
         "the selected polygons (several, viewer or manager, either path spelling); old counts = Polygon Info"),
+    "test_import_from_project_ortho": (
+        "Import Polygons from Project on orthomosaics",
+        "same raster = same pixels under either project's crop, another orthomosaic = same ground, what "
+        "can't be placed is reported, photo projects keep the EXIF pipeline"),
     "test_bulk_polygons": (
         "Bulk copies: replicate, copy to next/all roots, shapefile import (polygon_bulk)",
         "crowns are copied by hard link (same fraction of the frame = same file) or, when memory is ahead of "
@@ -73,7 +77,11 @@ FEATURE_MAP = {
         "until changed, cached on disk across sessions; 5000 polygons re-filter < 1 s; Apply no longer rewrites "
         "properties or saves; selecting while zoomed out works (lists, canvas click, Ctrl+drag) and survives "
         "zooming; a deleted crown never stays in the zoomed-out tiles; edits stamp last_modified; after Apply the "
-        "Polygon Manager and ML lists show only the kept polygons, Clear Filters shows all"),
+        "Polygon Manager and ML lists show only the kept polygons, Clear Filters shows all; the annotator, CSV "
+        "export and the ML manager's training and exports leave out what the filter left out; the Polygon "
+        "Manager marks the rows of the polygons in view without moving the list, and with List only the "
+        "polygons in view (or the Configuration menu) lists only those, following pan and zoom, its actions "
+        "taking only the rows listed"),
     "test_polygon_appearance_and_lists": (
         "Polygon & label appearance; lists follow viewer clicks; non-blocking ML manager",
         "labels keep their on-screen size at any zoom (also on a COG preview); style reaches pens, label space and "
@@ -96,6 +104,13 @@ FEATURE_MAP = {
     "test_canopy_auto": (
         "Auto Canopy engine (offline; not in the app)",
         "closed-canopy crown F1, no overlaps, region, cancel, size model, learning"),
+    "test_crown_outliner": (
+        "Outline crowns with Claude (Modules menu)",
+        "pictures and instructions sent, clicks -> Smart Canopy outlines on the right ground (16-bit, .ax), "
+        "seams and crowns outlined already, API and Claude Code errors, saved answers, the window"),
+    "test_crown_redraw": (
+        "Find canopy: the registered crowns drawn again by Claude",
+        "outline and status per date, gone trees not saved, price asked first, no answer = registered outline kept"),
     "test_smart_canopy": (
         "Smart Canopy brush (paint a crown, Enter saves)",
         "crown selection IoU, erase, stop at neighbours, 16-bit/1-band input, viewer session keys"),
@@ -175,7 +190,8 @@ FEATURE_MAP = {
         "batched list rebuild + range selection; clean paths use the bulk-delete context"),
     "test_project_polygons_external": (
         "project.json does not duplicate polygons",
-        "polygons/ dir is the single source of truth: 360x faster saves, no resurrected deletes"),
+        "polygons/ dir is the single source of truth: 360x faster saves, no resurrected deletes; an overview "
+        "written before the ring-size cap has its collapsed crowns re-read and is rewritten"),
     "test_shapefile_import_worker": (
         "Shapefile import, end to end",
         "the worker actually runs; bbox pre-filter is CRS-correct and fails open; skips are counted"),
@@ -197,6 +213,11 @@ FEATURE_MAP = {
     "test_fix_zoom_root_navigation": (
         "Fix Zoom anchor across root navigation",
         "the pinned view center reads back exactly what centerOn set (sub-pixel), so N root changes with no panning never move it"),
+    "test_root_slider": (
+        "The root slider and the grid end on the same root",
+        "a slider move made while a root loads is carried out (the last one wins, the root in flight is not drawn); a move waiting its "
+        "quarter-second survives a load that begins and is dropped only when the slider no longer shows it; keys during a load leave "
+        "the slider alone; one release is one load, none on the root shown"),
     "test_classification_render_eligibility_fast_path": (
         "Classification render: eligible-rows fast path",
         "all-valid tiles skip the boolean-index copy and scatter; partly-invalid tiles still exclude NoData rows; offsets correct"),
@@ -208,7 +229,9 @@ FEATURE_MAP = {
         "one write per dirty polygon per save (no second flush write), one canonical format with properties, no pure-Python JSON encoding"),
     "test_navigation_speed_contracts": (
         "Navigation never reads or draws more than the screen shows",
-        "strided reads == sliced full reads (memmap, tiles, strips); no sharp tile below 1.1 device px per preview px; no LOD swap for sub-2-px gains; exact numpy<->QPolygonF"),
+        "strided reads == sliced full reads (memmap, tiles, strips); no sharp tile below 1.1 device px per preview px; no LOD swap for sub-2-px gains; exact numpy<->QPolygonF; "
+        "the root slider's preview reads three bands of a window (never the whole file, never a remote image on the GUI thread); "
+        "a crowded image is drawn a slice per event-loop turn and shown whole, also when interrupted; zoomed-out tiles keep small crowns whole"),
     "test_lazy_point_nodata": (
         "Points on NoData give empty rows on both read paths",
         "large files (lazy windowed read) no longer export a point on NoData with the fill value as its mean -- the row is kept, empty; eager and lazy CSVs agree"),
@@ -271,8 +294,11 @@ FEATURE_MAP = {
         "no mouse grabber), a background drag still pans, and an unlocked polygon drags on the next click"),
     "test_polygon_zoom": (
         "Polygon manager: click and Zoom to polygon",
-        "a list click pans only, Zoom to polygon fits a real polygon with a native-resolution cap; the zoom rect is "
-        "where the polygon is drawn -- also on a decimated COG / mosaic preview with an .ax (it drifted ~7x off)"),
+        "a list click pans only, Zoom to polygon fits a real polygon with a native-resolution cap; a polygon "
+        "the cap would leave small (a crown 5-16 px across on 1 m imagery, a crown on a 1/64 mosaic preview) "
+        "is magnified until it takes about half the view, never to fewer than 24 real pixels across; the zoom "
+        "rect is where the polygon is drawn -- also on a decimated COG / mosaic preview with an .ax (it "
+        "drifted ~7x off)"),
     "test_exiftool_prompt": (
         "No exiftool: asked for only when it is needed",
         "a polygon save or a background export never opens 'Locate exiftool.exe' (it blocked a save); an explicit "
@@ -282,6 +308,12 @@ FEATURE_MAP = {
         "examples/make_example_project.py writes the roots, images, crowns and training classes docs/tutorial.md "
         "lists; the crowns are found at the documented offsets, also with the Find canopy dialog's defaults, "
         "except tree_3 on the last date (bare: a low score, moved by hand), when its NDVI drops"),
+    "test_canopy_browser_loading": (
+        "Canopy browser on slow or unreachable images",
+        "the page opens at once with its outlines while the pictures are read in threads; leaving a page drops "
+        "its reads; a large remote window comes from an overview first; a lost connection costs one wait, not one "
+        "per tile, is shown in each tile and Retry reads the pictures once the network is back; a failed map tile "
+        "is an error, never kept as empty pixels; a service that was unreachable gets its georeference later"),
     "test_canopy_finder": (
         "Find canopy in other images (GeoTIFF)",
         "a crown goes through world coordinates (any CRS / resolution) and the .ax crop into other GeoTIFFs and the "
@@ -308,7 +340,21 @@ FEATURE_MAP = {
         "over the same ground at each image's own resolution (GeoTIFF or JPEG) + one metadata CSV, into the project's canopy_exports by default, rejected "
         "images left out (a re-export drops their earlier files), with each image's crown polygon as JSON (its own "
         "frame + the crop's pixels); crowns selected together in the polygon manager, from different roots, are "
-        "each searched from their own image"),
+        "each searched from their own image; only the nearest crowns place a crown (not every crown of the "
+        "project), and none is read before the search starts; a saved crown stays selected in its viewer; the "
+        "window fits a laptop screen, its settings folded, and does not grow when they are unfolded; an image "
+        "without the source's bands is read (and shown in the browser) with its own, and no picture is built "
+        "over a short buffer; the finder's threads are not destroyed with its window and its worker processes end with the "
+        "application; after the search and "
+        "after Save all every viewer is on the crown with the crown selected, also on a root visited later; a "
+        "browser tile is drawn with the limits the grid draws its image with (within a grey level of the "
+        "viewer; off screen, the file's own stretch over the image, not the window) and pixel by pixel when "
+        "magnified; saving from the browser opens no window, keeps its size and the tiles' zoom, and no "
+        "caption sets its width; a crown picked in the polygon list is zoomed onto and selected in the grid, "
+        "on the root shown when the crown is there (the grid changes root only when no viewer holds it); a "
+        "polygon clicked in a viewer takes the finder's list to its row without moving the viewers; a browser "
+        "tile's outline is shrunk and grown with the viewer's own step and geometry, drawn again, and a "
+        "change taken back, and the grid follows -- the dashed outline before the save, the polygon after"),
     "test_polygon_sync_scaling": (
         "A synced polygon keeps its place on every image of the root",
         "drawn with sync on, the copies sit at the same fraction of each frame (as copy-to-root) and are stamped "
@@ -427,6 +473,20 @@ FEATURE_MAP = {
     "test_polygon_path_key_shadowing": (
         "Two spellings of one image path must not hide each other",
         "polygon lookups union the exact and normalised indices, so one drawn polygon cannot hide every imported one; saving finds polygons keyed under normpath; untouched pyramid records are not paged in"),
+    "test_export_crash_log": (
+        "A CSV export's crash log is on only while it runs",
+        "the foreground and background CSV exports turn faulthandler on for the crashing thread only and off "
+        "again before its file closes; left alone when something else turned it on; two exports share one; "
+        "the background export's working folder is removed"),
+    "test_reader_close_during_read": (
+        "A reader closed during a read spares that read",
+        "the reader cache evicting a reader, clearing them all, or a close called directly while another thread "
+        "reads from it waits for the read to end (no 'cannot schedule new futures after shutdown') and then lets the "
+        "pool and the file go; a reader closed just before its read (local, memory-mapped, remote) opens again"),
+    "test_remote_hover_inspect": (
+        "Hover Inspect on a remote image streams nothing",
+        "a mouse move over a .cogref asks for a hover readout, which never downloads the full-resolution tile under the cursor "
+        "(the preview's value, marked ~, unless that tile is already in memory); an Inspect click still fetches the exact value"),
 }
 
 

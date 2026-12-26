@@ -38,6 +38,7 @@ exact geometry can accidentally get a decimated answer.
 import copy
 import json
 import logging
+import math
 import os
 import threading
 from collections import OrderedDict
@@ -61,6 +62,31 @@ MIN_POINTS_FOR_LOD = 64
 #: Never decimate a ring below this -- fewer points stops being a polygon.
 MIN_RING_POINTS = 4
 
+#: A ring is never simplified on a grid coarser than its own longest side /
+#: SHAPE_CELLS. A level's tolerance is in RASTER pixels, and on a coarse raster
+#: a whole crown is smaller than it: on 3.4 m hyperspectral scenes (crowns
+#: 3-10 px across) the 16 px overview level left 4,280 of 5,724 crowns as their
+#: first four vertices -- slivers and triangles on the first view.
+SHAPE_CELLS = 16
+
+#: The same cap for the zoomed-out tiles (image_viewer.PolygonTileItem), whose
+#: tolerance is already under one device pixel: a crown smaller than that
+#: tolerance is a few pixels on screen, and a rough ring of its own vertices
+#: (about 8) is all it needs. SHAPE_CELLS there would keep ~60 vertices per
+#: crown at every zoom -- 1.9 M per frame for 30,000 crowns.
+TILE_SHAPE_CELLS = 3
+
+#: `display_level` of a ring stored whole (only rounded to COORD_DECIMALS):
+#: 2**-7 px, under the rounding. The viewer never needs to read its file to
+#: draw it.
+FULL_LEVEL = -7
+
+#: _overview.json format. 2: each entry may carry 'l', the level ITS ring is
+#: good for (the ring-size cap above makes it finer than the file's level).
+#: Version 1 files are still read; their collapsed rings are re-read from the
+#: sidecars (entry_is_degenerate).
+OVERVIEW_VERSION = 2
+
 #: Coordinates are rounded to this many decimals when stored. On a 0.07 m/px
 #: raster, 2 decimals is sub-millimetre -- far below anything the geometry
 #: means -- while `25369.88464643981` (the current full repr) costs 3x the
@@ -68,7 +94,16 @@ MIN_RING_POINTS = 4
 COORD_DECIMALS = 2
 
 
-def decimate(points, tol):
+def effective_tolerance(points, tol, cells=SHAPE_CELLS):
+    """`tol`, capped at the ring's longest side / `cells` (see SHAPE_CELLS)."""
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[0] < 2:
+        return float(tol)
+    side = float((pts.max(axis=0) - pts.min(axis=0)).max())
+    return min(float(tol), side / float(cells))
+
+
+def decimate(points, tol, cells=SHAPE_CELLS):
     """Drop vertices that land within `tol` of the previous kept vertex.
 
     Grid-quantisation rather than Douglas-Peucker: fully vectorised, O(n), and
@@ -76,10 +111,16 @@ def decimate(points, tol):
     pixel cannot be seen). Douglas-Peucker gives slightly better shapes for the
     same vertex count but is far slower, and this runs over a million vertices.
 
+    `tol` is capped by the ring's own size (effective_tolerance), so a ring
+    smaller than the tolerance keeps its shape instead of collapsing.
+
     Always keeps the first and last vertex so the ring stays closed.
     """
     pts = np.asarray(points, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[0] < 8 or tol <= 0:
+        return pts
+    tol = effective_tolerance(pts, tol, cells)
+    if tol <= 0:
         return pts
     q = np.floor(pts / float(tol))
     keep = np.empty(len(q), dtype=bool)
@@ -87,7 +128,93 @@ def decimate(points, tol):
     keep[1:] = (q[1:] != q[:-1]).any(axis=1)
     keep[-1] = True
     out = pts[keep]
-    return out if len(out) >= MIN_RING_POINTS else pts[:MIN_RING_POINTS]
+    # (never the first MIN_RING_POINTS vertices: consecutive vertices are a
+    # sliver of the outline, not a simplified ring)
+    return out if len(out) >= MIN_RING_POINTS else pts
+
+
+def decimate_many(rings, tol, cells=SHAPE_CELLS):
+    """decimate() over many rings in ONE numpy pass: a list of (N, 2) arrays
+    in, the list of their decimated arrays out (the same result ring by ring).
+
+    For the zoomed-out tiles (image_viewer.PolygonTileItem), which simplify
+    every crown of a tile the first time a zoom level is painted: one call per
+    crown was ~25 us each, on the GUI thread -- 0.14 s for the 5,600 crowns of
+    four viewers, at each new zoom level."""
+    out = [np.asarray(r, dtype=np.float64) for r in rings]
+    if not out or tol <= 0:
+        return out
+    lens = np.fromiter((r.shape[0] if r.ndim == 2 else 0 for r in out),
+                       dtype=np.int64, count=len(out))
+    idx = np.flatnonzero(lens >= 8)
+    if not len(idx):
+        return out
+    n = lens[idx]
+    cat = np.concatenate([out[i] for i in idx])
+    starts = np.zeros(len(n), dtype=np.int64)
+    starts[1:] = np.cumsum(n)[:-1]
+    ends = starts + n - 1
+    side = (np.maximum.reduceat(cat, starts, axis=0)
+            - np.minimum.reduceat(cat, starts, axis=0)).max(axis=1)
+    eff = np.minimum(float(tol), side / float(cells))
+    flat = eff <= 0                         # a ring with no extent: kept whole
+    q = np.floor(cat / np.repeat(np.where(flat, 1.0, eff), n)[:, None])
+    keep = np.empty(len(cat), dtype=bool)
+    keep[0] = True
+    keep[1:] = (q[1:] != q[:-1]).any(axis=1)
+    keep[starts] = True
+    keep[ends] = True
+    kept = np.add.reduceat(keep.astype(np.int64), starts)
+    whole = flat | (kept < MIN_RING_POINTS)
+    if whole.any():
+        keep |= np.repeat(whole, n)
+        kept = np.where(whole, n, kept)
+    parts = np.split(cat[keep], np.cumsum(kept)[:-1])
+    for i, part in zip(idx, parts):
+        out[i] = part
+    return out
+
+
+def overview_ring(points, kind="polygon", level=None):
+    """(ring, level): what `_overview.json` stores and the viewers draw first,
+    and the pyramid level that ring is good for (its real tolerance is at most
+    2**level raster px).
+
+    A ring under MIN_POINTS_FOR_LOD vertices, and a point, is kept whole
+    (FULL_LEVEL); a larger one is decimated at `level` (OVERVIEW_LEVEL), on a
+    grid no coarser than its own size allows."""
+    level = OVERVIEW_LEVEL if level is None else int(level)
+    if points is None or not len(points):
+        return [], FULL_LEVEL
+    a = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if str(kind or "polygon").lower() == "point" or len(a) < MIN_POINTS_FOR_LOD:
+        return np.round(a, COORD_DECIMALS).tolist(), FULL_LEVEL
+    tol = 2.0 ** level
+    eff = effective_tolerance(a, tol)
+    red = decimate(a, tol)
+    if len(red) >= len(a):
+        lvl = FULL_LEVEL
+    elif 0 < eff < tol:
+        # the level whose tolerance COVERS the one used (never a finer one:
+        # the zoom refine reads this as the ring's worst error)
+        lvl = max(FULL_LEVEL, min(level, int(math.ceil(math.log2(eff) - 1e-9))))
+    else:
+        lvl = level
+    return np.round(red, COORD_DECIMALS).tolist(), lvl
+
+
+def entry_is_degenerate(entry, version):
+    """An overview entry written before the ring-size cap whose ring collapsed
+    (a polygon of 8+ vertices left with fewer than 8: the triangles). Its
+    sidecar is read instead."""
+    if version is not None and int(version) >= 2:
+        return False
+    if str(entry.get('t') or 'polygon').lower() == 'point':
+        return False
+    try:
+        return int(entry.get('np') or 0) >= 8 and 0 < len(entry.get('p') or []) < 8
+    except (TypeError, ValueError):
+        return False
 
 
 def build_pyramid(points, max_level=MAX_LEVEL):
@@ -301,20 +428,25 @@ def write_overview(polygons_dir, records, level=OVERVIEW_LEVEL):
     for group, filepath, data in records:
         if not isinstance(data, dict):
             continue
-        pts = data.get('points') or []
-        lod = data.get('lod') or {}
-        coarse = lod.get(str(level))
-        if coarse is None:
-            # Fall back to the coarsest level we do have, else decimate now.
+        pts = data.get('points')
+        pts = [] if pts is None else pts
+        kept = dict.get(data, '_overview')
+        if kept is not None:
+            # a record still lazy: its ring as it was read, with its own level
+            coarse, lvl = kept
+        elif len(pts) and pts[0] is not None:
+            # from the exact points -- cheap, and a stored `lod` pyramid (older
+            # sidecars) may predate the ring-size cap
+            coarse, lvl = overview_ring(pts, data.get('type', 'polygon'), level)
+        else:
+            coarse, lvl = None, level
+            lod = data.get('lod') or {}
             if lod:
                 try:
-                    best = max(int(k) for k in lod)
-                    coarse = lod[str(best)]
+                    best = str(level) if str(level) in lod else str(max(int(k) for k in lod))
+                    coarse, lvl = lod[best], int(best)
                 except ValueError:
                     coarse = None
-            if coarse is None and pts:
-                coarse = np.round(decimate(pts, 2.0 ** level),
-                                  COORD_DECIMALS).tolist()
         entry = {
             'g': group,
             'f': filepath,
@@ -326,6 +458,8 @@ def write_overview(polygons_dir, records, level=OVERVIEW_LEVEL):
             'p': coarse or [],
             'np': len(pts),
         }
+        if lvl is not None and int(lvl) != int(level):
+            entry['l'] = int(lvl)
         pin = dict.get(data, '_pin') or getattr(data, 'pinned', None)
         if pin:
             entry['pin'] = list(pin)
@@ -340,7 +474,7 @@ def write_overview(polygons_dir, records, level=OVERVIEW_LEVEL):
     parts = []
     for i in range(0, len(entries), 200):
         parts.append(json.dumps(entries[i:i + 200], separators=(',', ':'))[1:-1])
-    text = ('{"version":1,"level":%d,"entries":[' % int(level)
+    text = ('{"version":%d,"level":%d,"entries":[' % (OVERVIEW_VERSION, int(level))
             + ",".join(p for p in parts if p) + ']}')
     with open(tmp, 'w', encoding='utf-8') as f:
         f.write(text)
@@ -351,20 +485,23 @@ def write_overview(polygons_dir, records, level=OVERVIEW_LEVEL):
     return len(entries)
 
 
-def read_overview(polygons_dir):
-    """Return ``(level, entries)`` or ``(None, None)`` when absent/unusable."""
+def read_overview(polygons_dir, with_version=False):
+    """Return ``(level, entries)`` or ``(None, None)`` when absent/unusable;
+    with_version=True: ``(level, entries, version)``."""
     path = overview_path(polygons_dir)
+    none = (None, None, None) if with_version else (None, None)
     if not os.path.exists(path):
-        return None, None
+        return none
     try:
         with open(path, 'r', encoding='utf-8') as f:
             blob = json.load(f)
-        if not isinstance(blob, dict) or blob.get('version') != 1:
-            return None, None
-        return blob.get('level', OVERVIEW_LEVEL), blob.get('entries') or []
+        if not isinstance(blob, dict) or blob.get('version') not in (1, OVERVIEW_VERSION):
+            return none
+        level, entries = blob.get('level', OVERVIEW_LEVEL), blob.get('entries') or []
+        return (level, entries, blob.get('version')) if with_version else (level, entries)
     except Exception as e:
         logging.warning("[polygon_lod] unreadable overview %s: %s", path, e)
-        return None, None
+        return none
 
 
 # ---------------------------------------------------------------------------

@@ -34,6 +34,7 @@ This module deliberately has no Qt dependency so it can be exercised headlessly
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
@@ -830,6 +831,12 @@ class TiledRasterReader:
         self._series = self._tf.series[0]
         self._local = threading.local()
         self._lock = threading.Lock()
+        # reads under way, and a close waiting for them (see close)
+        self._idle = threading.Condition(self._lock)
+        self._inflight = 0
+        self._close_pending = False
+        self._closing = False
+        self._closed = False
         self._tpool = None
         # Thread-local handles are unreachable from close(), so keep a registry.
         self._handles = []
@@ -848,7 +855,11 @@ class TiledRasterReader:
             _ = lv["page"].decode
 
         self._memmap = None
-        if profile.strategy == STRATEGY_MEMMAP and self._remote is None:
+        self._open_memmap()
+
+    def _open_memmap(self):
+        self._memmap = None
+        if self.profile.strategy == STRATEGY_MEMMAP and self._remote is None:
             try:
                 self._memmap = tifffile.memmap(self.path)
             except Exception as exc:
@@ -1501,31 +1512,89 @@ class TiledRasterReader:
             win = self.read_window(x0, y0, x1, y1, bands=[b], level=level)
             yield b, win[:, :, 0]
 
+    # -- in use / closed ---------------------------------------------------
+    # The reader cache closes the reader it evicts (open_reader, past
+    # _MAX_READERS files) and clear_reader_cache closes them all -- while
+    # another thread may be reading from one: a Canopy browser tile, a
+    # viewer, an export. The close shut the thread pool under a read under
+    # way, "cannot schedule new futures after shutdown" (a browser tile of a
+    # remote COG, 2026-12-22), or the file handle under it. Now a close asked
+    # for during a read waits for the last read to end (_leave does it), and
+    # a reader closed between being handed out and being read from opens
+    # again what it needs (_enter).
+
+    def _enter(self):
+        with self._idle:
+            while self._closing:
+                self._idle.wait()
+            self._inflight += 1
+            if self._closed:
+                self._closed = False
+                if self._memmap is None:
+                    self._open_memmap()
+
+    def _leave(self):
+        with self._idle:
+            self._inflight -= 1
+            now = self._inflight == 0 and self._close_pending
+            if now:
+                self._close_pending = False
+                self._closing = True
+        if now:
+            self._close_now()
+
     def close(self):
-        pool, self._tpool = self._tpool, None
-        if pool is not None:
-            try:
-                pool.shutdown(wait=True)
-            except Exception:
-                pass
-        with self._lock:
-            handles, self._handles = self._handles, []
-        for fh in handles:
-            try:
-                fh.close()
-            except Exception:
-                pass
+        """Let go of the thread pool, the file handles and the memory map, at
+        once -- or, while a read is under way, when the last one ends. A read
+        after it opens what it needs again."""
+        idle = getattr(self, "_idle", None)
+        if idle is None:                 # (built only partly: __init__ raised)
+            return
+        with idle:
+            if self._closing or self._closed:
+                return
+            if self._inflight:
+                self._close_pending = True
+                return
+            self._closing = True
+        self._close_now()
+
+    def _close_now(self):
         try:
-            self._tf.close()
-        except Exception:
-            pass
-        if self._remote is not None:
-            self._remote.close()       # this handle only; the shared source stays
-        with self._raw_lock:
-            self._raw.clear()
-            self._raw_bytes = 0
-        self._memmap = None
-        _TILE_CACHE.drop_path(self.path)
+            pool, self._tpool = self._tpool, None
+            if pool is not None:
+                try:
+                    pool.shutdown(wait=True)
+                except Exception:
+                    pass
+            with self._lock:
+                handles, self._handles = self._handles, []
+            # (each thread's own handle is in that list: closed, it is opened
+            # again by _handle on the next read)
+            for fh in handles:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+            try:
+                self._tf.close()
+            except Exception:
+                pass
+            if self._remote is not None:
+                # this handle only (the shared source and its cache stay): a
+                # fresh one on the same source for a read after the close
+                old, self._remote = self._remote, self._remote.clone()
+                old.close()
+            with self._raw_lock:
+                self._raw.clear()
+                self._raw_bytes = 0
+            self._memmap = None
+            _TILE_CACHE.drop_path(self.path)
+        finally:
+            with self._idle:
+                self._closing = False
+                self._closed = True
+                self._idle.notify_all()
 
     @property
     def is_remote(self):
@@ -1541,6 +1610,26 @@ class TiledRasterReader:
     def __exit__(self, *exc):
         self.close()
         return False
+
+
+def _reading(fn):
+    """A read of a TiledRasterReader: the reader is not closed under it (see
+    TiledRasterReader.close)."""
+    @functools.wraps(fn)
+    def read(self, *args, **kwargs):
+        if getattr(self, "_idle", None) is None:     # (a subclass built without it)
+            return fn(self, *args, **kwargs)
+        self._enter()
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._leave()
+    return read
+
+
+for _name in ("prefetch_rects", "read_window", "read_bands_full"):
+    setattr(TiledRasterReader, _name, _reading(getattr(TiledRasterReader, _name)))
+del _name
 
 
 # --------------------------------------------------------------------------

@@ -904,7 +904,9 @@ def _usage_stats(usage, stats):
                                    + stats["cache_read_input_tokens"])
 
 
-def _parse_cli_output(stdout, stats=None):
+def read_cli_output(stdout, stats=None):
+    """What ``claude -p --output-format json`` printed, as a dict. SystemExit when it is not signed
+    in, RuntimeError for any other error it reports."""
     data = json.loads(stdout)
     if stats is not None and isinstance(data, dict):
         _usage_stats(data.get("usage"), stats)
@@ -916,10 +918,15 @@ def _parse_cli_output(stdout, stats=None):
         msg = str(data.get("result") or "claude -p failed")
         if "authenticate" in msg.lower() or "login" in msg.lower():
             raise SystemExit(
-                "Claude Code is not signed in (%s).\nRun this once in a terminal, finish the "
-                "sign-in in the browser, then try again:\n  & \"%s\" auth login"
-                % (msg[:120], _CLI_PATH_HINT[0]))
+                "Claude Code is not signed in (%s).\nOpen Modules > Claude connection and press "
+                "Sign in, then try again. Or run this once in a terminal:\n  & \"%s\" auth login"
+                % (msg[:200], _CLI_PATH_HINT[0]))
         raise RuntimeError(msg[:300])
+    return data
+
+
+def _parse_cli_output(stdout, stats=None):
+    data = read_cli_output(stdout, stats)
     so = data.get("structured_output")
     if isinstance(so, dict):
         return so

@@ -4,7 +4,354 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 
 ## Unreleased
 
+### Added
+- **Find canopy: Use outline crowns to correct canopy registration** (a tick above *Find*, off each
+  time the window opens). When the search ends, Claude sees your outline on the source image and a
+  close-up of the same place on each date, draws the crown as it is on that date and says whether the
+  tree is alive, leafless, dead or gone, with its leaf cover in %. That outline is saved instead of the registered one; a gone
+  tree is not saved. Without a usable answer the registered outline stays. The price is asked before
+  the search; the button beside the tick sets up the key or login. The status is kept with the polygon and in `<project>/crown_redraw.csv`. Each tree is asked in order of date with the earlier answers, so a fallen
+  tree stays gone, and answers that contradict earlier ones are marked *check*. Raw drone
+  frames are left as registered. On 15 hand-drawn crowns the mean IoU was 0.77 without it, 0.91 with
+  Sonnet and 0.78 with Haiku, both at low effort (one run each).
+- **Claude connection** (Modules menu, and a button in each window that asks Claude): choose an API key
+  or your Claude login in one place, sign in without typing commands, and *Test* whether it works.
+- **The API key is saved as soon as it is given** (*Remember on this computer* ticked), in *Outline
+  crowns with Claude* and *Annotate crowns with Claude*. It was saved only when a run started: pasted,
+  ticked and closed, it was lost. The window now says whether the key is saved.
+- **Outline crowns with Claude** (Modules menu): Claude finds the trees in an area and Smart Canopy
+  draws their edges. The area is what is on screen, the inside of a polygon or the whole image. The
+  window gives the number of pictures, the time and the price, shows what will be sent, and asks
+  before anything leaves the computer. You choose the model (Opus, Sonnet, Haiku), who draws the
+  edges (Smart Canopy from Claude's clicks, or Claude itself), the effort, and your Claude login or
+  an API key, as in *Annotate crowns with Claude*. Some of your own crowns are shown as an example,
+  palms and trees outlined already are left out, and the new crowns come in as ordinary polygons, in
+  one undo step. With *Leave out trees that are outlined already* unticked, it tells how many of your
+  own crowns it found and how well they overlap. On 129 hand-drawn crowns of closed tropical forest,
+  Opus at a high effort found 79 % (mean IoU 0.68). The instructions name bare branches as well as
+  foliage: in a dry-season image 10 of 11 leafless crowns were then found instead of 8 (one run each).
+  Two leafless neighbours can still be taken for one tree.
+  - **Refine pass** (off by default): Claude looks at every crown again in a close-up of its own and
+    draws its border again, then searches for trees that still have no outline. Of 111 hand-drawn
+    crowns, Sonnet at low effort found 78 with it instead of 54 (mean IoU 0.63 instead of 0.44), and
+    the part of an outline that lies outside its crown fell from 28 to 12 %. A run costs about 5 to 7
+    times as much with it. *Only that, for the crowns made here before* gives those new outlines under
+    the names they have; crowns you corrected by hand are left alone.
+  - **Finer pictures** help too, for less: at 5.3 cm per pixel instead of that test's 8.1, the first
+    pass alone found 69 of the 111 (mean IoU 0.55). *Most crowns are* sets it; the window says so
+    when its numbers make the pictures coarse.
+  - **Price and time** are worked out from real answers for each model and effort, and from the
+    project's own last answers once it has three. At API prices a hectare in pictures of 5.3 cm per
+    pixel costs about $0.10-0.20 with Sonnet at low effort ($0.50-0.90 with the refine pass) and
+    $0.25-0.45 with Opus at its default effort ($1.20-2.20); at high effort 2 to 5 times that.
+- **Polygon Manager: the rows of the polygons in view are marked.** With **Mark the polygons in
+  view** (under the list, on by default and remembered), the rows of the polygons drawn in the
+  part of a viewer on screen, at its pan and zoom, are bold and tinted, and the box gives their
+  number. The list itself does not move, so you can browse it while the viewers stay where they
+  are. The marks follow each pan, zoom, change of image and redraw of the polygons.
+- **Polygon Manager: list only the polygons in view.** Tick **List only the polygons in view**
+  beside *Mark the polygons in view*, or **Configuration → Polygon Manager: List Only the Polygons
+  in View** in the main window, and the list holds only the polygons drawn in the part of a viewer
+  on screen; it follows each pan and zoom (zoom out to list every polygon of the images shown), and
+  the box gives how many of the list are shown. The rows of a root are still all selected when you
+  move to it, but the right-click actions (delete, edit, copy, move…) take only the rows listed. A
+  polygon clicked in a viewer is listed at once. Off by default; the choice is remembered and
+  shared by every open project.
+- **Canopy browser: an outline is edited with the viewer's tools.** A tile could move an outline
+  and drag its vertices. It now also has, under the names and keys a viewer gives them: **−** / **+**
+  (buttons and keys: shrink / grow one step, the viewer's own step and geometry), **✎** *Edit this
+  polygon* (draw the outline again: click to place vertices or drag to trace, double-click or Enter
+  ends, Backspace takes the last vertex back, Esc keeps the old outline; Shift + click starts it
+  too), **Ctrl+Z** (the last change back, up to 30) and a right-click menu listing them with
+  *Zoom to polygon*, *Edit vertices*, *Show in grid* and *Save*. The keys go to the tile under the
+  pointer. The grid follows every change: a saved crown is rewritten and redrawn in its viewer, and
+  the dashed outline of a crown not saved yet now takes the new shape too (it stayed where the
+  search had put it). An outline of hundreds of vertices gets a handle every few of them.
+- **Find canopy: which crowns are still missing, and on which images.** After **Save all**, the
+  crowns of the search that are not saved on every image they fall in are listed in one window,
+  *Crowns on the images*: a row per crown, a column per image, each cell saying *✓* (saved),
+  *found · not saved*, *rejected*, *not found*, *not searched* or *–* (the crown is not in that
+  image); the status line gives the count, and when nothing is missing no window opens. The same
+  check, for every crown of the list whenever it was matched, is under **Missing crowns…** in the
+  Find canopy window and **Missing…** in the Canopy browser. The window filters to the crowns
+  missing somewhere, saved everywhere or all, finds a crown by name, copies the table, and
+  **Tick these crowns** ticks the listed crowns in the *Polygons* list so the next **Find** searches
+  them alone; a double-click shows the crown (on that image when it is saved there). A crown
+  counts as in a georeferenced image when a quarter of it lies on the image's data, as the search
+  has it -- not merely inside the raster's frame: on a project of 2,004 crowns and four
+  hyperspectral scenes, going by the frame listed 2,292 crown-image pairs as not searched, the
+  data 28. Elevation rasters and, for a located crown, images without a location are left out.
+  The check reads no polygon file and runs off the UI thread (1.7 s for that project).
+- **Find canopy: the crowns already found are marked, in the list and in the viewers.** Whether a
+  crown had already been matched could only be seen by opening each image. With **Mark the crowns
+  already found** (in the *Polygons* section, on by default and remembered), every crown of the
+  list carries a dot: full green when it is saved on every image of the project it falls in, half
+  amber when it is saved on some and missing on others, a grey ring when it is on none; its
+  tooltip names the images it is missing on. The viewers draw a crown found everywhere with a
+  green outline and one found on some images with an amber one, in every viewer that shows it;
+  the others keep their usual colour, and so does everything once the window is closed. The marks
+  follow each save, rejection and search, a viewer drawn again (another root) is marked again,
+  and a colour given by the Polygon Manager's *Filter & Color* rules is kept. The **Missing
+  crowns…** button shows how many crowns are missing somewhere, and now looks at every image of
+  the project whatever the search is set to (after **Save all** the check stays with the images
+  searched). On the 2,004-crown project the marks are up 1.3 s after the window opens (0.06 s of
+  it on the UI thread).
+- **Find canopy: a polygon clicked in a viewer takes the *Polygons* list to its row**, as in the
+  Polygon Manager: the row is selected, scrolled to and becomes the highlighted crown (the one the
+  image list is for); the viewers are not moved. While a search runs the row is only shown.
+
 ### Fixed
+- **CanoPie no longer risks crashing after a CSV export.** The export turned on Python's crash
+  log (faulthandler) and left it on for the rest of the session, set to write out every thread.
+  Windows raises harmless notices on its own threads, for instance as a window closes, and the
+  crash log took each for a crash. Writing out the main thread from that other thread, while it
+  kept running, could crash the program: it did crash test processes, at their end, after an
+  export or with a window shown. The crash log is now on only while an export runs, for the
+  thread that crashes, and is left alone when something else turned it on. A background export
+  also closed its log while the crash log kept writing to it (into whichever file opened next);
+  that log now goes in the temporary folder, so the export's working folder is removed again.
+  The QC suite's own crash log, and the occasional exit code 139 its notes put down to a native
+  race, came from the same thing.
+- **A Polygon Manager filter now holds across CanoPie.** The polygons a *Filter & Color* left
+  out dropped out of the viewers and of the Polygon Manager's and ML manager's lists, but the
+  annotator still listed them, the Find canopy window still offered them, and CSV export and the
+  ML manager still exported them. Now all of these go by the filter: the annotator's polygon
+  tree and statistics, the Find canopy *Polygons* list (the crown the window is on stays), the
+  main CSV export and its shapefile, and the ML manager's training and CSV exports, pixels
+  included. A polygon counts as kept as it does in the lists: shown, and coloured when some rule
+  gives a colour. A polygon drawn after the filter is kept, and **Clear Filters** brings
+  everything back. The CSV export's message says how many polygons the filter left out.
+- **A tile of the Canopy browser no longer fails when an image's reader is let go during its
+  read.** CanoPie keeps the readers of the last 8 images open and closes the oldest when another
+  image is opened; a change of display bands closes them all. A reader closed while another
+  thread was still reading from it -- a Canopy browser tile, a viewer, an export -- lost its
+  thread pool or its file under that read: on the pearson project a browser tile of the 2024
+  Drive orthomosaic failed with "cannot schedule new futures after shutdown". Now a close asked
+  for during a read waits for the read to end, and a reader closed just before its read opens
+  again what it needs.
+- **Moving the mouse over a remote image no longer streams it at full resolution.** Hover
+  *Inspect* reads the pixel under the pointer on every mouse move. On a remote image (`.cogref`)
+  it downloaded, in the background, the full-resolution tile under the pointer each time the
+  mouse crossed into a new one, whatever the zoom. On the pearson project's Google Drive
+  orthomosaic (512-pixel tiles of four 16-bit bands, about 0.9 MB each), a 4-second sweep across a
+  zoomed-out view pulled 3.7 MB of full-resolution tiles while the view itself showed overview
+  level 4, and those downloads shared the connection with the view's own tiles. A hover readout
+  now never downloads: it is exact when that tile is already in memory (a view at full resolution
+  has read it), otherwise it is the preview's value, its band names marked "~". A click with
+  *Inspect* still fetches the exact value. The log also no longer gets one
+  `[_get_export_image] CACHE HIT` line per mouse move: they filled `app.log` (2 MB every ~40 s)
+  and rotated everything else out of it.
+- **Zoom to polygon zooms on coarse imagery.** *Zoom to Polygon Points* (Polygon Manager), *Zoom to
+  polygon* (a viewer), **Show in grid** and the zoom after a Find canopy search all stopped at
+  200 % of the image's resolution. On 1 m hyperspectral scenes a crown is 5 - 16 pixels across: it
+  came out 9 - 29 pixels on screen, 1 - 6 % of the viewer ("not zooming at all"). A polygon that
+  200 % would leave small is now magnified until it takes about half of the viewer's shorter side,
+  never to fewer than 24 image pixels across. The view also kept 2 % of the *preview's* longer side
+  in sight, which on the 1/64 preview of a 164,598-pixel orthomosaic is 3,665 image pixels: a
+  256-pixel crown was framed at 5 % of the viewer, and is now at about 45 %. Polygons that were
+  already a good part of the view at 200 % are framed as before.
+- **Find canopy no longer stalls on a project with thousands of crowns.** Where the image shift
+  cannot be measured, the crown is placed by the other crowns outlined on both images. Every such
+  crown of the project was handed to that fit (1,600 on a four-scene hyperspectral root), whose
+  leave-one-out cost grows with the square of that number: one crown had not finished after 100 s
+  and the search looked frozen. Only the 40 nearest the crown are used now (`NEIGHBOUR_MAX`): three
+  scenes are searched in 3 s. Pressing **Find** also read the sidecar of every crown of the source
+  and of every image to search before starting (5,200 files, a 3-4 s freeze); the crowns are now
+  only indexed from the overview and the nearest ones are read where they are needed, off the
+  window's thread.
+- **Find canopy no longer takes the program down on an image without the source's bands.** The
+  canopy browser read every image with the SOURCE's bands. A crown searched from a hyperspectral
+  scene shown as bands 54, 34, 18 gave, on the RGB orthomosaic of another root, a tile with no band
+  at all, and Qt read the picture from an empty buffer: an access violation in `QImage::copy`
+  right after the search (*All roots of this project*, twice on 2026-12-19). Each image is now read
+  with its own bands where it lacks the source's (`canopy_finder.target_bands`, the rule the search
+  already followed), and no picture is built from an array without checking its size
+  (`qimage_from_u8`): a tile that cannot be shown says so instead.
+- **Closing CanoPie or a project during a Find canopy search no longer aborts it.** The search,
+  the image check, the overlay and the stitch ran in threads owned by the finder window; closing
+  the application deleted the window and the running thread with it, which Qt answers by aborting
+  the program ("QThread: Destroyed while thread is still running"), leaving the search's worker
+  processes behind. The threads are no longer owned by the window; they are held until they end,
+  and asked to stop and waited for when the application quits. The worker processes of a search
+  now end by themselves when the application that started them is gone (after a crash they stayed,
+  idle, until the computer was restarted).
+- **Find canopy: after a search and after Save all, the crown is selected and zoomed onto in
+  every viewer that shows it** -- the image it was searched from, and every image where it has an
+  outline, also those that already held it and were left as they were (it was selected only where
+  it had just been saved: nowhere after a *Save all* in a project whose crowns are outlined on
+  every image). Several crowns in one run are all selected, and the viewer shows them together.
+  While the finder window stays open, a viewer that comes to an image of the run -- the root was
+  changed -- gets the crown selected there too, and zoomed onto with *Zoom the viewers to the
+  crown* ticked; a redraw of the same image leaves the view alone.
+- **Canopy browser: a tile looks like its image in the grid.** A tile was stretched by the
+  percentiles of its own window and always interpolated: the 30-pixel window of a 1 m
+  hyperspectral scene, drawn at ten times its size, was a green blur that did not look like the
+  scene it was cut from. A tile is now mapped with the limits the grid draws the image with (the
+  viewer's own when the image is on screen, else the same stretch of the image -- its `.ax`, its
+  root's, the project's -- computed over the image, not the window; `display_limits`), NoData is
+  white as in the grid, and a magnified tile shows the image's pixels as they are (smoothed only
+  when reduced). On the gigante scenes a tile and the grid now differ by at most one grey level.
+  Every tile of a page has the same size, whatever the size of its window.
+- **Canopy browser: a tile is drawn with its own image's bands and stretch.** Three things made a
+  tile differ from its image in the main viewers, mostly on hyperspectral scenes. (1) A tile was
+  read with the bands the SOURCE of the search is shown with: a crown searched from the RGB
+  orthomosaic gave, for each 284-band scene, a tile of the scene's bands 1-3 (~390 nm: grey
+  noise), stretched by itself, where the viewers show the scene with the bands and the stretch
+  chosen for it (bands 35, 23, 11 at 2 - 98 %). A tile now takes the bands its own image is shown
+  with (`display_bands`: its viewer's when it is on screen, else those of its stretch, its saved
+  display bands, the first three); the search still matches on the source's bands. (2) An image of
+  a root that is not on screen was stretched by the 2,048 pixels around the crown: on the
+  orthomosaic, dark forest alone, limits 19 - 136 where the viewer -- which takes them from the
+  whole picture -- uses 0 - 254, so the tile was much brighter. Its limits now come from the
+  viewer's own stretch engine over the picture the grid keeps of the image, or over the whole image
+  read from an overview level (a large file with no overview keeps the piece around the crown).
+  (3) A root shown a second time takes its pictures from a cache and its viewers came without
+  their stretch limits, so the tiles of that root fell back on limits of their own; the limits are
+  now kept with the cached picture (a zoom tile of such a viewer also keeps the picture's stretch
+  instead of its window's), and a stretch applied from the stretch dialog records which bands its
+  limits belong to. On the gigante project a tile of a scene is now the viewer's picture level for
+  level, searched from the orthomosaic or from a scene, on screen or not. A tile also follows a
+  stretch or a band choice changed in the main window, when the browser gets the focus back: the
+  picture alone is replaced, the outline, the zoom and an edit under way stay.
+- **Find canopy: a ticked crown is searched with its own outline.** The image list of the window
+  belongs to the HIGHLIGHTED crown, and a click on a row or on a crown in a viewer moves the
+  highlight. With crown A ticked and crown B highlighted, the first ticked crown was searched with
+  the highlighted crown's outline and images: B's outline was saved on every image as "A". A
+  search is now built from the ticked crowns alone, each from the image it is on and with its own
+  outline; the list's ticks apply to the highlighted crown when it is one of them, every other
+  crown chooses its own images. A crown listed as "crown [image]" (it is on another image) is
+  looked up on that image, where it gave "The source polygon was not found".
+- **Find canopy: the image list is made again when it no longer fits.** "Viewers of this root"
+  was listed when the window opened; after a root change, *Find* searched the images of the root
+  left behind. The list is now checked against the root shown and the crown's outline, and made
+  again before the search when they changed. A list that arrived late for a crown the user had
+  left replaced the list on screen; it is now kept for when that crown is asked again.
+- **Find canopy: closing the window ends its work.** Closing it while it searched (or Esc, which
+  only hid it) let the search finish behind: its last steps opened the canopy browser, zoomed the
+  viewers, and laid frames over the mosaic. A closed window now does none of that (what was
+  already saved is written and drawn), Esc closes it, and a retry waiting for a worker is dropped
+  with the crown it was for.
+- **Find canopy: replacing a crown keeps its patches, and its backup.** A replaced crown kept
+  its `properties` only; the Annotator's painted patches and the mask flag were dropped. They are
+  now carried over (patches re-expressed in the new record's basis). Each replaced crown also
+  wrote a zip through the re-projection backup, which keeps five per image: replacing thirty
+  crowns of an orthomosaic left five backups and pushed out the image's own crop / rotate ones.
+  Replaced crowns now go into one zip per image and day
+  (`polygons/.reproject_backup/<date>_<image>.found.zip`), each as it was before its first
+  replacement.
+- **Find canopy: a file that could not be read is asked again.** A read that failed -- a network
+  drive that stalled, a remote orthomosaic that did not answer -- was remembered as an answer, in
+  caches kept on disk: the frame "has no GPS", the GeoTIFF "is a plain TIFF", the flight stretch
+  "cannot be measured". The image was then left out of every search until the file changed (a
+  `.cogref` never does). A failed read is no longer stored, a stored "plain TIFF" is not trusted
+  for a remote file, and a frame calibration that failed on an error is tried again in the next
+  session. An image whose edits (.ax) could not be replayed is reported as such when the .ax
+  crops, rotates or resizes it, instead of being read raw at the wrong place.
+- **Find canopy: an edited image is read reduced when a reduced read is asked.** A window of an
+  image with pixel edits (.ax: NoData values, a band expression, histogram matching...) came back
+  whole at full resolution whatever reduction was asked, so the stretch of a tile or the wide
+  first window of a search on a large edited image allocated all of it. It is now read in strips
+  of bounded size, each averaged down as it is read (the result is the block mean of the full
+  read).
+- **Shapefile import: long field names come back.** Export writes the full names of fields longer
+  than the DBF's ten characters to `<name>_fields.csv`; the import never read it (the module used
+  `csv` without importing it and the error was swallowed), so every re-imported shapefile had
+  the truncated names.
+- **A blocked .ax write is retried.** Windows refuses to replace a file another thread or program
+  holds open for a moment (a reader, the indexer, antivirus); the write was then dropped with a
+  warning and the stretch or edit just made was not kept. The replace is tried five times
+  over about a third of a second; the file is still never written in place.
+- **Find canopy: a search is busy until its results are handled.** The window went by its search
+  thread alone, so between the thread ending and the results being handled (the after-steps, the
+  stitch) it reported "not busy". The Annotator's raw frames ask exactly that, to hide the
+  loading bar and to prepare the next crown: on a loaded machine the gap grew from microseconds
+  to 0.2 s and a QC test caught it. The search now counts as running until its end is handled.
+- **Find canopy: smaller fixes.** *Use this frame* writes and draws what it saves at once. The
+  neighbour fallback takes only crowns drawn on the same source image (those of another image
+  measured the shift of another pair). *Stop* keeps the results held for that fallback instead
+  of dropping them. An image of a plain external folder no longer takes the .ax of a project
+  image of the same name. A tile of an image off screen follows a stretch changed since the
+  search, uses per-band limits in the right colour order for a JPEG / PNG, and shows a raster
+  loaded whole with its first three bands, as the grid does. A JPEG export writes each image
+  with the bands it is displayed with (a 284-band scene found from an RGB orthomosaic was
+  written with its bands 1-3).
+- **Canopy browser: fixes to the outline tools.** After a page was rebuilt each tile was fitted
+  before it had its size, so the crown was drawn far too small; a tile is fitted again when it
+  gets its size, until the user zooms or pans it. The "Alignment spots" browser of *Align
+  viewers* no longer offers shrink, grow and *Edit this polygon*: a spot is its four corners, and
+  a grown spot (68 vertices) made the re-fit fail. Saving a tile, or clicking a vertex handle
+  without dragging it, no longer marks the result as moved by the user; *Save* removes the dashed
+  "not saved" outline from the grid; Ctrl+Z while an outline is drawn again takes the last vertex
+  back instead of changing the outline underneath. A saved crown reshaped or deleted in the main
+  window is taken over by its tile when the browser gets the focus back (the tile kept the old
+  outline and the next edit wrote it back), and the source tile keeps an outline edited in the
+  browser when the page is rebuilt.
+- **Canopy browser: Save all opens no window and leaves the browser where it is.** Save all
+  rebuilt the page twice; each rebuild showed every tile's *Save* button, then every old tile, as
+  a window of its own for a moment, and reset the zoom of every tile. Saving now only brings the
+  captions and *Save* buttons up to date. A tile's caption no longer sets the width of the window
+  (an 86-character scene name made the browser 4,480 px wide, and a caption that changed resized
+  it again): the file name is shortened in the middle, with the whole path as its tooltip.
+- **Find canopy: a crown picked in the *Polygons* list is shown in the grid at once**, as in the
+  Annotator's and the Polygon Manager's lists: a click (or the arrow keys) zooms every viewer
+  holding the crown onto it and selects it there, on the root shown. The grid changes root only
+  when no viewer on screen holds the crown (it then goes to the image the crown is searched from).
+- **Find canopy: a saved crown stays highlighted.** Saved or replaced, the crown is selected in the
+  viewer that shows it (a replaced crown is a new item, and its dashed outline is gone, so it could
+  not be told from the crowns around it). Saving no longer rewrites the polygon overview on the
+  window's thread (1.45 s per save with 7,700 crowns, now 0.13 s).
+- **Find canopy: the window fits the screen.** It was at least 1,665 px wide with a long file name
+  in the source box, and grew taller with every section. The sections now scroll inside a 760 x 700
+  window (380 px at the narrowest); *Crowns* and *Search in* are open, and *Surface model (DSM)*,
+  *Registration* and *When found* start folded (click a title to unfold it; this is remembered).
+- **Moving the root slider onto a root of large images no longer takes the program down.** The
+  slider's preview made its thumbnail from the WHOLE first image of the root (3.9 GB decoded for a
+  284-band scene, about four copies of it while it was stretched), on the window's thread. It now
+  reads three bands -- the viewer's display bands -- of a reduced window (0.1-0.2 s, about 100 MB),
+  never decodes a whole file larger than 256 MB, and does not fetch a remote image for a preview.
+- **The root slider and the grid always end on the same root.** A move of the slider (a click on
+  its groove, the wheel, **Next** / **Previous**) moves the slider at once and loads the root a
+  quarter of a second later. A load that began in between (*Refresh viewer*, the reload after a
+  polygon edit) threw the move away: the slider showed one root and the grid stayed on another. The
+  slider was also greyed for the length of every load, so a click on it while a root loaded did
+  nothing. It now stays usable while a root loads and its last position is where the grid goes
+  (the root that was loading is not drawn in between). **Next** / **Previous** are still ignored
+  while a root loads.
+- **Releasing the root slider loads its root once.** A release (and the *Go to root* box, and a
+  crown picked in Find canopy on another root) started the load, cancelled it and started it
+  again; a release on the root already shown reloaded it. One release is now one load, and none
+  when the root is the one shown.
+- **Small crowns no longer draw as triangles.** The polygon overview simplifies every crown on a
+  16-pixel grid; on a coarse raster a crown is smaller than that (3-10 px on 3.4 m scenes) and was
+  left with its first four vertices: 4,280 of 5,724 crowns of one project. A crown is now never
+  simplified on a grid coarser than a sixteenth of its own size, and one under 64 vertices is
+  stored whole; the zoomed-out tiles keep a rough ring of a crown smaller than their tolerance
+  instead of a sliver. An overview written before this is repaired the next time the project opens
+  (its collapsed crowns are read from their files again, once).
+- **Opening a root with thousands of crowns no longer holds the window.** Every viewer of the root
+  drew all its crowns in one call, one viewer after another (four viewers, 5,700 crowns: the window
+  did not answer for 3-4 s on a busy machine). Each viewer now draws a slice per event-loop turn
+  (the longest hold fell to 0.7 s, mostly the images themselves) and shows its crowns when the last
+  slice is in; the tiles simplify their crowns in one pass.
+- **Import Polygons from Project works on orthomosaics** (BUG-027). It needed a folder of photos
+  with camera GPS, so a project opened from an orthomosaic file was refused. Georeferenced images
+  are now matched by the image itself: the same orthomosaic keeps each polygon on its pixels, even
+  if the two projects crop it differently, and another orthomosaic gets it on the same ground.
+  Polygons that can't be placed are listed, not guessed. Photo projects import as before.
+- Canopy browser: it no longer freezes while its pictures load. They were read one after another in
+  the interface's thread, so a page of six remote images waited for all six before anything was
+  drawn. The page now opens at once with the outlines, the pictures are read in threads and appear
+  as they arrive, and leaving a page drops the reads still queued for it. A large window of a remote
+  image is shown from an overview first, then at full size. A picture that cannot be read says why
+  in its tile, with a *Retry* button.
+- Remote images: a lost connection fails after one wait, not one per tile. Each map tile tried a
+  failing name lookup four times, 16 tiles at a time (49 s for 10 tiles, 196 s for 49, at ~12 s a
+  lookup). The first slow failure now marks the server unreachable for 30 s, and the reads behind it
+  fail at once.
+- Remote map services: a tile that could not be downloaded is an error. It was returned, and kept
+  until CanoPie was restarted, as empty (black) pixels, which searches and exports read as the
+  image. A service that could not be reached when first asked is no longer remembered as an image
+  without a georeference or a size.
 - Tutorial, section 10 (Follow a crown through time): it now gives what 1.3.1's Find canopy
   dialog gives on the example with its defaults. `tree_3`, bare on the last date, is no longer
   found there (the halved registration grey; 1.3.0 found it at 0.56): it is listed as a low score,

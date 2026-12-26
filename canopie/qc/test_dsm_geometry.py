@@ -240,8 +240,9 @@ def dsm_project(tmp_path, qapp, dsm_scene, monkeypatch):
     from .. import canopy_finder_meta as M
     from ..project_tab import ProjectTab
     from .test_canopy_finder import _pump
-    monkeypatch.setattr(D, "SETTINGS_ID", ("CanoPie_tests", "canopy_finder_dsm"))
-    QtCore.QSettings(*D.SETTINGS_ID).clear()
+    store = ("CanoPie_tests", "canopy_finder_dsm")       # by its name: see _private_dialog_settings
+    monkeypatch.setattr(D, "SETTINGS_ID", store)
+    QtCore.QSettings(*store).clear()
     d = tmp_path / "proj"
     d.mkdir()
     ortho = str(tmp_path / "a_ortho.tif").replace("\\", "/")
@@ -267,7 +268,7 @@ def dsm_project(tmp_path, qapp, dsm_scene, monkeypatch):
         if dlg.browser is not None:
             dlg.browser.close()
     pt.deleteLater()
-    QtCore.QSettings(*D.SETTINGS_ID).clear()
+    QtCore.QSettings(*store).clear()
 
 
 def test_the_dialog_searches_through_the_dsm_and_lays_the_frame_over_the_mosaic(dsm_project, dsm_scene, qapp,

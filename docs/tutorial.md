@@ -60,7 +60,8 @@ root is a group of images shown together in synchronized viewers -- the bands of
 capture, the sensors of one flight, the dates of one site, or one phenocam frame. Here
 the first root, `Mosaics`, shows the three dates side by side. **Next** / **Previous**
 (or the slider) move between roots; **Zoom All** and **Rectangle Zoom** zoom every
-viewer of the root together.
+viewer of the root together. The slider can be moved while a root is still loading:
+the grid goes to the root it was last put on.
 
 - **View > Select Display Bands…** chooses the bands shown (e.g. 4, 1, 2 for false
   colour). **Stretch…** sets the contrast for one image, a root or the whole project.
@@ -109,6 +110,24 @@ set how far the outline may spread past the paint; **Backspace** undoes the last
 stroke, **Esc** starts over. Press **Enter** (or right-click) to keep the crown and
 name it. Crowns already outlined are never taken into a new one, so you can go from
 tree to tree across a closed canopy.
+
+**Outline crowns with Claude.** For a whole area of real forest (the example project is
+synthetic), open **Modules > Outline crowns with Claude...**: Claude marks the trees and
+Smart Canopy finds their edges. It needs your Claude login (through Claude Code; it counts
+against your plan) or an Anthropic API key. Choose the area -- what is on screen, the
+inside of a polygon such as a plot, or the whole image -- and say how wide most crowns
+are. The line at the bottom gives the number of pictures, the time and the price, and
+**Show what Claude gets...** makes the first picture without sending it. **Outline crowns**
+asks before the pictures go to Anthropic's servers. The new crowns are named `claude_001`,
+`claude_002` and so on, and **Undo** removes them all. Start with a small area and check
+the result: a big crown can be split in two, and two similar neighbours can be taken for
+one. When outlines run over into the next tree or small trees are missing, set *Refine
+pass* to *Yes*: Claude then looks at every crown again from close by, draws its border
+again, and searches for the trees it missed. A run costs about 5 to 7 times as much then.
+*Only that, for the crowns made here before* does it later, for crowns you already have:
+they keep their names, and those you have corrected stay as they are. To measure it in
+your own forest, outline some crowns yourself, untick *Leave out trees that are outlined
+already*, and read in the window's log how many of them Claude found.
 
 With **Sync On**, a shape drawn in one viewer is placed at the same position on every
 image of the root. **Edit > Undo** / **Redo** (Ctrl+Z) step back through polygon
@@ -241,17 +260,20 @@ within 5 m of it; the table's *Offset (m)* is how far the crown lies from that s
   **Canopy browser**, pick `tree_3` under *Crown*, drag its outline on the 2024-08-20
   tile onto the bare crown and press **Save** on that tile.
 
-Untick *Between orthomosaics* (below) and press **Find** again to see the georeference
-errors themselves in *Offset (m)*: about 3.5 m on 2024-05-12 and 3.3 m on 2024-08-20.
+Untick *Between orthomosaics* (under *Registration*, below) and press **Find** again to
+see the georeference errors themselves in *Offset (m)*: about 3.5 m on 2024-05-12 and
+3.3 m on 2024-08-20.
 
-The finder dialog also sets:
+The dialog opens with *Crowns* and *Search in* shown and its settings folded: click
+*Surface model (DSM)*, *Registration* or *When found* to unfold a section (it stays as
+you leave it). The finder dialog also sets:
 
 - **Search in**: *Viewers of this root*, *All roots of this project*, or *Other folders /
   projects* -- **Add folders…** (one or several; each folder is one flight or date) or
   **Add subfolders of…** a parent folder that holds one folder per flight.
-- **Method**: *StackReg rigid (fast)*, the default; *Exhaustive (rotation + shift
-  search)*, slower; or *Geo only (no registration)*, which just places the crown by its
-  coordinates. *Rotation step* and *Min score (NCC)* tune the search; results below the
+- **Method** (under *Registration*, like the next two): *StackReg rigid (fast)*, the
+  default; *Exhaustive (rotation + shift search)*, slower; or *Geo only (no
+  registration)*, which just places the crown by its coordinates. *Rotation step* and *Min score (NCC)* tune the search; results below the
   score are kept but flagged (*low score*) and not saved until you save them.
 - **Between orthomosaics: search only within** 5 m *of the image's own shift* (on by
   default): the shift described above, measured over a wide window by two methods that
@@ -260,6 +282,15 @@ The finder dialog also sets:
   only*). Raw frames are not affected.
 - **Nearest raw frames**: for folders of raw frames, how many frames nearest the crown
   (by their GPS) are searched; **Parallel searches** runs several images at once.
+
+- **Use outline crowns to correct canopy registration** (above *Find*, off by default):
+  after the search, Claude draws each crown again as it is on each date -- with fewer
+  leaves, broken, or moved back onto its own tree -- and says whether it is alive,
+  leafless, dead or gone, with its leaf cover in %. A gone tree is not saved. It needs an API key or your
+  Claude login (*Modules > Claude connection*), sends close-ups to Claude, and asks with the
+  price first. *Sonnet* is the model to use; raw frames are left as registered. The
+  statuses are listed in `crown_redraw.csv` in the project folder; look at the dates with
+  something in its *check* column, where an answer does not agree with the earlier ones.
 
 It works across very different images, with no photogrammetry and no elevation model:
 
@@ -272,16 +303,33 @@ It works across very different images, with no photogrammetry and no elevation m
 - **raw frame → orthomosaic**, or → another flight's frames;
 - **phenocam frames**, matched in image coordinates.
 
-The **Canopy browser** pages through each crown on every date: drag an outline to move it,
-tick *Edit vertices* to reshape it, rotate a tile (only the view turns), or **Reject** a
-date. **Export crowns** writes, per crown, the crop of every date over the same ground
+Clicking a crown in the *Polygons* list of the window shows it at once in the viewers:
+each viewer holding the crown is zoomed onto it and has it selected (the root on screen
+is kept when the crown is there). The other way round, clicking a polygon in a viewer
+takes the list to its row.
+
+The **Canopy browser** pages through each crown on every date, each tile drawn with the
+bands and the stretch its image has in the viewers (change them in the main window and
+the tiles follow when you come back to the browser). An outline is edited there with the
+tools of a viewer: drag it to move it, **−** / **+** (buttons or keys) shrink and grow
+it, **✎** draws it again (click or drag, double-click to end, Esc to keep the old one),
+*Edit vertices* shows its handles, **Ctrl+Z** takes a change back; a right-click lists
+them. The viewers follow each change. You can also rotate a tile (only the view turns),
+or **Reject** a date. **Export crowns** writes, per crown, the crop of every date over the same ground
 and orientation as the first one, each at its own image's original resolution (GeoTIFF
 or JPEG), a metadata CSV, and the crown on every crop as CanoPie polygon files -- the
 crown's folder (by default in `canopie_example/canopy_exports/`) is itself a CanoPie
 project: **File > Load Project** on it shows every date side by side with the crown
 drawn. Crowns found but not wanted can be left unsaved: **Save all** saves every
 outline not rejected, and **Save, replacing the existing one** overwrites a crown that
-was already there (a zip backup is written first).
+was already there (a zip backup is written first). After **Save all**, a window lists the
+crowns of the search that are still not saved on every image they fall in, with the reason
+per image (not saved, rejected, not found, not searched); **Missing crowns…** shows the same
+for every crown of the project at any time, and **Tick these crowns** selects them for the
+next search. While the window is open, the crowns already found are marked: a green dot in
+the *Polygons* list and a green outline in the viewers for a crown saved on every image it
+falls in, amber for one saved on some of them (untick **Mark the crowns already found** to
+keep the usual colours).
 
 ## 11. Export images and other tools
 

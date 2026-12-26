@@ -125,10 +125,14 @@ def coarse_points(pts, kind="polygon"):
     """The overview ring: what the viewers draw and `_overview.json` stores."""
     if not len(pts) or str(kind or "polygon").lower() == "point":
         return np.asarray(pts, dtype=np.float64).reshape(-1, 2).tolist() if len(pts) else []
-    a = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
-    if len(a) >= polygon_lod.MIN_POINTS_FOR_LOD:
-        a = polygon_lod.decimate(a, 2.0 ** polygon_lod.OVERVIEW_LEVEL)
-    return np.round(a, polygon_lod.COORD_DECIMALS).tolist()
+    return polygon_lod.overview_ring(pts, kind)[0]
+
+
+def coarse_ring(pts, kind="polygon"):
+    """(overview ring, the level it is good for) -- polygon_lod.overview_ring."""
+    if not len(pts) or str(kind or "polygon").lower() == "point":
+        return coarse_points(pts, kind), polygon_lod.FULL_LEVEL
+    return polygon_lod.overview_ring(pts, kind)
 
 
 def sidecar_path(polygons_dir, group, filepath):
@@ -166,6 +170,7 @@ def lazy_meta(payload, group):
     """The metadata of a LazyPolygonRecord for a sidecar just written (the same
     fields ProjectTab._load_polygons_from_dir builds from the overview)."""
     pts = _points_of(payload)
+    ring, ring_level = coarse_ring(pts, payload.get("type"))
     return {
         "name": payload.get("name", group),
         "group": group,
@@ -173,8 +178,8 @@ def lazy_meta(payload, group):
         "type": payload.get("type", "polygon"),
         "coord_space": payload.get("coord_space", "image"),
         "image_ref_size": payload.get("image_ref_size") or {},
-        "display_points": coarse_points(pts, payload.get("type")),
-        "display_level": polygon_lod.OVERVIEW_LEVEL,
+        "display_points": ring,
+        "display_level": ring_level,
         "full_point_count": len(pts),
     }
 
@@ -197,9 +202,10 @@ def link_meta(rec, group, root_id):
     the coarse ring is the source's."""
     dp = dict.get(rec, "display_points")
     n = dict.get(rec, "full_point_count")
+    lvl = dict.get(rec, "display_level", polygon_lod.OVERVIEW_LEVEL)
     if dp is None or n is None:
         pts = _points_of(rec)
-        dp = coarse_points(pts, dict.get(rec, "type", "polygon"))
+        dp, lvl = coarse_ring(pts, dict.get(rec, "type", "polygon"))
         n = len(pts)
     return {
         "name": dict.get(rec, "name", group),
@@ -209,7 +215,7 @@ def link_meta(rec, group, root_id):
         "coord_space": dict.get(rec, "coord_space", "image"),
         "image_ref_size": dict.get(rec, "image_ref_size") or {},
         "display_points": dp,
-        "display_level": dict.get(rec, "display_level", polygon_lod.OVERVIEW_LEVEL),
+        "display_level": lvl,
         "full_point_count": n,
     }
 

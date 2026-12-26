@@ -243,7 +243,7 @@ def stitch_for_annotator(pt, settings, group, source_fp, frames, max_side=1024, 
         if t.get("rejected") or d.get("raw_pts") is None or d.get("status") not in ("found", "low_score", "geo"):
             continue
         fp = d["target_fp"]
-        tg = CF.frame_for(fp, fetch_missing=False, ax=ax_for(pt, fp, t.get("project")) or {})
+        tg = CF.frame_for(fp, fetch_missing=False, ax=ax_for(pt, fp, t.get("project"), t.get("external")) or {})
         if tg is None or tg.kind != "exif":
             continue
         ex = dict(d.get("extra") or {})

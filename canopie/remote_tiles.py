@@ -49,6 +49,10 @@ ARCGIS_ITEM_URL = "https://www.arcgis.com/sharing/rest/content/items/{}?f=json"
 RAW_CACHE_BYTES = 256 * 1024 * 1024
 #: Smallest pyramid level kept: the coarsest whose longer side is still >= this.
 MIN_LEVEL_DIM = 384
+#: A tile is ~25 KB: a server silent for this long is not sending it.
+TILE_READ_TIMEOUT = 15
+#: Answers that mean "not now" rather than "no tile here".
+_BUSY_STATUS = frozenset((408, 429, 502, 503, 504))
 #: Before any tile has been seen, its compressed size is assumed to be this.
 DEFAULT_TILE_BYTES = 24 * 1024
 
@@ -72,7 +76,7 @@ def looks_like_tile_service(url):
 
 def _get_json(url, what):
     try:
-        resp = rm._session().get(url, timeout=(rm.CONNECT_TIMEOUT, rm.READ_TIMEOUT))
+        resp = rm.http_get(url, timeout=(rm.CONNECT_TIMEOUT, rm.READ_TIMEOUT))
     except Exception as exc:
         raise rm.RemoteError("{}: request failed: {}: {}".format(what, type(exc).__name__, rm.redact(exc))) from None
     if resp.status_code != 200:
@@ -162,7 +166,7 @@ class TileService:
 
     def _has_tile(self, z, row, col):
         try:
-            resp = rm._session().get(self.tile_url(z, row, col), timeout=(rm.CONNECT_TIMEOUT, rm.READ_TIMEOUT))
+            resp = rm.http_get(self.tile_url(z, row, col), timeout=(rm.CONNECT_TIMEOUT, rm.READ_TIMEOUT))
             ctype = (resp.headers.get("Content-Type") or "").lower()
             return resp.status_code == 200 and bool(resp.content) and "text/html" not in ctype \
                 and "json" not in ctype
@@ -466,42 +470,54 @@ class TileServiceReader(TiledRasterReader):
 
     def _download(self, level, keys):
         """Fetch tiles ``keys`` ((row, col) at this level's zoom) in parallel.
-        Returns {key: bytes or None (no tile there)}."""
+        Returns ({key: bytes or None (no tile there)}, {key: why it could not
+        be read}): a tile the network lost is not a tile the service lacks."""
         z = self._levels[level]["z"]
         keys = list(keys)
         if not keys:
-            return {}
+            return {}, {}
         progress = rm._Progress(self._label, int(self._avg * len(keys)))
         t0 = time.perf_counter()
 
         def one(key):
             ts = time.perf_counter()
+            data = why = None
             try:
-                resp = rm._session().get(self._svc.tile_url(z, key[0], key[1]),
-                                         timeout=(rm.CONNECT_TIMEOUT, rm.READ_TIMEOUT))
-                data = resp.content if resp.status_code == 200 else None
+                resp = rm.http_get(self._svc.tile_url(z, key[0], key[1]),
+                                   timeout=(rm.CONNECT_TIMEOUT, TILE_READ_TIMEOUT))
+                if resp.status_code == 200:
+                    data = resp.content
+                elif resp.status_code in _BUSY_STATUS:
+                    why = "HTTP {}".format(resp.status_code)
             except Exception as exc:
-                logging.debug("[tiles] %s %s: %s", self._label, key, exc)
-                data = None
+                logging.debug("[tiles] %s %s: %s", self._label, key, rm.redact(exc))
+                why = rm.failure_reason(exc)
             self._remote.add(len(data or b""), time.perf_counter() - ts)
             progress.add(len(data or b"") or int(self._avg))
-            return key, data
+            return key, data, why
 
         if len(keys) == 1:
             got = [one(keys[0])]
         else:
             got = list(rm._io_pool().map(one, keys))
         progress.finish()
-        sizes = [len(d) for _k, d in got if d]
+        sizes = [len(d) for _k, d, _w in got if d]
         if sizes:
             self._avg = 0.8 * self._avg + 0.2 * (sum(sizes) / len(sizes))
         logging.info("[remote] %s: streamed %.1f MB in %d tile(s), %.1f s", self._label,
                      sum(sizes) / 1e6, len(keys), time.perf_counter() - t0)
-        return dict(got)
+        failed = {k: w for k, _d, w in got if w}
+        if failed:
+            logging.warning("[remote] %s: %d of %d tile(s) not read: %s", self._label, len(failed),
+                            len(keys), next(iter(failed.values())))
+        return {k: d for k, d, w in got if not w}, failed
 
     def _tiles(self, level, keys):
         """Decoded (T, T, 4) arrays for ``keys``: cache, prefetched bytes,
-        then one parallel download for the rest."""
+        then one parallel download for the rest. Raises RemoteError when some
+        could not be read -- they were returned (and cached) as empty pixels,
+        black until CanoPie was restarted; those that arrived are kept, so a
+        second try fetches only the missing ones."""
         T = self._levels[level]["tw"]
         out, todo = {}, []
         for k in dict.fromkeys(keys):
@@ -517,8 +533,8 @@ class TileServiceReader(TiledRasterReader):
                 out[k] = raw
             else:
                 todo.append(k)
-        fetched = self._download(level, todo)
-        for k in list(out) + todo:
+        fetched, failed = self._download(level, todo)
+        for k in list(out) + list(fetched):
             v = out.get(k) if k not in fetched else fetched[k]
             if isinstance(v, np.ndarray):
                 continue
@@ -532,6 +548,9 @@ class TileServiceReader(TiledRasterReader):
                     arr = np.zeros((T, T, 4), np.uint8)      # no tile: alpha 0
             out[k] = arr
             _TILE_CACHE.put((self.path, level, k), arr)
+        if failed:
+            raise rm.RemoteError("{}: {} of {} tiles could not be read: {}".format(
+                self._label, len(failed), len(out) + len(failed), next(iter(failed.values()))))
         return out
 
     # -- prefetch (the TiledRasterReader API) --------------------------------
@@ -546,7 +565,7 @@ class TileServiceReader(TiledRasterReader):
 
     def prefetch_rects(self, rects, level=0, bands=None):
         todo = [k for k in self.segments_for_rects(rects, level) if not self._have(level, k)]
-        got = self._download(level, todo)
+        got, _failed = self._download(level, todo)     # a failed one is asked again by the read
         n = 0
         with self._raw_lock:
             for k, data in got.items():

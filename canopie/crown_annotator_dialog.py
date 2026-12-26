@@ -27,6 +27,46 @@ from . import crown_annotator as ca
 SETTINGS_ID = ("CanoPie", "CanoPie")
 KEY_SETTING = "crown_annotator/api_key"
 BACKEND_SETTING = "crown_annotator/backend"
+
+
+def saved_connection(settings=None):
+    """(backend, key) as saved; "" for what is not."""
+    s = QtCore.QSettings(*SETTINGS_ID) if settings is None else settings
+    return s.value(BACKEND_SETTING, "", type=str), s.value(KEY_SETTING, "", type=str)
+
+
+def show_saved_connection(dlg):
+    """Put the saved connection into the fields of this window or the outline window."""
+    backend, key = saved_connection()
+    if backend:
+        dlg.backend_combo.setCurrentIndex(max(0, dlg.backend_combo.findData(backend)))
+    if key or dlg.remember.isChecked():          # a key that was typed but not to be remembered stays
+        dlg.key_edit.setText(key)
+        dlg.remember.setChecked(bool(key))
+    dlg._sync_backend()
+
+
+def save_connection(backend, key, remember, settings=None):
+    """How Claude is reached: for this window, Outline crowns with Claude and Find canopy. The key is kept
+    only when `remember` is ticked."""
+    s = QtCore.QSettings(*SETTINGS_ID) if settings is None else settings
+    s.setValue(BACKEND_SETTING, backend)
+    if backend == "api":
+        if remember and key.strip():
+            s.setValue(KEY_SETTING, key.strip())
+        elif key.strip() or remember:     # an empty, unticked field is a window that never had the key
+            s.remove(KEY_SETTING)
+    s.sync()
+
+
+def key_note(key, remember):
+    """Whether the key in the field is kept, for the line under it."""
+    if not key.strip():
+        return ""
+    return "The key is saved on this computer. " if remember else \
+        "THE KEY IS NOT SAVED: tick 'Remember on this computer' to keep it. "
+
+
 MODEL_SETTING = "crown_annotator/model"
 PROJECT_FILE = "crown_annotator.json"
 
@@ -440,6 +480,13 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
         self.key_edit.setEchoMode(QtWidgets.QLineEdit.Password)
         self.key_edit.setPlaceholderText("sk-ant-… (or set ANTHROPIC_API_KEY)")
         self.remember = QtWidgets.QCheckBox("Remember on this computer")
+        # kept as soon as it is given, not only when a run starts: these signals come from the user alone
+        self.key_edit.textEdited.connect(self._keep_connection)
+        self.remember.clicked.connect(self._keep_connection)
+        self.backend_combo.activated.connect(self._keep_connection)
+        self.setup_btn = QtWidgets.QPushButton("Set up and test…")
+        self.setup_btn.setAutoDefault(False)
+        self.setup_btn.clicked.connect(lambda: self.pt.show_claude_connection(self))
         self.model_edit = QtWidgets.QComboBox()
         self.model_edit.setEditable(True)
         self.model_edit.addItems(ca.MODELS)
@@ -449,7 +496,8 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
             "crowns against your own labels before a large run.")
         self.model_edit.currentTextChanged.connect(self._update_summary)
         bl.addWidget(QtWidgets.QLabel("Use:"), 0, 0)
-        bl.addWidget(self.backend_combo, 0, 1, 1, 2)
+        bl.addWidget(self.backend_combo, 0, 1)
+        bl.addWidget(self.setup_btn, 0, 2)
         bl.addWidget(QtWidgets.QLabel("API key:"), 1, 0)
         bl.addWidget(self.key_edit, 1, 1)
         bl.addWidget(self.remember, 1, 2)
@@ -782,13 +830,8 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
                 logging.warning("could not save %s", path, exc_info=True)
         try:
             s = QtCore.QSettings(*SETTINGS_ID)
-            s.setValue(BACKEND_SETTING, self._backend())
             s.setValue(MODEL_SETTING, self._model())
-            if self._backend() == "api":
-                if self.remember.isChecked() and self.key_edit.text().strip():
-                    s.setValue(KEY_SETTING, self.key_edit.text().strip())
-                else:
-                    s.remove(KEY_SETTING)
+            save_connection(self._backend(), self.key_edit.text(), self.remember.isChecked(), s)
         except Exception:
             pass
 
@@ -1132,12 +1175,17 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
     def _model(self):
         return self.model_edit.currentText().strip() or ca.MODEL
 
+    def _keep_connection(self, *_):
+        save_connection(self._backend(), self.key_edit.text(), self.remember.isChecked())
+        self._sync_backend()
+
     def _sync_backend(self, *_):
         api = self._backend() == "api"
         self.key_edit.setEnabled(api)
         self.remember.setEnabled(api)
         if api:
             self.backend_note.setText(
+                key_note(self.key_edit.text(), self.remember.isChecked()) +
                 "Billed per call on your Anthropic API account (console.anthropic.com). A Claude "
                 "Pro or Max plan does not include API credits. The key stays on this computer "
                 "and is saved only if you tick 'Remember'.")
@@ -1145,7 +1193,7 @@ class CrownAnnotateDialog(QtWidgets.QDialog):
             self.backend_note.setText(
                 "Runs Claude Code on your Claude login: no API bill, but it counts against your "
                 "plan's usage limits and is slower (one crown at a time). If it says you are not "
-                "signed in, run  claude.exe auth login  once in a terminal (hover for its path).")
+                "signed in, press Set up and test, then Sign in.")
             self.backend_note.setToolTip(self.cli_path)
         else:
             self.backend_note.setText("Claude Code was not found on this computer; use an API key "

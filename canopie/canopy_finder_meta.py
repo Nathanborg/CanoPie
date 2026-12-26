@@ -467,6 +467,13 @@ def fetch(paths, full=True, progress=None, cancel=None):
     def one(p):
         try:
             return p, _head_meta(p)
+        except OSError as e:
+            # the file could not be READ (a network drive that stalled, a file
+            # still being synchronised): that says nothing about its EXIF. It
+            # was stored as "no GPS" with the file's stamp, and the frame was
+            # then left out of every search until the file changed.
+            logging.info("[canopy_meta] %s could not be read (%s): asked again next time", p, e)
+            return p, _UNREAD
         except Exception as e:
             logging.debug("[canopy_meta] no EXIF in the header of %s: %s", p, e)
             return p, None
@@ -475,6 +482,10 @@ def fetch(paths, full=True, progress=None, cancel=None):
             if cancel is not None and cancel():
                 break
             done += 1
+            if meta is _UNREAD:
+                if progress is not None and (done % 50 == 0 or done == n):
+                    progress(done, n)
+                continue
             if meta is None or meta.get("lat") is None:
                 missing.append((p, meta))
             else:
@@ -501,6 +512,10 @@ def fetch(paths, full=True, progress=None, cancel=None):
             meta["full"] = True
             _put(p, _no_null_island(meta))
     save()
+
+
+#: fetch(): the header of a file could not be read (not stored: asked again)
+_UNREAD = object()
 
 
 def positions(paths, project_folder=None, gps_exif_cache=None, progress=None, cancel=None):
@@ -754,7 +769,8 @@ def image_size(path):
                 wh = tuple(int(v) for v in im.size)
         except Exception:
             wh = None
-    _SIZE_CACHE[k] = (st, wh)
+    if wh is not None or not str(path).lower().endswith(".cogref"):     # remote: perhaps only the network
+        _SIZE_CACHE[k] = (st, wh)
     return wh
 
 
