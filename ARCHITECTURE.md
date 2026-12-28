@@ -51,6 +51,7 @@ main.py
               ├── remote_images_dialog.py File > Add Remote Images (URLs)…: check links, write pointers, open as roots
               ├── performance.py          optional accelerators (NumExpr/Numba/joblib) with NumPy fallback
               ├── utils.py                shared helpers: band math, veg indices, crop/rotate geom, exiftool
+              ├── root_mapping.py         root_mapping.json: its format, and what it says when a project is opened (no Qt)
               (image_pipeline.py was REMOVED — it was a dead, divergent copy of the .ax replay;
                the live implementations are ProjectTab.apply_aux_modifications + _apply_ax_to_raw)
               ├── phenocam_filter.py      filter images by similarity to a reference image
@@ -346,6 +347,29 @@ Saved at `<project_folder>/project.json`. Key fields:
 `root_coordinates`, `root_mapping`/`root_id_mapping`, and `all_polygons`.
 `MainWindow.load_project` requires at least
 `{all_polygons, current_root_index, root_offset, root_coordinates}` to accept a folder.
+
+### root_mapping.json
+Beside `project.json`: per root number, the images of the root and those of its partner in the second
+folder (format: top of `root_mapping.py`). `ProjectTab.map_matching_roots` numbers the roots and writes
+it at once (offset, filter, both saves); a save puts a copy into `project.json["root_mapping"]`. The
+polygon import and "Correct polygons" read the file: `dir`, `files`, `RGB`, `thermal` must keep their
+meaning, and no key may be anything but a root number.
+
+What it decides when a project is opened (`ProjectTab._restore_saved_roots`):
+- **`rgb_only`**: nothing, except which images "Filter Similar Images" took out since the last save.
+  `project.json` holds the groups and is the truth; the mapping can be older. (Projects from before the
+  groups were saved take their roots from it.)
+- **`dual_folder`**: which images belong together, and what was filtered out: `project.json` has only the
+  folders and the offset. The offset is counted from the first pair, so pairs hold when files are added
+  or deleted.
+- An image that is not there now stays in its root: its drive may be unplugged. When the (first) folder
+  itself is not found, nothing is opened, and nothing is written from that empty tab: no
+  `current_folder_path`, no save.
+- Mappings of the first versions (no `folder1`/`folder2`) say nothing about images: groups or folders do.
+
+A polygon's `root` is that number too, and `load_polygons` hides a polygon whose number is not its
+image's. The number in a file can be out of date, so it is set from the image when a project is opened
+(`_number_polygons_by_image`; lazy records pin it).
 
 ## Threading model
 

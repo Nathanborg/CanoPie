@@ -35,6 +35,7 @@ MODULE_MARKERS = {
     "machine_learning_manager.py": ["ml", "extraction", "contract"],
     "polygon_manager.py":         ["polygons", "contract"],
     "project_import.py":          ["polygons", "io"],
+    "root_mapping.py":            ["polygons", "io"],
     "canopy_finder.py":           ["polygons"],
     "canopy_finder_dialog.py":    ["polygons"],
     "canopy_finder_meta.py":      ["polygons"],
