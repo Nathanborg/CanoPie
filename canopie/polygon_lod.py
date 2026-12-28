@@ -538,6 +538,11 @@ class LazyPolygonRecord(dict):
     def pinned(self):
         return self._pinned
 
+    def pin(self, key):
+        """The file must not override `key` when it is read."""
+        if key not in self._pinned:
+            self._pinned += (key,)
+
     @property
     def is_materialised(self):
         return self._materialised

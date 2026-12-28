@@ -120,6 +120,9 @@ FEATURE_MAP = {
     "test_project_roundtrip": (
         "Project save / load",
         "project.json round-trip, polygon persistence, root mapping"),
+    "test_root_mapping": (
+        "A project opens with the images, roots and pairs it was saved with",
+        "several folders in a root, batch size, offset, filter, missing files, first formats, crowns shown"),
     "test_jpeg_compressed_tiff": (
         "JPEG-compressed TIFF / COG decoding",
         "shared JPEGTables forwarding, tile decode, real GDAL COG regression"),
