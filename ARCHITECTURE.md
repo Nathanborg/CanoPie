@@ -135,7 +135,9 @@ Examples: 10 consecutive multispectral bands from one capture, or one phenocam t
 - `current_root_index` — 0-based slider position across all roots.
 - `root_offset` — a fixed index shift used in **dual-folder mode** to align a multispectral
   root N with the corresponding thermal/RGB root N+offset (two capture sets, one sensor lags).
-- `root_coordinates` — `{root_name: {lat, lon}}` from GPS EXIF, drives the folium map.
+- `root_coordinates` — `{root_name: {latitude, longitude}}` from GPS EXIF, drives the folium map and the
+  *Lat*/*Long* of the CSV (`_csv_coordinates`). It goes by name, so it is emptied when the tab gets other
+  images, and for each root that a new batch size gives other images.
 - `root_id_mapping` / `root_id` — stable numeric IDs per root, persisted so CSV rows are joinable.
 Navigation (`next_group`/`prev_group`/`_jump_to_index` → `load_image_group`) swaps which
 images are shown and reloads that root's polygons.
@@ -368,8 +370,14 @@ What it decides when a project is opened (`ProjectTab._restore_saved_roots`):
 - Mappings of the first versions (no `folder1`/`folder2`) say nothing about images: groups or folders do.
 
 A polygon's `root` is that number too, and `load_polygons` hides a polygon whose number is not its
-image's. The number in a file can be out of date, so it is set from the image when a project is opened
-(`_number_polygons_by_image`; lazy records pin it).
+image's. The number in a file can be out of date, so it is set from the image when a project is opened,
+and when the filter, a batch size or a folder changes the roots (`_number_polygons_by_image`; lazy
+records pin it).
+
+Polygons are filed under the whole path of their image. Those in a folder that is not the project's any
+more go to its image of the same file name (`_polygons_by_image`): after "Change Folders Path", and at
+opening, because `_overview.json` can name another folder than `project.json` does (Ctrl+Q writes the
+first, but the folder only a save of the project).
 
 ## Threading model
 

@@ -8,16 +8,19 @@ folder per root (two images of one name, from two folders, became the first one 
 Everything here goes through the real tab: images are picked or two folders opened, saved, opened again, saved, opened.
 Only the drawing of the images is left out (load_image_group).
 """
+import csv
 import json
 import os
+import shutil
 
 import pytest
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
 
 from .. import polygon_lod, similarity_dialog
 from ..project_tab import DeletePolygonCommand, ProjectTab
 
 pytestmark = [pytest.mark.io]
+make_thumbnails = ProjectTab._generate_thumbnail_cache      # (the tests go without: see the app fixture)
 
 
 def plain(paths):
@@ -127,6 +130,25 @@ class App:
         self.patch.setattr(similarity_dialog, "SimilarityFilterDialog", Dialog)
         t.filter_similar_images()
 
+    def change_folder(self, t, *folders, size=2):
+        """File > Change Folders Path: these folders chosen, then this batch size ("" and None: cancelled).
+        Returns what was asked for, window by window: their titles, and the batch size proposed."""
+        asked, left = [], list(folders)
+
+        def folder(parent, title, *args, **kwargs):
+            asked.append(title)
+            name = left.pop(0)
+            return name and os.path.join(self.where, name)
+
+        def number(*args, value, **kwargs):
+            asked.append(value)
+            return size or 0, size is not None
+        self.patch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", staticmethod(folder))
+        self.patch.setattr(QtWidgets.QInputDialog, "getInt", staticmethod(number))
+        t.change_folders_path()
+        assert not left
+        return asked
+
 
 @pytest.fixture
 def app(qapp, tmp_path, monkeypatch):
@@ -216,10 +238,7 @@ def test_moved_images_after_change_of_folder(app):
     images = app.images("a", "1.tif", "2.tif", "3.tif")
     t = app.saved(app.picked(images, 2))
     os.rename(os.path.join(app.where, "a"), os.path.join(app.where, "b"))
-    app.patch.setattr(QtWidgets.QFileDialog, "getExistingDirectory",
-                      staticmethod(lambda *a, **k: os.path.join(app.where, "b")))
-    app.patch.setattr(QtWidgets.QInputDialog, "getInt", staticmethod(lambda *a, **k: (2, True)))
-    t.change_folders_path()
+    app.change_folder(t, "b", size=2)
     app.saved(t)
     moved = plain(os.path.join(app.where, "b", os.path.basename(p)) for p in images)
     app.stays([("1", "Root1", moved[:2], None), ("2", "Root2", moved[2:], None)])
@@ -357,6 +376,104 @@ def test_a_project_that_could_not_be_opened_is_not_saved_over(app, project):
         app.stays(want)
 
 
+# ---- Change Folders Path, one folder ------------------------------------------
+
+def grouped(images, size):
+    """The roots of these images, so many in each."""
+    return [(str(n + 1), "Root%d" % (n + 1), plain(images[n * size:(n + 1) * size]), None)
+            for n in range((len(images) + size - 1) // size)]
+
+
+def everything(t):
+    """What a change of folder changes."""
+    return (roots(t), t.mode, t.current_folder_path, t.thermal_rgb_folder_path, getattr(t, "batch_size", None),
+            t.current_root_index, dict(t.root_id_mapping), dict(t.root_coordinates), list(t.viewer_widgets),
+            {name: list(files) for name, files in t.all_polygons.items()}, t.polygon_manager.list_widget.count())
+
+
+@pytest.mark.parametrize("names", [["%d.tif" % i for i in range(1, 8)], ["x.tif", "y.jpg", "z.TIF"]],
+                         ids=["the same names and more", "other names"])
+def test_another_folder_brings_its_images(app, names):
+    """The roots kept the images of the former folder, also when the project was saved and opened again."""
+    former = roots(app.saved(app.picked(app.images("a", *["%d.tif" % i for i in range(5)]), 2)))
+    want = grouped(app.images("b", *names), 3)
+    app.images("b", "notes.txt")
+    t = app.opened()
+    assert app.change_folder(t, "b", size=3) == ["Select new RGB folder", 2]
+    assert roots(t) == want
+    assert (t.current_folder_path, t.batch_size) == (os.path.join(app.where, "b"), 3)
+    assert roots(app.opened()) == former                    # (nothing is written before a save)
+    app.saved(t)
+    app.stays(want)
+
+
+@pytest.mark.parametrize("folder, size", [("", 3), ("a/", 3), ("b", None), ("no images", 3)],
+                         ids=["no folder chosen", "the same folder", "no batch size given", "no images there"])
+def test_a_change_of_folder_that_was_not_made(app, viewer_factory, folder, size):
+    """Without images in the folder, the project had its path and the new batch size, but the former images."""
+    t = with_crowns(app, app.images("a", *["%d.tif" % i for i in range(5)]), 2)
+    t.polygon_manager.set_polygons(t.all_polygons)
+    shown(t, viewer_factory, os.path.join(app.where, "a", "0.tif"))
+    app.images("b", "0.tif")
+    app.images("no images", "notes.txt")
+    before = everything(t)
+    app.change_folder(t, folder, size=size)
+    assert everything(t) == before
+    app.stays(before[0])
+
+
+def test_filtered_images_stay_out_of_other_batches(app):
+    images = app.images("a", *["%d.tif" % i for i in range(6)])
+    app.saved(app.picked(images, 2))
+    t = app.opened()
+    app.filter_out(t, images[0], images[3])
+    batch(app, t, 3)
+    want = grouped([images[i] for i in (1, 2, 4, 5)], 3)
+    assert roots(t) == want
+    app.stays(want)
+
+
+def test_thumbnails_of_the_former_folder_that_come_late(app, qapp, monkeypatch):
+    """The slider shows them. They are made in the background, for a large folder that takes minutes."""
+    import cv2
+    import numpy as np
+    wide, tall = app.images("a", "1.tif") + app.images("b", "1.tif")
+    cv2.imwrite(wide, np.zeros((24, 48, 3), np.uint8))
+    cv2.imwrite(tall, np.zeros((48, 24, 3), np.uint8))
+    workers = []
+
+    class Pool:
+        start = staticmethod(workers.append)
+    monkeypatch.setattr(QtCore.QThreadPool, "globalInstance", staticmethod(Pool))
+    monkeypatch.setattr(ProjectTab, "_generate_thumbnail_cache", make_thumbnails)
+    t = app.picked([wide], 1)
+    t._generate_thumbnail_cache()
+    app.change_folder(t, "b", size=1)
+    former, new = workers
+    for worker in (new, former):
+        worker.run()
+        qapp.processEvents()
+    (thumbnail,), = t._root_thumbnails.values()
+    assert thumbnail.height() > thumbnail.width()
+
+
+def test_coordinates_after_a_change_of_folder(app):
+    """They are kept by the name of the root. Those of the former images would be exported for the new ones."""
+    here = {"Root%d" % n: {"latitude": 1.0 * n, "longitude": 2.0} for n in (1, 2)}
+    t = app.picked(app.images("a", "1.tif", "2.tif", "3.tif"), 2)
+    t.root_coordinates = dict(here)
+    app.saved(t)
+    app.images("moved", "1.tif", "2.tif", "3.tif")
+    app.images("other", "1.tif", "2.tif", "4.tif")
+    app.change_folder(t, "moved", size=2)
+    assert t.root_coordinates == here
+    app.change_folder(t, "other", size=2)
+    app.saved(t)                                            # (without coordinates, it took those in project.json)
+    for t in (t, app.opened()):
+        assert len(t.multispectral_root_names) == 2
+        assert not any(t.root_coordinates.get(name) for name in t.multispectral_root_names)
+
+
 # ---- two folders ------------------------------------------------------------
 
 def two(app, n_first, n_second, offset):
@@ -445,6 +562,28 @@ def test_second_folder_out_of_reach(app, older):
     os.rename(path + " away", path)
     t = app.stays(want)
     assert t.thermal_rgb_folder_path == path
+
+
+@pytest.mark.parametrize("name, size", [("1.tif", None), ("notes.txt", 2)], ids=["no batch size given", "no images there"])
+@pytest.mark.parametrize("gone, reopened", [(["rgb"], True), (["ms"], False), (["ms", "rgb"], False), (["ms", "rgb"], True)],
+                         ids=["the second gone", "the first gone", "both gone", "both gone at opening"])
+def test_two_folders_and_a_change_that_was_not_made(app, gone, reopened, name, size):
+    """A folder is out of reach, and another one is chosen: it was the project's folder from then on, whatever came next.
+    The tab of a project that could not be opened was then saved in the place of the project, without a root."""
+    t = app.saved(two(app, 3, 4, 1))
+    want = roots(t)
+    for folder in gone:
+        os.rename(os.path.join(app.where, folder), os.path.join(app.where, folder + " away"))
+    app.images("b", name)
+    if reopened:
+        t = app.opened()
+    before = everything(t)
+    app.change_folder(t, "b", size=size)
+    assert everything(t) == before
+    app.saved(t)
+    for folder in gone:
+        os.rename(os.path.join(app.where, folder + " away"), os.path.join(app.where, folder))
+    app.stays(want)
 
 
 @pytest.mark.parametrize("offset, numbers", [(-1, [2, 3, 4, 4]), (1, [1, 2, 3, 4])])
@@ -597,12 +736,17 @@ def test_no_mapping_in_the_current_directory(app):
 SQUARE = [[2.0, 2.0], [20.0, 2.0], [20.0, 20.0], [2.0, 20.0]]
 
 
-def with_crowns(app, images, size, crowns=("oak", "elm")):
+def pixels(images):
     import cv2
     import numpy as np
     for p in images:
         cv2.imwrite(p, np.full((24, 24, 3), 90, np.uint8))
-    t = app.picked(images, size)
+    return images
+
+
+def with_crowns(app, images, size, crowns=("oak", "elm"), tab=None):
+    pixels(images)
+    t = tab or app.picked(images, size)
     t.project_folder = app.project
     t.map_matching_roots()
     t.all_polygons = {c: {p: {"name": c, "root": str(t.root_id_mapping[t.get_root_by_filepath(p)]), "type": "polygon",
@@ -610,6 +754,13 @@ def with_crowns(app, images, size, crowns=("oak", "elm")):
                               "coordinates": {}, "properties": {}} for p in images} for c in crowns}
     t.save_polygons_to_json()
     return app.saved(t)
+
+
+def crowns_in_project_json(app, t):
+    """As an older version saved it: no files of crowns."""
+    d = dict(json.load(open(app.json, encoding="utf-8")), all_polygons=t.all_polygons, polygons_external=False)
+    json.dump(d, open(app.json, "w", encoding="utf-8"))
+    shutil.rmtree(os.path.join(app.project, "polygons"))
 
 
 def crowns(viewer):
@@ -624,6 +775,23 @@ def shown(t, make_viewer, path):
     t.viewer_widgets = [{"viewer": v, "image_data": image}]
     t.load_polygons(v, image)
     return v
+
+
+def seen_twice(t, make_viewer, images):
+    """The crowns of each image, the same at two visits. The files are read in between: they can hold other numbers."""
+    first = [crowns(shown(t, make_viewer, p)) for p in images]
+    for files in t.all_polygons.values():
+        assert all(len(record["points"]) == 4 for record in files.values())
+    assert [crowns(shown(t, make_viewer, p)) for p in images] == first
+    return first
+
+
+def opened_lazily(app):
+    """Opened from the overview of the crowns: their files are read later."""
+    t = app.opened()
+    assert all(isinstance(r, polygon_lod.LazyPolygonRecord) and not r.is_materialised
+               for files in t.all_polygons.values() for r in files.values())
+    return t
 
 
 def number_in_files(app, number):
@@ -696,3 +864,309 @@ def test_a_quick_save_numbers_the_files_of_crowns_by_the_roots_there_are(app):
     app.saved(t)
     files = [os.path.join(app.project, "polygons", "oak_%d_polygons.json" % i) for i in range(5)]
     assert [json.load(open(f, encoding="utf-8"))["root"] for f in files] == ["1", "1", "1", "1", "2"]
+
+
+BOTH = ["elm", "oak"]
+
+
+def test_crowns_of_a_second_folder_that_is_out_of_reach(app, viewer_factory):
+    """Its drive is not plugged in, and the project has no list of its images (an older one). Its crowns are not given
+    to the images of the same names in the first folder."""
+    images = pixels(app.images("ms", "1.tif", "2.tif")) and app.images("rgb", "1.tif", "2.tif")
+    with_crowns(app, images, None, tab=app.two_folders("ms", "rgb", 0))
+    app.rewrite(lambda mapping: {})
+    os.rename(os.path.join(app.where, "rgb"), os.path.join(app.where, "unplugged"))
+    t = app.opened()
+    assert t.thermal_rgb_root_names == []
+    assert plain(t.all_polygons["oak"]) == plain(images)
+
+
+@pytest.mark.parametrize("folders, imported", [(1, False), (2, False), (1, True)],
+                         ids=["one folder", "two folders", "crowns of a shapefile"])
+def test_crowns_after_a_root_was_filtered_out(app, viewer_factory, folders, imported):
+    """The later roots have another number then. The file of a crown, read after that, brought the former one back: the
+    crown was gone at the second visit. Those of the second folder were gone at once."""
+    if folders == 2:
+        t = two(app, 3, 3, 0)
+        images = [p for files in (t.multispectral_image_data_groups, t.thermal_rgb_image_data_groups)
+                  for name in files for p in files[name]]
+        with_crowns(app, images, None, tab=t)
+        out = [p for p in images if "0000" in p]
+    else:
+        images = app.images("a", *["%d.tif" % i for i in range(5)])
+        t = with_crowns(app, images, 2)
+        out = images[:2]
+    if imported:                                            # only their files have a number
+        for record in [r for files in t.all_polygons.values() for r in files.values()]:
+            record["root"] = ""
+        t._write_polygon_overview()
+    t = opened_lazily(app)
+    app.filter_out(t, *out)
+    left = [p for p in images if p not in out]
+    assert seen_twice(t, viewer_factory, left) == [BOTH] * len(left)
+    app.saved(t)
+    assert seen_twice(app.opened(), viewer_factory, left) == [BOTH] * len(left)
+
+
+def test_crowns_after_a_root_was_filtered_out_and_only_ctrl_q(app, viewer_factory):
+    """It writes the file of the changed crown, and the new numbers of all into their overview. The other files have
+    the former number, and opened again these crowns were gone at the second visit."""
+    images = app.images("a", *["%d.tif" % i for i in range(5)])
+    t = with_crowns(app, images, 2)
+    app.filter_out(t, *images[:2])
+    t._mark_polygon_dirty("oak", images[4])
+    t.save_incremental()
+    assert seen_twice(app.opened(), viewer_factory, images[2:]) == [BOTH] * 3
+
+
+@pytest.mark.parametrize("opened", [False, True], ids=["drawn in this session", "opened"])
+def test_crowns_go_to_the_images_of_the_other_folder(app, viewer_factory, opened):
+    """By their file names. The images are in other roots there."""
+    t = with_crowns(app, app.images("a", "1.tif", "2.TIF", "3.tif"), 1)
+    if opened:
+        t = opened_lazily(app)
+    there = pixels(app.images("b", "0.tif", "1.tif", "2.tif", "3.tiff"))
+    t.polygon_manager.set_polygons(t.all_polygons)
+    app.change_folder(t, "b", size=1)
+    assert seen_twice(t, viewer_factory, there) == [[], BOTH, BOTH, BOTH]
+    t.polygon_manager.set_polygons(t.all_polygons)          # (its window is opened: the list was empty)
+    assert t.polygon_manager.list_widget.count() == 2
+    app.saved(t)
+    app.stays(grouped(there, 1))
+    assert seen_twice(app.opened(), viewer_factory, there) == [[], BOTH, BOTH, BOTH]
+
+
+def test_a_crown_changed_just_before_the_folder(app, viewer_factory):
+    """It is not in its file yet, and Ctrl+Q deletes the file of a changed crown that it does not find."""
+    with_crowns(app, app.images("a", "1.tif", "2.tif"), 1)
+    t = opened_lazily(app)
+    pixels(app.images("b", "1.tif", "2.tif"))
+    path = next(p for p in t.all_polygons["oak"] if p.endswith("2.tif"))
+    assert t.all_polygons["oak"][path]["points"]            # (read, then changed)
+    t.all_polygons["oak"][path]["properties"] = {"species": "Quercus"}
+    t._mark_polygon_dirty("oak", path)
+    app.change_folder(t, "b", size=1)
+    t.save_incremental()
+    crown = json.load(open(os.path.join(app.project, "polygons", "oak_2_polygons.json"), encoding="utf-8"))
+    assert crown["properties"] == {"species": "Quercus"}
+
+
+def test_crowns_without_an_image_in_the_other_folder(app, viewer_factory):
+    """The wrong folder, then the right one: nothing is lost, also in a project that was never saved."""
+    images = app.images("a", "1.tif", "2.tif")
+    t = with_crowns(app, images, 1)
+    t.project_folder = ""
+    app.images("wrong", "2.tif", "7.tif")
+    app.change_folder(t, "wrong", size=1)
+    os.rename(os.path.join(app.where, "a"), os.path.join(app.where, "right"))
+    app.change_folder(t, "right", size=2)
+    right = [os.path.join(app.where, "right", n) for n in ("1.tif", "2.tif")]
+    assert seen_twice(t, viewer_factory, right) == [BOTH, BOTH]
+
+
+def test_closed_without_saving_after_a_change_of_folder(app, viewer_factory):
+    """Ctrl+Q had written the crowns, but not the folder: the project opens as it was, and has its crowns."""
+    images = app.images("a", "1.tif", "2.tif", "3.tif")
+    t = with_crowns(app, images, 1)
+    want, here = roots(t), {"Root%d" % n: {"latitude": 1.0 * n, "longitude": 2.0} for n in (1, 2, 3)}
+    t.root_coordinates = dict(here)
+    app.saved(t)
+    t = opened_lazily(app)
+    pixels(app.images("b", "0.tif", "1.tif", "2.tif", "3.tif"))
+    app.change_folder(t, "b", size=1)
+    for path in t.all_polygons["oak"]:
+        t._mark_polygon_dirty("oak", path)
+    t.save_incremental()
+    t = app.opened()
+    assert (roots(t), t.root_coordinates) == (want, here)
+    assert seen_twice(t, viewer_factory, images) == [BOTH] * 3
+
+
+@pytest.mark.parametrize("size, crowns_in", [(2, "their overview"), (1, "their overview"), (2, "their files"), (1, "project.json")])
+def test_a_project_whose_folder_was_moved(app, viewer_factory, size, crowns_in):
+    """"Folder Not Found", then Change Folders Path: the tab knows where the project is, and no more."""
+    t = with_crowns(app, app.images("a", *["%d.tif" % i for i in range(5)]), 2)
+    here = {"Root%d" % n: {"latitude": 1.0 * n, "longitude": 2.0} for n in (1, 2, 3)}
+    t.root_coordinates = dict(here)
+    app.saved(t)
+    if crowns_in == "their files":
+        os.remove(os.path.join(app.project, "polygons", polygon_lod.OVERVIEW_NAME))
+    elif crowns_in == "project.json":
+        crowns_in_project_json(app, t)
+    os.rename(os.path.join(app.where, "a"), os.path.join(app.where, "b"))
+    app.asked.clear()
+    t = app.opened()
+    assert "does not exist" in app.asked[0]
+    before = everything(t)
+    app.change_folder(t, "b", size=None)
+    assert everything(t) == before
+    assert app.change_folder(t, "b", size=size) == ["Select new RGB folder", 2]     # the batch size it was saved with
+    there = [os.path.join(app.where, "b", "%d.tif" % i) for i in range(5)]
+    assert roots(t) == grouped(there, size)
+    assert seen_twice(t, viewer_factory, there) == [BOTH] * 5
+    app.saved(t)
+    t = app.stays(grouped(there, size))
+    assert seen_twice(t, viewer_factory, there) == [BOTH] * 5
+    assert {n: c for n, c in t.root_coordinates.items() if c} == (here if size == 2 else {})
+
+
+@pytest.mark.parametrize("folders", [1, 2])
+def test_ctrl_q_in_the_tab_of_a_project_that_could_not_be_opened(app, viewer_factory, folders):
+    """The crowns of an older project are in project.json only. Ctrl+Q in the empty tab wrote there that it has none."""
+    t = two(app, 2, 2, 0) if folders == 2 else None
+    images = app.images("ms", "1.tif", "2.tif") if t is None else [
+        p for groups in (t.multispectral_image_data_groups, t.thermal_rgb_image_data_groups) for files in groups.values() for p in files]
+    crowns_in_project_json(app, with_crowns(app, images, 1, tab=t))
+    before, path = open(app.json, "rb").read(), os.path.join(app.where, "ms")
+    os.rename(path, path + " away")
+    t = app.opened()
+    app.asked.clear()
+    t.saveQuickAct.trigger()
+    assert len(app.asked) == 1 and "Nothing was saved" in app.asked[0]
+    t._dirty_polygon_roots = {"Root1"}
+    t._autosave_tick()                                      # (it asks nothing: it comes every half minute)
+    assert len(app.asked) == 1 and open(app.json, "rb").read() == before
+    os.rename(path + " away", path)
+    assert seen_twice(app.opened(), viewer_factory, images) == [BOTH] * len(images)
+
+
+def test_ctrl_q_after_the_folder_of_such_a_project_was_chosen_anew(app, viewer_factory):
+    images = app.images("a", "1.tif", "2.tif", "3.tif")
+    crowns_in_project_json(app, with_crowns(app, images, 2))
+    os.rename(os.path.join(app.where, "a"), os.path.join(app.where, "b"))
+    there = [os.path.join(app.where, "b", os.path.basename(p)) for p in images]
+    for visit in range(2):                                  # Ctrl+Q writes the crowns, not the folder: chosen again
+        t = app.opened()
+        app.change_folder(t, "b")
+        assert seen_twice(t, viewer_factory, there) == [BOTH] * 3
+        t.saveQuickAct.trigger()
+        assert len(os.listdir(os.path.join(app.project, "polygons"))) >= 6
+
+
+def test_crowns_stay_with_their_image(app):
+    """Another image has the same file name. A changed batch size gave the crowns of both to the last one."""
+    images = app.images("a", "x.tif", "y.tif") + app.images("b", "x.tif")
+    t = batch(app, with_crowns(app, images, 1), 2)
+    assert plain(t.all_polygons["oak"]) == plain(images)
+
+
+def test_a_crown_of_an_image_taken_out_is_not_given_to_another(app):
+    """Of the same file name, when the project is opened."""
+    taken_out, _, other = images = app.images("a", "x.tif", "y.tif") + app.images("b", "x.tif")
+    t = with_crowns(app, images, 3)
+    for files in t.all_polygons.values():
+        del files[other]
+    t._write_polygon_overview()
+    t = app.opened()
+    app.filter_out(t, taken_out)
+    app.saved(t)
+    assert plain(app.opened().all_polygons["oak"]) == plain(images[:2])
+
+
+# ---- the coordinates in the CSV -----------------------------------------------
+
+READ_IN_BACKGROUND = ProjectTab.compute_root_coordinates_async      # (App has another one)
+
+
+def gps(app):
+    """7.tif of the folder "a" is at latitude 7, that of "b" at 107. Other folders and names without a number: no GPS."""
+    def of(self, path):
+        folder, digits = os.path.basename(os.path.dirname(path)), "".join(c for c in os.path.basename(path) if c.isdigit())
+        return ({"latitude": float(digits) + {"a": 0, "b": 100}[folder], "longitude": -60.0} if digits and folder in "ab"
+                else {"latitude": None, "longitude": None})
+    app.patch.setattr(ProjectTab, "get_gps_coordinates", of)
+    app.patch.setattr(ProjectTab, "_get_exif_data_with_optional_path", lambda self, files, ask=False: {})
+
+
+def in_csv(t):
+    """The latitude of each image in the CSV ("": none). The export leaves the list of coordinates as it is."""
+    t.analysis_options, listed = {}, json.dumps(t.root_coordinates)
+    with open(t.save_polygons_to_csv(options={"processing_params": ("sequential", 1, False)}), encoding="utf-8-sig") as f:
+        found = {(r["File Name"], r["Lat"]) for r in csv.DictReader(f)}
+    assert json.dumps(t.root_coordinates) == listed and len(dict(found)) == len(found)
+    return dict(found)
+
+
+def test_a_root_without_coordinates_has_none_in_the_csv(app):
+    """Root number n got those of the n-th name in the list, and "Root10" comes before "Root2"."""
+    gps(app)
+    images = app.images("a", *["%s.tif" % n for n in ("1", "none", *range(3, 13))])
+    t = with_crowns(app, images, 1, crowns=("oak",))
+    t.compute_root_coordinates()
+    want = {"%d.tif" % n: "%d.0" % n for n in range(1, 13) if n != 2}
+    assert in_csv(t) == dict(want, **{"none.tif": ""})
+    del t.root_coordinates["Root3"]                         # not in the list yet
+    t.root_coordinates["Root11"] = {"latitude": None, "longitude": None}    # not found at the time
+    assert in_csv(t) == dict(want, **{"none.tif": ""})      # both from the image
+
+
+def test_a_list_of_coordinates_under_other_names(app):
+    """The roots were "Selection1", ... once, of ten images each."""
+    gps(app)
+    t = with_crowns(app, app.images("a", *["%s.tif" % n for n in ("1", "2", "3", "none")]), 1, crowns=("oak",))
+    t.root_coordinates = {"Selection%d" % n: {"latitude": 50.0 + n, "longitude": 1.0} for n in range(1, 5)}
+    assert in_csv(t) == {"1.tif": "1.0", "2.tif": "2.0", "3.tif": "3.0", "none.tif": ""}
+
+
+@pytest.mark.parametrize("offset, second", [(0, "d%d.tif"), (1, "d%d.tif"), (-1, "d%d.tif"), (0, "m%d.tif")])
+def test_images_of_the_second_folder_have_the_coordinates_of_their_partner(app, offset, second):
+    """Only the first folder has GPS. A root of the second one without a partner has none."""
+    gps(app)
+    images = app.images("a", *["m%d.tif" % n for n in (1, 2, 3)]) + app.images("rgb", *[second % n for n in (1, 2, 3)])
+    t = with_crowns(app, images, 1, crowns=("oak",), tab=app.two_folders("a", "rgb", offset))
+    want = {second % n: "%d.0" % (n - offset) if 1 <= n - offset <= 3 else "" for n in (1, 2, 3)}
+    want.update({"m%d.tif" % n: "%d.0" % n for n in (1, 2, 3)})
+    assert in_csv(t) == want                                # (the save of the crowns has filled the list)
+    t.root_coordinates = {}
+    assert in_csv(t) == want
+
+
+def test_images_of_the_second_folder_with_coordinates_of_their_own(app):
+    gps(app)
+    images = app.images("a", "m1.tif", "m2.tif") + app.images("b", "d1.tif", "d2.tif")
+    t = with_crowns(app, images, 1, crowns=("oak",), tab=app.two_folders("a", "b", 1))
+    t.root_coordinates = {name: {"latitude": n, "longitude": 1.0} for n, name in enumerate(t.multispectral_root_names, 1)}
+    assert in_csv(t) == {"m1.tif": "1", "m2.tif": "2", "d1.tif": "101.0", "d2.tif": "102.0"}
+
+
+def test_coordinates_after_a_changed_batch_size(app):
+    """Root2 has other images then. It kept the place of the former ones, also in the project that was saved."""
+    gps(app)
+    t = with_crowns(app, app.images("a", *["%d.tif" % n for n in range(1, 8)]), 3, crowns=("oak",))
+    assert in_csv(t) == {"%d.tif" % n: str(float((n - 1) // 3 * 3 + 1)) for n in range(1, 8)}     # one place for a root
+    batch(app, t, 3)
+    assert [t.root_coordinates[r]["latitude"] for r in t.root_names] == [1.0, 4.0, 7.0]     # the same images
+    batch(app, t, 1)
+    assert in_csv(t) == {"%d.tif" % n: "%d.0" % n for n in range(1, 8)}
+    app.saved(t)
+    t = app.opened()
+    t.compute_root_coordinates()                            # (as Save project does; known ones are not looked for)
+    assert [t.root_coordinates[r]["latitude"] for r in t.root_names] == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+
+def test_coordinates_still_being_read_when_the_batch_size_changes(app):
+    """File > Save project reads them in the background. The new Root2 got those of the former one, for good."""
+    gps(app)
+    images = app.images("a", *["%d.tif" % n for n in range(1, 8)])
+    for size, listed in ((3, [1.0, 4.0, 7.0]), (1, [None] * 7)):
+        t = with_crowns(app, images, 3, crowns=("oak",))
+        t.root_coordinates = {}
+        assert READ_IN_BACKGROUND(t).wait(20000)            # through, but the window has not been told yet
+        if size != 3:
+            batch(app, t, size)
+        QtWidgets.QApplication.processEvents()
+        for found in (t.root_coordinates, json.load(open(app.json, encoding="utf-8"))["root_coordinates"]):
+            assert [found.get(r, {}).get("latitude") for r in t.root_names] == listed
+        assert in_csv(t) == {"%d.tif" % n: str(float((n - 1) // size * size + 1)) for n in range(1, 8)}
+
+
+def test_coordinates_of_other_images_opened_in_the_same_tab(app):
+    """Root1 of the next folder kept the place of the Root1 before it."""
+    gps(app)
+    t = with_crowns(app, app.images("a", "1.tif", "2.tif"), 1, crowns=("oak",))
+    assert in_csv(t) == {"1.tif": "1.0", "2.tif": "2.0"}
+    images = app.images("b", "1.tif", "2.tif")
+    t.open_image_paths(images, 1, root_prefix="Root", sort=False)
+    assert not t.root_coordinates
+    with_crowns(app, images, 1, crowns=("oak",), tab=t)
+    assert in_csv(t) == {"1.tif": "101.0", "2.tif": "102.0"}

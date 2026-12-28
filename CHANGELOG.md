@@ -131,6 +131,25 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   found (an unplugged drive), an empty tab stayed, and answering *Yes* to "save before closing?" wrote
   that empty tab over the project: no folder, no roots. Nothing is saved from such a tab now, and a
   message says so.
+- **File > Change Folders Path shows the images of the new folder.** In a project with one folder the
+  roots kept the images of the old one, also after the project was saved and opened again. Now they
+  hold those of the new folder, in batches of the size asked for, and crowns go to the images of the
+  same file name. A crown without one is kept but not drawn, and is back when a folder with its image
+  is chosen. A project whose folder was not found gets its crowns, batch size and coordinates back too.
+  Cancelling, or choosing a folder without images, changes nothing.
+- **Crowns no longer vanish after Filter Similar Images took out a whole root.** The later roots have
+  another number then, but the file of a crown brought its old one back, and from the second visit on
+  the crown was not drawn until the project was opened again.
+- **The quick Save no longer deletes the crowns of an older project whose folder was not found.** Such a
+  project can have its crowns in project.json only, and *Save* in the toolbar of its empty tab, or the
+  autosave, wrote the empty tab over them. Nothing is written now, and *Save* says so.
+- **The CSV no longer gives an image the coordinates of another root.** A root without coordinates got
+  those of another one, picked by its number from the sorted names ("Root10" comes before "Root2").
+  *Lat* and *Long* are now those of the root, of its images, or of the root paired with it in the other
+  folder; without any, the cells are empty. Roots also kept their former coordinates after *Change Batch
+  Size*, and when other images were opened in the same tab; they are read again now. A project already
+  saved with wrong ones keeps them: change its batch size to another number and back, then File > Save
+  Project.
 - **A Polygon Manager filter now holds across CanoPie.** The polygons a *Filter & Color* left
   out dropped out of the viewers and of the Polygon Manager's and ML manager's lists, but the
   annotator still listed them, the Find canopy window still offered them, and CSV export and the
