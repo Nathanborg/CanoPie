@@ -618,7 +618,8 @@ def test_a_root_without_partner_between_others(app):
         return m
     app.rewrite(second_alone)
     rows, _, _ = want = roots(app.opened())
-    assert [row[3] and os.path.basename(row[3][0]) for row in rows] == ["dji_0000_t.jpg", [], "dji_0002_t.jpg"]
+    first, third = plain(["DJI_0000_T.jpg", "DJI_0002_T.jpg"])       # (small letters on Windows only)
+    assert [row[3] and os.path.basename(row[3][0]) for row in rows] == [first, [], third]
     app.stays(want)
 
 
