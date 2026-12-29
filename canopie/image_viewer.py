@@ -2429,6 +2429,11 @@ class ImageViewer(QtWidgets.QGraphicsView):
     # Global overlay toggle state across all viewers
     overlays_muted = False
 
+    # The zoom that "Fix" shares is that of the grid. In the project's own window, whose viewers are larger, it is this many
+    # times as large, so that all viewers show the same part of their image (own_window.py).
+    fix_scale = 1.0
+    _detail_due = False
+
     def __init__(self, parent=None):
         super(ImageViewer, self).__init__(parent)
         self._labels_visible = False   # see EditablePolygonItem.__init__
@@ -3868,7 +3873,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
                  try:
                      cur = self.current_zoom_factor() if hasattr(self, "current_zoom_factor") else None
                      if cur:
-                         _ZoomBar._fixed_zoom = cur
+                         _ZoomBar._fixed_zoom = cur / self.fix_scale
                          # Store center (0.5, 0.5 for fit)
                          _ZoomBar._fixed_center_norm = (0.5, 0.5)
                          
@@ -3914,7 +3919,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
         """Apply the fixed zoom level and scroll position from _ZoomBar."""
         if _ZoomBar._fixed_zoom is None:
             return
-        z = _ZoomBar._fixed_zoom
+        z = _ZoomBar._fixed_zoom * self.fix_scale
         center_norm = _ZoomBar._fixed_center_norm
         h_ratio = _ZoomBar._fixed_hscroll
         v_ratio = _ZoomBar._fixed_vscroll
@@ -4068,6 +4073,10 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 logging.debug(f"[ImageViewer] stretch to view failed: {e}")
 
     def _trigger_highres_update(self):
+        # Behind another tab of the project's own window (own_window.py): when it comes to the front, see changeEvent.
+        self._detail_due = not self.isEnabled()
+        if self._detail_due:
+            return
         if self.layer_items:
             self.view_changed.emit()
         if not getattr(self, "_highres_enabled", False):
@@ -4081,6 +4090,11 @@ class ImageViewer(QtWidgets.QGraphicsView):
             timer.timeout.connect(self._on_highres_timer_timeout)
             self._highres_timer = timer
         timer.start()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.EnabledChange and self._detail_due:
+            self._trigger_highres_update()
 
     def _on_highres_timer_timeout(self):
         if not getattr(self, "_highres_enabled", False):
@@ -4429,7 +4443,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
             
             # Update fixed state for synced viewers
             if _ZoomBar._zoom_sync_enabled and not _ZoomBar._applying_fixed_zoom:
-                _ZoomBar._fixed_zoom = new_zoom
+                _ZoomBar._fixed_zoom = new_zoom / self.fix_scale
                 _ZoomBar._store_scroll_position(self)
 
             # NOTE: temp_drawing_item's pen is cosmetic (constant 2 DEVICE
@@ -9560,7 +9574,7 @@ class _ZoomBar(QtWidgets.QFrame):
         
         # Update the fixed zoom and center
         if _ZoomBar._zoom_sync_enabled:
-            _ZoomBar._fixed_zoom = zoom_factor
+            _ZoomBar._fixed_zoom = zoom_factor / self._view.fix_scale
             _ZoomBar._store_scroll_position(self._view)
             _ZoomBar._align_anchor_from(self._view)  # viewer alignment: where it looks
             
@@ -9594,10 +9608,11 @@ class _ZoomBar(QtWidgets.QFrame):
                         continue                 # aligned: the same ground
                     # Suppress sync timer to prevent infinite ping-pong loops
                     viewer._suppress_sync = True
+                    zoom = zoom_factor / self._view.fix_scale * viewer.fix_scale
                     try:
                         # Apply zoom
                         if hasattr(viewer, "set_zoom_factor"):
-                            viewer.set_zoom_factor(zoom_factor, anchor=QtWidgets.QGraphicsView.AnchorViewCenter)
+                            viewer.set_zoom_factor(zoom, anchor=QtWidgets.QGraphicsView.AnchorViewCenter)
                         
                         # Apply center
                         if center_norm:
@@ -9618,8 +9633,8 @@ class _ZoomBar(QtWidgets.QFrame):
                         # Update the zoom bar UI if present
                         zb = getattr(viewer, "_zoombar", None)
                         if zb and not sip.isdeleted(zb):
-                            zb._set_slider_from_zoom(zoom_factor)
-                            zb._update_label(zoom_factor)
+                            zb._set_slider_from_zoom(zoom)
+                            zb._update_label(zoom)
                     finally:
                         if not sip.isdeleted(viewer):
                             viewer._suppress_sync = False

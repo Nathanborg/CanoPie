@@ -70,6 +70,22 @@ the grid goes to the root it was last put on.
 - **Show Map** places the roots on a map when the images carry GPS.
 - **File > Save Project** writes `project.json`; polygons are saved as you go.
 
+### One image at a time, on the whole screen
+
+**F11**, or ❐ beside the name of an image, moves the project into a window of its own, maximized,
+with a tab for each image of the root. Drawing, the right-click menus and the buttons are the same
+there.
+
+| To | Do this |
+|---|---|
+| see another image of the root | click its tab, or press **W** / **S** |
+| go to another root | **Previous** / **Next**, the slider, or **A** / **D** |
+| see the images side by side again | press **F11** again, close the window, or press *Bring it back* in the main window |
+
+With **Fix** on (on the zoom bar), all tabs show the same place at the same zoom: change the tab to
+compare the dates of a crown. A polygon picked in the Polygon Manager brings its image to the front.
+Another project can stay open in the main window meanwhile.
+
 ## 4. Open images from one or two folders
 
 Projects start from image folders:

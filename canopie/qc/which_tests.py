@@ -47,6 +47,7 @@ MODULE_MARKERS = {
     "layer_align.py":             ["viewer", "polygons"],      # (with the window of the viewer alignment)
     "layer_values.py":            ["extraction", "io", "ml", "viewer"],
     "remove_image.py":            ["viewer", "polygons", "io"],
+    "own_window.py":              ["viewer", "polygons"],
     "layers_panel.py":            ["viewer", "polygons"],      # (Find canopy lists its frames in it)
     "dropped_images.py":          ["io", "viewer"],
     "canopy_browser.py":          ["polygons"],

@@ -45,6 +45,7 @@ main.py
               │     ├── layer_align.py    a layer aligned to the image under it: by its spots, or dragged into place
               │     └── layer_values.py   the polygons and the mouse on a layer's own pixels: CSV, tables, Inspect (no Qt)
               ├── remove_image.py         an image taken out of CanoPie, its file kept; undoable
+              ├── own_window.py           a project in a window of its own, a tab per image; the grid of a root
               ├── canopy_finder_dialog.py Find canopy in other images (dialog, worker, saved records, overlay)
               │     ├── canopy_finder.py  the search: georeference -> geo prior -> registration (no Qt)
               │     ├── canopy_finder_meta.py  EXIF/XMP camera fields, flat EXIF footprint, shared EXIF cache
@@ -78,7 +79,7 @@ fast functions (wrapped in try/except — the app runs without NumExpr/Numba ins
 
 ## The control flow (how a session works)
 
-1. **MainWindow** owns a `QTabWidget`. Each tab is a **ProjectTab** (one "project").
+1. **MainWindow** owns a `QTabWidget` (`own_window.Projects`). Each tab is a **ProjectTab** (one "project").
    Menus/toolbar actions in MainWindow almost always just delegate to
    `self.get_current_tab().<method>()` — MainWindow is a thin router; the real logic
    lives in ProjectTab.
@@ -920,6 +921,20 @@ of the roots or their images call `remove_image.changed(tab, images)`: it renews
 `root_mapping.json` too (a project opens with what that file lists), and gives the polygons the number their root has now.
 `load_polygons` hides a polygon whose number is not that of its image's root.
 
+**A project in its own window** (`own_window.py`; F11, or ❐ beside the name of an image). The ProjectTab itself moves into
+an `OwnWindow`, with its toolbar, its keys and its viewers, and each image of the root becomes a tab (`Pages`). In the main
+window a `StandIn` keeps its place.
+- `MainWindow.tab_widget` gives out the project in the place of its stand-in (`widget`, `currentWidget`, `indexOf`). Go over
+  the projects with these, not over the children of the tab widget.
+- After a change of `viewer_widgets` call `own_window.place(project)`: it puts the images into the grid or into the tabs.
+- The images lie on top of each other, each as large as the window, so what fits, aligns or shares the views works on them as
+  in the grid. To Qt the covered ones are visible as well. They are disabled: the image the user looks at is
+  `isVisible() and isEnabled()`, and a covered one reads its sharp detail when it comes to the front. Where something begins
+  on a viewer, or is to be seen on some, call `own_window.to_front(*viewers)`: the first of them comes to the front, unless
+  one of them is there already.
+- `_ZoomBar._fixed_zoom` stays the zoom of the grid. A viewer there shows `viewer.fix_scale` times that, so that a project in
+  the main window beside it shows the same part of its images.
+
 ## Where to start for common tasks
 
 | Task | Start here |
@@ -934,6 +949,7 @@ of the roots or their images call `remove_image.changed(tab, images)`: it renews
 | Change how a layer is stretched, or aligned to its image | `layer_look.LayerLook`; `layer_align.LayerAlignment` (by its spots), `layer_align.PlaceByHand` |
 | Read the georeference of a GeoTIFF | `raster_reader.geo_transform`, `shapefile_io.geotiff_crs`; `canopy_finder.georef` has both |
 | Take an image or a root out of a project | `remove_image.py`; after changing the lists of roots yourself, `remove_image.changed` |
+| Put the images of a root on screen in another way | `own_window.py`: `place` (the grid or the tabs), `Pages` (the tabs) |
 | Change what dropping images does | `ProjectTab._open_dropped`, `dropped_images.DroppedImagesDialog` |
 | Change how the lists of polygons behave | `polygon_list.PolygonList` (every window but the Polygon Manager and the Annotator); what is selected with what: `rows_picked`, `highlight_rows` in `polygon_manager.py` |
 | Add/adjust an image edit | `image_editor_dialog.py` + `ProjectTab.apply_aux_modifications` / `_apply_ax_to_raw` + `.ax` schema |

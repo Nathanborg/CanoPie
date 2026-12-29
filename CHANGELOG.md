@@ -39,6 +39,11 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
     **Apply** lays the ticked ones.
   - A layer is drawn from its file, without the edits of the Image Editor. When it is an image of the project too, it
     is measured with them, as in its own rows.
+- **A project in its own window**: **F11**, or ❐ beside the name of an image, moves the project into a window of its own,
+  maximized, with a tab for each image of the root. The root changes as in the grid (*Previous* / *Next*, the slider,
+  **A** / **D**), the image with a click on its tab or **W** / **S**. With **Fix** on, all tabs show the same place at the
+  same zoom. F11 again, or closing the window, brings the project back. Nothing is read again on the way, and only the
+  tab in front reads sharp detail. Another project can stay open in the main window beside it.
 - **Remove an image from CanoPie**: ✕ beside its name, or right-click > *Remove this image from CanoPie*. The file stays
   on the disk. When polygons are drawn on the image you are asked whether to keep them, and **Ctrl+Z** brings the image
   back. The other viewers keep their zoom and their layers, and the image stays out when the project is opened again.

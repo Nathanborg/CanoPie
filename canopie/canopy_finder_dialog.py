@@ -28,6 +28,7 @@ import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import canopy_finder as CF
+from . import own_window
 
 
 def search_workers(requested=None):
@@ -6948,6 +6949,7 @@ def show_in_grid(pt, fp, points, ref, _tries=0):
     """Zoom the grid viewer showing `fp` onto the crown, loading its root first."""
     v = live_viewer_for(pt, fp)
     if v is not None and getattr(v, "_image", None) is not None:
+        own_window.to_front(v)
         zoom_viewer_to(pt, v, points, ref)
         return
     if _tries == 0:

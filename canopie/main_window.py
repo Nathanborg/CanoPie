@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
 import csv  # NEW
 
 # --- your modules
+from . import own_window
 from .project_tab import ProjectTab
 
 # (optional) keep this: prevent basicConfig from adding FileHandlers
@@ -151,7 +152,7 @@ class MainWindow(QMainWindow):
         self.setGeometry(100, 100, 1200, 800)
 
         # Create the QTabWidget for managing tabs
-        self.tab_widget = QTabWidget()
+        self.tab_widget = own_window.Projects()
         self.setCentralWidget(self.tab_widget)
 
         # Add a default tab
@@ -713,8 +714,15 @@ class MainWindow(QMainWindow):
                 tab._flush_dirty_polygons()     # (edits wait a moment for their file; the project may be opened again at once)
             if getattr(tab, "_viewer_layers", None) is not None:
                 tab._viewer_layers.close()      # (so do its layers)
+            own_window.bring_back(tab)
             self.tab_widget.removeTab(current_index)
             logging.info(f"Closed tab: {project_name}")
+
+    def closeEvent(self, event):
+        """The projects in windows of their own close with this one."""
+        for index in range(self.tab_widget.count()):
+            own_window.bring_back(self.tab_widget.widget(index))
+        super().closeEvent(event)
 
     def get_current_tab(self):
         current_widget = self.tab_widget.currentWidget()

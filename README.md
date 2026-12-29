@@ -80,6 +80,11 @@ pip install .
 canopie
 ```
 
+### One image at a time, on the whole screen
+**F11**, or ❐ beside the name of an image, moves the project into a window of its own, maximized, with a tab for each image
+of the root. Change the root as before, and the image with a click on its tab or **W** / **S**; with **Fix** on, all tabs
+show the same place. Press F11 again or close the window to have the images side by side.
+
 ### Several images over each other (layers)
 Drop an image on a viewer and choose *Put inside*, or use the layers button beside ⌖: GeoTIFFs, TIFF stacks, JPEG,
 PNG and raw drone frames are laid over the viewer's image, each in its place. Press a name in the list on the viewer to

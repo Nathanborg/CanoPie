@@ -138,6 +138,9 @@ FEATURE_MAP = {
     "test_remove_image": (
         "An image taken out of CanoPie",
         "the other windows stay, its polygons kept or not, whole roots, two folders, Ctrl+Z, saved project"),
+    "test_own_window": (
+        "A project in its own window",
+        "a tab per image, other roots, the shared zoom, what goes to one image, two projects, its windows, back, closing"),
     "test_refresh_viewer": (
         "Refresh Viewer with many crowns",
         "writes only what was changed, the overview later in the background; one window's crowns after the other"),

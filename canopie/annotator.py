@@ -53,6 +53,7 @@ import uuid
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+from . import own_window
 from .polygon_manager import PolygonManager, follow_keyboard_rows, norm_fp
 
 SCHEMA_VERSION = 2
@@ -2212,6 +2213,7 @@ class Annotator(PolygonManager):
             self._mark_viewers(filepath)
             w, viewer = self._viewer_for(filepath)
             if viewer is not None:
+                own_window.to_front(viewer)
                 rect = None
                 try:
                     rect = self._get_polygon_scene_rect(w, viewer, group)

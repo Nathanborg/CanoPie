@@ -61,7 +61,7 @@ logging.basicConfig = _no_file_basicConfig
 # Import necessary classes from our package
 from .machine_learning_manager import MachineLearningManager
 from .loaders import ImageProcessor
-from . import polygon_lod
+from . import own_window, polygon_lod
 
 from .utils import *
 
@@ -1047,6 +1047,8 @@ def polygons_in_view(project_tab, cache=None):
         if v is None:
             continue
         try:
+            if not v.isEnabled():       # behind another tab of the project's own window
+                continue
             items = v.get_all_polygons()
             sig = (drawn, len(items), id(items[0]) if items else 0, id(items[-1]) if items else 0)
             hit = cache.get(id(v)) if cache is not None else None
@@ -1093,7 +1095,7 @@ def views_key(project_tab):
             r = v.mapToScene(v.viewport().rect()).boundingRect()
             fp = getattr(getattr(v, "image_data", None), "filepath", None)
             key.append((id(v), fp, round(r.left()), round(r.top()), round(r.width()), round(r.height()),
-                        len(getattr(v, "polygons", None) or ())))
+                        len(getattr(v, "polygons", None) or ()), v.isEnabled()))
         except RuntimeError:
             continue
     return tuple(key) + ((getattr(project_tab, "_polygons_drawn", 0),) if key else ())
@@ -1881,6 +1883,7 @@ class PolygonManager(QtWidgets.QDialog):
         # with zoom_to_groups below -- see its docstring: this is pan-only
         # by design, it never changes the current zoom level.
         if center:
+            shown = []
             for vw_widget, viewer in self._iter_viewers():
                 r = self._get_polygon_scene_rect(vw_widget, viewer, group_name)
                 logging.debug(f"_select_group_in_viewers: group={group_name}, rect={r}")
@@ -1889,6 +1892,8 @@ class PolygonManager(QtWidgets.QDialog):
                 # "no rect at all" is skipped.
                 if r is not None:
                     viewer.smart_zoom_to_scene_rect(r)
+                    shown.append(viewer)
+            own_window.to_front(*shown)
 
     def _get_polygon_scene_rect(self, viewer_widget, viewer, group_name, _keys=None):
         """
@@ -4027,7 +4032,8 @@ class PolygonManager(QtWidgets.QDialog):
         need the polygon drawn)."""
         found = self._group_items(group)
         if found:
-            viewer, it = found[0]
+            viewer, it = next((f for f in found if f[0].isEnabled()), found[0])     # (the image in front, if it is on it)
+            own_window.to_front(viewer)
             fn(viewer, it)
             return True
         parent = self.parent()
@@ -4324,6 +4330,7 @@ class PolygonManager(QtWidgets.QDialog):
         if not groups:
             return
         parent = self.parent()
+        shown = []
         for vw_widget, viewer in self._iter_viewers():
             combined = None
             _idata = vw_widget.get("image_data") if isinstance(vw_widget, dict) else None
@@ -4357,6 +4364,7 @@ class PolygonManager(QtWidgets.QDialog):
                         combined = QtCore.QRectF(x0, y0, x1 - x0, y1 - y0)
 
             if combined is not None:
+                shown.append(viewer)
                 logging.info(f"zoom_to_groups: combined rect center=({combined.center().x():.1f}, {combined.center().y():.1f})")
                 # A near-zero-area combined rect (a single point, or several
                 # points with no real polygon among them) has no natural
@@ -4375,6 +4383,7 @@ class PolygonManager(QtWidgets.QDialog):
                     except Exception:
                         logging.debug("zoom_to_groups: polygon_basis_hw failed", exc_info=True)
                     viewer.smart_fit_to_scene_rect(combined, native_hw)
+        own_window.to_front(*shown)
 
 
     def _export_shapefile(self, groups):

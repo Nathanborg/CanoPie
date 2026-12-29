@@ -32,7 +32,7 @@ CANOPIE_MODULES = [
     "image_data", "image_editor_dialog", "image_viewer", "layer_align", "layer_look", "layer_values", "layers_panel",
     "lazy_analysis",
     "loaders", "log_window", "machine_learning_manager", "main_window",
-    "ml_augmentation", "ml_augmentation_options_dialog", "nodata", "patch_dialog",
+    "ml_augmentation", "ml_augmentation_options_dialog", "nodata", "own_window", "patch_dialog",
     "performance", "phenocam_filter", "polygon_bulk", "polygon_list", "polygon_lod", "polygon_manager", "portal_finder_dialog",
     "project_import", "project_tab", "random_shapes_dialog", "random_shapes_generator", "raw_frames",
     "root_mapping",

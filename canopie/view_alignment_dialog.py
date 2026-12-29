@@ -25,6 +25,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import canopy_finder as CF
 from . import canopy_finder_dialog as D
+from . import own_window
 from . import view_alignment as VA
 
 __all__ = ["AlignmentDialog", "PolygonRefitDialog", "ClickSpotsMode"]
@@ -1023,6 +1024,7 @@ class ClickSpotsMode(QtCore.QObject):
         self.label.show()
         viewer.viewport().installEventFilter(self)
         viewer.installEventFilter(self)
+        own_window.to_front(viewer)
         viewer.setFocus()
 
     def _update_label(self):

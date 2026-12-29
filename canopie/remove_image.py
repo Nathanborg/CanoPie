@@ -15,9 +15,7 @@ import os
 
 from PyQt5 import QtCore, QtWidgets
 
-
-#: images side by side in the window of a root (as ProjectTab.display_image_group has them)
-COLUMNS = 5
+from . import own_window
 
 
 def _key(path):
@@ -197,11 +195,8 @@ def _drop_windows(tab, path=None):
         r["container"].hide()
         r["container"].deleteLater()
     whole = [r for r in tab.viewer_widgets if _whole(r["viewer"])] if gone else []
-    for r in tab.viewer_widgets if gone else ():
-        grid.removeWidget(r["container"])
-    for n, r in enumerate(tab.viewer_widgets if gone else ()):
-        r["band_index"] = n + 1
-        grid.addWidget(r["container"], n // COLUMNS, n % COLUMNS)
+    if gone:
+        own_window.place(tab)
     if whole:
         QtCore.QTimer.singleShot(0, lambda: _fit(tab, whole))            # (once they have their new size)
 

@@ -7538,6 +7538,9 @@ class ProjectTab(QtWidgets.QWidget):
         self.rectZoomAct.setToolTip("R - Right-click and drag in the viewer to draw a rectangle, then release to zoom into that area")
         self.addAction(self.rectZoomAct)
 
+        from . import own_window
+        own_window.keys(self)
+
         # Tooltips that show ONLY shortcuts on hover
         def _shortcuts_only(act: QtWidgets.QAction):
             sc = act.shortcut().toString() if act.shortcut() else ""
@@ -7967,7 +7970,8 @@ class ProjectTab(QtWidgets.QWidget):
              if hasattr(self, "viewer_widgets") and self.viewer_widgets:
                  # Prefer the first viewer as representative source
                  # We need to grab the GLOBAL Fixed Zoom state from the current visual state
-                 first_rec = self.viewer_widgets[0]
+                 # (in the tabs of the project's own window: the one in front, the others are disabled)
+                 first_rec = next((r for r in self.viewer_widgets if r['viewer'].isEnabled()), self.viewer_widgets[0])
                  v = first_rec.get('viewer') if isinstance(first_rec, dict) else None
                  if v and hasattr(v, "_zoombar") and v._zoombar:
                      # Update the fixed center global state
@@ -10058,7 +10062,8 @@ class ProjectTab(QtWidgets.QWidget):
             at, chosen = QtGui.QCursor.pos(), None
             for t, v in waiting:
                 t.stop()
-                if chosen is None and not sip.isdeleted(v) and v.isVisible() and v.rect().contains(v.mapFromGlobal(at)):
+                if (chosen is None and not sip.isdeleted(v) and v.isVisible() and v.isEnabled()
+                        and v.rect().contains(v.mapFromGlobal(at))):
                     chosen = t
             if waiting:
                 (chosen or waiting[0][0]).start()
@@ -11859,7 +11864,7 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception:
             pass
         if image_path is None and loaded_viewers:
-            active_viewer, image_path = loaded_viewers[0]
+            active_viewer, image_path = next((r for r in loaded_viewers if r[0].isEnabled()), loaded_viewers[0])
 
         if not image_path or not os.path.exists(image_path):
             QtWidgets.QMessageBox.warning(self, "No Image", "No active image to sample from.")
@@ -25531,6 +25536,8 @@ class ProjectTab(QtWidgets.QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+        from . import own_window
+        own_window.clear(self)
 
     def matching_roots_dialog(self):
         """
@@ -27444,7 +27451,7 @@ class ProjectTab(QtWidgets.QWidget):
                         zb._btn_fix.setChecked(True)
                 ref_v = self.get_viewer_by_filepath(reference_fp)
                 if ref_v is not None:
-                    _ZoomBar._fixed_zoom = ref_v.current_zoom_factor()
+                    _ZoomBar._fixed_zoom = ref_v.current_zoom_factor() / ref_v.fix_scale
                     _ZoomBar._store_scroll_position(ref_v)
         except Exception as e:
             logging.debug(f"[view alignment] could not switch Fix on: {e}")
@@ -28991,17 +28998,10 @@ class ProjectTab(QtWidgets.QWidget):
              
         self.viewer_widgets = []
 
-        # Determine grid size
-        num_images = len(image_data_list)
-        grid_cols = 5  # Adjust columns as needed
-        grid_rows = (num_images + grid_cols - 1) // grid_cols
-        positions = [(i, j) for i in range(grid_rows) for j in range(grid_cols)]
-        positions = positions[:num_images]
-
         # Build all widgets with updates still disabled
-        from . import remove_image
+        from . import own_window, remove_image
         local_viewers = []
-        for idx, (position, image_data) in enumerate(zip(positions, image_data_list)):
+        for idx, image_data in enumerate(image_data_list):
             label = QLabel(os.path.basename(image_data.filepath))
             label.setAlignment(Qt.AlignCenter)
             label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
@@ -29059,9 +29059,10 @@ class ProjectTab(QtWidgets.QWidget):
             v_layout = QVBoxLayout(container)
             v_layout.setSpacing(1)
             v_layout.setContentsMargins(1, 1, 1, 1)
-            header = QHBoxLayout()                      # its name, and the × that takes it out
+            header = QHBoxLayout()                      # its name, the ❐ that opens the project's own window, and the × that takes it out
             header.setSpacing(0)
             header.addWidget(label, 1)
+            header.addWidget(own_window.button(self, viewer))
             header.addWidget(remove_image.button(self, viewer))
             v_layout.addLayout(header)
             v_layout.addWidget(viewer)
@@ -29074,10 +29075,10 @@ class ProjectTab(QtWidgets.QWidget):
                 'band_index': idx + 1
             }
             local_viewers.append(vw_rec)
-            self.image_grid_layout.addWidget(container, position[0], position[1])
 
         # Swap in the new list at once
         self.viewer_widgets = local_viewers
+        own_window.place(self)                          # in the grid, or in the tabs of the project's own window
 
         # ============================================================
         # Render pipeline — PARALLEL for cache misses
@@ -36424,7 +36425,7 @@ class ProjectTab(QtWidgets.QWidget):
             for w in getattr(self, "viewer_widgets", []) or []:
                 v = w.get("viewer")
                 idata = w.get("image_data")
-                if v is not None and idata is not None and getattr(idata, "filepath", None):
+                if v is not None and v.isEnabled() and idata is not None and getattr(idata, "filepath", None):
                     out.append((v, idata.filepath))
             return out
 

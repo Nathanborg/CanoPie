@@ -37,6 +37,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import ax_geometry as G
 from . import canopy_finder as CF
+from . import own_window
 from . import viewer_layers as VL
 from .layer_look import LayerLook
 from .layers_panel import LayerLine, LayersPanel
@@ -1387,6 +1388,7 @@ class ViewerLayers(QtCore.QObject):
             return None
         if self.hand is not None:
             self.hand.done()
+        own_window.to_front(viewer)
         self.hand = PlaceByHand(self, viewer, main, key)
         return self.hand
 
@@ -1621,7 +1623,7 @@ class LayersWindow(QtWidgets.QDialog):
     NAME, OPACITY, PROJECTION, SAID = range(4)
 
     def __init__(self, layers):
-        super().__init__(layers.tab.window())
+        super().__init__(layers.tab)               # (it goes with the project to its own window and back)
         self.setWindowFlags(self.windowFlags() & ~QtCore.Qt.WindowContextHelpButtonHint)
         self.setWindowTitle("Layers")
         wide = self.fontMetrics().horizontalAdvance
