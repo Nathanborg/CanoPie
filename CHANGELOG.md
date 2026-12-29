@@ -215,9 +215,6 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 - **Opening one image after a folder shows it.** With one root open, a file dropped or opened next left the tab empty:
   the root was looked up among the names of the one before.
 - **A dropped folder without images leaves the tab as it was**; it emptied it.
-- **CanoPie no longer closes by itself after the small pictures of the root slider were made.** They are made in the
-  background when a folder is opened. If Python cleaned up its memory while the last message about them was still on
-  its way to the window, the program crashed. That took an unlucky moment, so it looked like chance.
 - **A project keeps its viewer alignments (⌖).** Those made before the first save, or before the project was saved in
   another folder, did not get into it. And in a tab that had held another project, the alignments of that one stayed:
   those of the loaded project were not used, and the next alignment made there replaced them in its `global.ax`.
@@ -256,6 +253,54 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   that log now goes in the temporary folder, so the export's working folder is removed again.
   The QC suite's own crash log, and the occasional exit code 139 its notes put down to a native
   race, came from the same thing.
+- **A project opens with exactly the images, roots and pairs it was saved with.** At opening,
+  `root_mapping.json` took the place of the images listed in `project.json`, though it could be older
+  or say less. Of 328 projects on one computer, 30 opened otherwise than they were saved:
+  - two folders with an offset above 0: every pair was shifted by the offset once more, and a full
+    save would have kept the wrong pairs (20 projects);
+  - two folders and a mapping written by an early version: no root had a partner (3 projects);
+  - a changed batch size or folder was undone (a project of 16 roots opened with 7);
+  - an image from another folder than the first of its root was looked for in that first folder: with
+    two files of one name, one image was shown twice;
+  - roots of the second folder without a partner were dropped, so a later offset could not reach them.
+
+  Crowns come back too: one whose root number was not that of its image was loaded but not drawn (1,647
+  of 2,069 in one project). A second folder that is out of reach, on an unplugged drive for instance,
+  keeps its place in the project. A project never saved no longer leaves a `root_mapping.json` in the
+  current directory.
+- **A project that could not be opened is no longer replaced by an empty one.** When its folder was not
+  found (an unplugged drive), an empty tab stayed, and answering *Yes* to "save before closing?" wrote
+  that empty tab over the project: no folder, no roots. Nothing is saved from such a tab now, and a
+  message says so.
+- **File > Change Folders Path shows the images of the new folder.** In a project with one folder
+  the roots kept the images of the old one, also after the project was saved and opened again. Now
+  they hold those of the new folder, in batches of the size asked for, and crowns go to the images
+  of the same file name. A crown without one is kept but not drawn, and is back when a folder with
+  its image is chosen. The layers over an image and the alignments (⌖) go along too. A project whose
+  folder was not found gets its crowns, batch size and coordinates back too. Cancelling, or choosing
+  a folder without images, changes nothing.
+- **Crowns no longer vanish after Filter Similar Images took out a whole root.** The later roots have
+  another number then, but the file of a crown brought its old one back, and from the second visit on
+  the crown was not drawn until the project was opened again.
+- **Change Batch Size takes seconds, not minutes, with tens of thousands of crowns.** It wrote the new
+  root number into every polygon file, and the window did not answer until that was done: 14 minutes for
+  32,000 files, most of it Windows' virus scanner, which checks a file when it is first opened. The files
+  stay as they are now, and CanoPie takes the root of a crown from its image. Two crowns that could stay
+  hidden are drawn now: one deleted before the change, when the delete is undone after it, and one of a
+  filtered-out image, when the image is back (the crowns of IMG_10 were given the root of IMG_1).
+- **CanoPie no longer crashes now and then just after a project was opened or its batch size changed.** The
+  small pictures over the root slider are made in the background. When Python freed memory between the
+  last of them and its arrival in the window, the program went down.
+- **The quick Save no longer deletes the crowns of an older project whose folder was not found.** Such a
+  project can have its crowns in project.json only, and *Save* in the toolbar of its empty tab, or the
+  autosave, wrote the empty tab over them. Nothing is written now, and *Save* says so.
+- **The CSV no longer gives an image the coordinates of another root.** A root without coordinates got
+  those of another one, picked by its number from the sorted names ("Root10" comes before "Root2").
+  *Lat* and *Long* are now those of the root, of its images, or of the root paired with it in the other
+  folder; without any, the cells are empty. Roots also kept their former coordinates after *Change Batch
+  Size*, and when other images were opened in the same tab; they are read again now. A project already
+  saved with wrong ones keeps them: change its batch size to another number and back, then File > Save
+  Project.
 - **A Polygon Manager filter now holds across CanoPie.** The polygons a *Filter & Color* left
   out dropped out of the viewers and of the Polygon Manager's and ML manager's lists, but the
   annotator still listed them, the Find canopy window still offered them, and CSV export and the

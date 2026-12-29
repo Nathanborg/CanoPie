@@ -11,6 +11,7 @@ from .. import polygon_lod
 from .. import project_tab as PT
 from .test_layer_values import record
 from .test_remove_image import H, W, photos
+from .test_root_mapping import app, pixels, plain  # noqa: F401 (app: a fixture)
 from .test_viewer_layers_screen import save_in, screen  # noqa: F401 (screen: a fixture)
 
 pytestmark = [pytest.mark.viewer, pytest.mark.polygons, pytest.mark.io]
@@ -42,7 +43,8 @@ def saved(screen, tmp_path, monkeypatch):
         assert screen.pump(10, lambda: all(len(v.polygons) == N for v in screen.viewers().values())
                            and not getattr(pt, "_chunk_draw_timers", None))
     ready()
-    assert not any(r.is_materialised for m in pt.all_polygons.values() for r in m.values()), "precondition"
+    # (not "none has been read": half a second after they are drawn, the exact outlines of these are)
+    assert all(isinstance(r, polygon_lod.LazyPolygonRecord) for m in pt.all_polygons.values() for r in m.values()), "precondition"
     return pt, tmp_path / "project" / "polygons", ready
 
 
@@ -238,3 +240,40 @@ def test_only_crowns_wholly_outside_the_image_are_left_out(saved, screen, monkey
     pt._schedule_polygons_for_viewer(v, v.image_data, delay_ms=0)
     assert screen.pump(10, lambda: len(v.polygons) and not getattr(pt, "_chunk_draw_timers", None))
     assert sorted(i.name for i in v.get_all_polygons()) == sorted(g for g, (_r, inside) in put.items() if inside)
+
+
+@pytest.mark.parametrize("how", ["quick save", "Ctrl+Q", "next root", "Save Project"])
+def test_two_images_of_one_name_keep_their_crowns(app, how):
+    """The file of a crown has the name of its image, not of its folder: only the overview says which of the two it is on.
+    It is written later than the files now, and a crown changed on the first image was on the second at the next opening."""
+    x, other = pixels(app.images("a", "x.tif") + app.images("b", "x.tif"))
+
+    def crown(name, size):
+        return record(name, [(2, 2), (size, 2), (size, size)], (24, 24), root="1")
+
+    def opened(sizes):
+        t = app.opened()
+        assert {name: plain(files) for name, files in t.all_polygons.items() if files} == {n: plain([x]) for n in sizes}
+        assert {name: rec["points"][1][0] for name, files in t.all_polygons.items() for rec in files.values()} == sizes
+        return t
+
+    t = app.picked([x, other], 1)
+    t.project_folder = app.project
+    t.map_matching_roots()
+    t.all_polygons = {name: {x: crown(name, 9)} for name in "abc"}
+    app.saved(t)
+    sizes = dict.fromkeys("abc", 9)
+    for size, names in (11, "a"), (13, "abc"), (15, "abc" if how == "quick save" else "abcd"):
+        t = opened(sizes)                       # (one changed file is read by itself; after many changes, all are)
+        key, = t.all_polygons["a"]
+        for name in names:                      # ("d" is new. A quick save alone does not tell its image: older)
+            t.all_polygons.setdefault(name, {})[key] = crown(name, size)
+            t._mark_polygon_dirty(name, key)
+            sizes[name] = size
+        t._poly_norm_index_invalid = True
+        t.image_data_groups["Root1"] = [key]    # (on the screen)
+        {"quick save": t._flush_dirty_polygons, "Ctrl+Q": t.save_incremental, "Save Project": t.save_polygons_to_json,
+         "next root": lambda: t.save_polygons_to_json("Root1")}[how]()
+        if getattr(t, "_overview_future", None):
+            t._overview_future.result(10)
+    opened(sizes)

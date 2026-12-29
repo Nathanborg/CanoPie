@@ -68,7 +68,7 @@ def plot(tmp_path, qapp, mosaics, monkeypatch):
     (tmp_path / "proj").mkdir()
     (tmp_path / "proj" / "project.json").write_text('{"all_polygons": {}}', encoding="utf-8")
     pt = ProjectTab("plot", QtWidgets.QTabWidget())
-    pt.project_folder = str(tmp_path / "proj")
+    pt.project_folder, pt.current_folder_path = str(tmp_path / "proj"), os.path.dirname(mosaics[0])
     pt.multispectral_image_data_groups, pt.multispectral_root_names = {"R1": list(mosaics)}, ["R1"]
     pt.all_polygons = {
         name: {fp: {"points": _circle(x, x, 40).tolist(), "coord_space": "image", "image_ref_size": {"w": 400, "h": 400},

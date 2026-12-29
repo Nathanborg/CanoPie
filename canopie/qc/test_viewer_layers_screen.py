@@ -4,6 +4,7 @@ The strongest check of a layer's place and colours is one that is hard to pass b
 picture as the image under it must be invisible -- the viewer is grabbed with and without it."""
 import json
 import os
+import shutil
 import time
 
 import cv2
@@ -15,6 +16,7 @@ from .. import project_tab as PT
 from .. import viewer_layers as VL
 from .. import viewer_layers_dialog as LD
 from .test_dsm_geometry import _no_dsm_hint_left_behind, _private_exif_cache, dsm_scene  # noqa: F401 (fixtures)
+from .test_root_mapping import app, pixels  # noqa: F401 (app: a fixture)
 from .test_viewer_layers import H, PX, W, X0, Y0, write
 
 pytestmark = [pytest.mark.viewer, pytest.mark.io]
@@ -1163,3 +1165,47 @@ def test_a_raw_frame_added_over_the_mosaic_is_laid_on_the_dsm(screen, dsm_scene)
     text, drawn = screen.L.said(dsm_scene.ortho, screen.L.layers(dsm_scene.ortho)[0])
     assert drawn and "on the DSM dsm.tif" in text and "frame aligned" in text, text      # (dsm.tif is beside the mosaic)
     assert list(v.layer_items) == [VL.norm(dsm_scene.frame)] and not screen.told
+
+
+@pytest.mark.parametrize("the_old_folder", ["is still there", "is gone", "was not found"])
+def test_layers_and_alignments_go_along_with_change_folders_path(app, the_old_folder):
+    """As the polygons do. With the old folder still there (a flight copied to another drive) they stayed with its images,
+    and the alignments always."""
+    (x, y), (z,) = pixels(app.images("a", "x.tif", "y.tif")), pixels(app.images("maps", "z.tif"))
+    t = app.picked([x, y], 2)
+    t.project_folder = app.project
+    t.map_matching_roots()
+    layers = t.viewer_layers()
+    layers.store().put(x, [VL.new_layer(z, x), VL.new_layer(y, x)])       # (one of them an image of the project itself)
+    layers._changed(x)
+    t._alignment_sets().put(x, {y: {"M": [[1, 0, 2], [0, 1, 0], [0, 0, 1]]}})
+    t._save_alignment_sets()
+    app.saved(t)
+    (shutil.copytree if the_old_folder == "is still there" else os.rename)(os.path.dirname(x), app.where + "/b")
+    if the_old_folder == "was not found":
+        t = app.opened()
+        assert "does not exist" in app.asked[-1] and not t.multispectral_image_data_groups
+    app.change_folder(t, "b")
+    x2, y2 = (p.replace(os.sep + "a" + os.sep, os.sep + "b" + os.sep) for p in (x, y))
+    app.saved(t)
+    for tab in (t, app.opened()):
+        first = tab.multispectral_image_data_groups["Root1"][0]
+        assert VL.norm(first) == VL.norm(x2)
+        assert [VL.norm(VL.find_file(m, first)) for m in tab.viewer_layers().layers(first)] == [VL.norm(z), VL.norm(y2)]
+        assert tab.viewer_layers().store().layers(x) == []
+        (kept,) = tab._alignment_sets().sets.values()
+        assert VL.norm(kept["reference"]) == VL.norm(x2) and [VL.norm(f) for f in kept["targets"]] == [VL.norm(y2)]
+
+
+def test_of_two_folders_each_image_goes_to_its_own(app, monkeypatch):
+    """Both folders can have files of the same names."""
+    ms, rgb = pixels(app.images("ms", "1.tif")), pixels(app.images("rgb", "1.tif"))
+    t = app.two_folders("ms", "rgb", 0)
+    t.project_folder = app.project
+    t.map_matching_roots()
+    t.viewer_layers().store().put(ms[0], [VL.new_layer(rgb[0], ms[0])])
+    shutil.copytree(app.where + "/rgb", app.where + "/rgb2")
+    monkeypatch.setattr(PT.ProjectTab, "matching_roots_dialog", lambda self: None)
+    app.change_folder(t, "ms", "rgb2")
+    (layer,), store = t.viewer_layers().layers(ms[0]), t.viewer_layers().store()
+    assert VL.norm(layer["path"]) == VL.norm(app.where + "/rgb2/1.tif") and [VL.norm(f) for f in store.images()] == [VL.norm(ms[0])]

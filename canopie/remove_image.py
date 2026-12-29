@@ -15,7 +15,6 @@ import os
 
 from PyQt5 import QtCore, QtWidgets
 
-from . import polygon_lod
 
 #: images side by side in the window of a root (as ProjectTab.display_image_group has them)
 COLUMNS = 5
@@ -161,25 +160,7 @@ def renumber(tab, images=None):
         for group, fp in (at for path in images for at in tab._poly_index_lookup(path)):
             some.setdefault(group, {})[fp] = polygons[group][fp]
         polygons = some
-    by_image = getattr(tab, "_number_polygons_by_image", None)
-    if by_image is not None:                         # (ProjectTab has one since "A project opens with exactly ...")
-        by_image(polygons)
-        return
-    numbers = {}
-    for records in polygons.values():
-        for fp, rec in records.items() if isinstance(records, dict) else ():
-            if fp not in numbers:
-                numbers[fp] = tab.root_id_mapping.get(tab.get_root_by_filepath(fp))
-            if numbers[fp] is None or not isinstance(rec, dict):
-                continue
-            old = dict.get(rec, "root")
-            if isinstance(rec, polygon_lod.LazyPolygonRecord):
-                if "root" not in rec.pinned:         # (its file, read later, does not bring the old one back)
-                    rec._pinned += ("root",)
-            elif old in (None, ""):
-                continue
-            if str(old) != str(numbers[fp]):
-                rec["root"] = str(numbers[fp])
+    tab._number_polygons_by_image(polygons)
 
 
 # ════════════════════════════════════════════════════════════════════════

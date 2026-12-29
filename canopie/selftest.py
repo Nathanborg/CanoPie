@@ -35,6 +35,7 @@ CANOPIE_MODULES = [
     "ml_augmentation", "ml_augmentation_options_dialog", "nodata", "patch_dialog",
     "performance", "phenocam_filter", "polygon_bulk", "polygon_list", "polygon_lod", "polygon_manager", "portal_finder_dialog",
     "project_import", "project_tab", "random_shapes_dialog", "random_shapes_generator", "raw_frames",
+    "root_mapping",
     "raster_reader", "remote_images_dialog", "remote_portal", "remote_raster", "remote_tiles", "shapefile_import_dialog", "shapefile_io",
     "remove_image", "similarity_dialog", "size_editor", "spatial_index", "stretch_stats", "thumbnail_options_dialog", "utils",
     "view_alignment", "view_alignment_dialog", "viewer_layers", "viewer_layers_dialog",

@@ -64,6 +64,7 @@ main.py
               ├── remote_images_dialog.py File > Add Remote Images (URLs)…: check links, write pointers, open as roots
               ├── performance.py          optional accelerators (NumExpr/Numba/joblib) with NumPy fallback
               ├── utils.py                shared helpers: band math, veg indices, crop/rotate geom, exiftool
+              ├── root_mapping.py         root_mapping.json: its format, and what it says when a project is opened (no Qt)
               (image_pipeline.py was REMOVED — it was a dead, divergent copy of the .ax replay;
                the live implementations are ProjectTab.apply_aux_modifications + _apply_ax_to_raw)
               ├── phenocam_filter.py      filter images by similarity to a reference image
@@ -149,7 +150,9 @@ Examples: 10 consecutive multispectral bands from one capture, or one phenocam t
 - `current_root_index` — 0-based slider position across all roots.
 - `root_offset` — a fixed index shift used in **dual-folder mode** to align a multispectral
   root N with the corresponding thermal/RGB root N+offset (two capture sets, one sensor lags).
-- `root_coordinates` — `{root_name: {lat, lon}}` from GPS EXIF, drives the folium map.
+- `root_coordinates` — `{root_name: {latitude, longitude}}` from GPS EXIF, drives the folium map and the
+  *Lat*/*Long* of the CSV (`_csv_coordinates`). It goes by name, so it is emptied when the tab gets other
+  images, and for each root that a new batch size gives other images.
 - `root_id_mapping` / `root_id` — stable numeric IDs per root, persisted so CSV rows are joinable.
 Navigation (`next_group`/`prev_group`/`_jump_to_index` → `load_image_group`) swaps which
 images are shown and reloads that root's polygons.
@@ -235,6 +238,9 @@ project it first gives every polygon its file, or the first one written would be
 - The overview is a cache. A sidecar newer than it is read itself at opening (`_load_polygons_from_dir`). So an overview
   written in the background gets the time at which its records were taken: `write_overview(taken=folder_time(folder))`,
   and it never replaces a later one.
+- It is more than a cache when two images of the project have one file name, in two folders. The file of a polygon has
+  that name, not the folder, so only the overview says which of the two it is on. A file newer than the overview goes to
+  the image the overview names, and in such a project a save writes it at once (`_names_twice`).
 - A root marked as changed (`_dirty_polygon_roots`) is saved on the way to another root and at a refresh:
   `save_polygons_to_json(root)`. The files of crowns that were only read are left alone (`dump_sidecar(if_changed=True)`),
   and the overview waits until nothing is loaded or drawn (`_overview_soon`): 35 MB and 5 s of work for 32,770 polygons.
@@ -463,6 +469,39 @@ Saved at `<project_folder>/project.json`. Key fields:
 `root_coordinates`, `root_mapping`/`root_id_mapping`, and `all_polygons`.
 `MainWindow.load_project` requires at least
 `{all_polygons, current_root_index, root_offset, root_coordinates}` to accept a folder.
+
+### root_mapping.json
+Beside `project.json`: per root number, the images of the root and those of its partner in the second
+folder (format: top of `root_mapping.py`). `ProjectTab.map_matching_roots` numbers the roots and writes
+it at once (offset, filter, both saves); a save puts a copy into `project.json["root_mapping"]`. The
+polygon import and "Correct polygons" read the file: `dir`, `files`, `RGB`, `thermal` must keep their
+meaning, and no key may be anything but a root number.
+
+What it decides when a project is opened (`ProjectTab._restore_saved_roots`):
+- **`rgb_only`**: nothing, except which images "Filter Similar Images" took out since the last save.
+  `project.json` holds the groups and is the truth; the mapping can be older. (Projects from before the
+  groups were saved take their roots from it.)
+- **`dual_folder`**: which images belong together, and what was filtered out: `project.json` has only the
+  folders and the offset. The offset is counted from the first pair, so pairs hold when files are added
+  or deleted.
+- An image that is not there now stays in its root: its drive may be unplugged. When the (first) folder
+  itself is not found, nothing is opened, and nothing is written from that empty tab: no
+  `current_folder_path`, no save.
+- Mappings of the first versions (no `folder1`/`folder2`) say nothing about images: groups or folders do.
+
+A polygon's `root` is that number too, and `load_polygons` hides a polygon whose number is not its
+image's. The number in a file, and in `_overview.json`, is that of the day it was written: no file is
+written when the filter, a batch size or a folder changes the roots (32,000 files took 14 minutes; the
+virus scanner of Windows checks each one when it is first opened). The numbers in memory are set from the
+images then, and when a project is opened (`_number_polygons_by_image`; lazy records pin it). So **what
+reads a polygon file takes the number of its image, never the one in the file** (`_sidecar_root_id`;
+`_images_of_polygon_files` says which image a file is of).
+
+Polygons are filed under the whole path of their image. Those in a folder that is not the project's any
+more go to its image of the same file name (`_polygons_by_image`): after "Change Folders Path", and at
+opening, because `_overview.json` can name another folder than `project.json` does (Ctrl+Q writes the
+first, but the folder only a save of the project). Layers and viewer alignments are filed under whole
+paths too: `_images_moved` takes them along when the folder is changed.
 
 ## Threading model
 

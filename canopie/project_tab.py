@@ -76,6 +76,7 @@ from .utils import eval_band_expression
 from .utils import (
     polygon_property_cells, collect_polygon_property_keys, polygon_property_column,
 )
+from . import root_mapping as root_map
 # The single canonical answer to "which array index is b1?" -- see the
 # "CANONICAL BAND ORDER" block in utils.py. Imported explicitly (not just via
 # the star-import above) so grep for it lands here.
@@ -141,6 +142,7 @@ class _CoordinateResolveWorker(QtCore.QThread):
         super().__init__(parent)
         self._tab = tab
         self._roots = list(roots)
+        self.files = {root: tab._coordinate_files(root) for root in self._roots}
         self._max_workers = max(1, min(int(max_workers), len(self._roots) or 1))
         self._cancelled = False
 
@@ -4052,6 +4054,8 @@ class DeletePolygonCommand(QUndoCommand):
                 # CRITICAL: Update the polygon index for O(1) lookup in load_polygons
                 if hasattr(self.tab, '_add_to_polygon_index'):
                     self.tab._add_to_polygon_index(self.group_name, self.filepath)
+                # (the number in its file can be that of a former root)
+                self.tab._number_polygons_by_image({self.group_name: {self.filepath: poly_data}})
             else:
                 logging.warning(f"[UndoStack] Undo: No content or points to restore for {self.label}")
 
@@ -8869,11 +8873,15 @@ class ProjectTab(QtWidgets.QWidget):
                     # Use a specific glob to minimize file system scanning
                     pattern = f"*_{os.path.splitext(filename)[0]}_polygons.json"
                     group_files = glob.glob(os.path.join(polygons_dir, pattern))
+                    images_of = self._images_of_polygon_files(group_files)
                     
                     for poly_file in group_files:
                         try:
                             with open(poly_file, 'r', encoding='utf-8') as f:
                                 p_data = json.load(f)
+                            # The number in the file can be that of a former root
+                            if poly_file in images_of and isinstance(p_data, dict):
+                                p_data['root'] = self._sidecar_root_id(images_of[poly_file])
 
                             # Determine the group name WITHOUT splitting on "_".
                             # Filename format: {group}_{base}_polygons.json, but group
@@ -14772,81 +14780,6 @@ class ProjectTab(QtWidgets.QWidget):
                 row[tag] = self._safe_cell(exif_data.get(tag, ""))
             return row
 
-        def _get_root_coords(fp):
-            """
-            Get latitude/longitude for a file's root from root_coordinates.
-            Returns (lat, long) tuple - values are None if coordinates not available.
-            Memory-free: reads from already-loaded project data.
-
-            The root_coordinates dict is keyed by timestamp (e.g., "20221212_103001").
-            To find the right coordinates for a file:
-            1. Get root_name from filepath (e.g., "IMG_0264")
-            2. Get root_id from root_id_mapping (e.g., 149)
-            3. Look up root_mapping_dict[root_id] to find folder1 files with timestamps
-            4. Extract timestamp from filename and look up in root_coordinates
-            """
-            import re
-            try:
-                root_coords = getattr(self, "root_coordinates", None) or {}
-                if not root_coords:
-                    return (None, None)
-
-                rn = self.get_root_by_filepath(fp) if hasattr(self, "get_root_by_filepath") else None
-
-                # Strategy 1: Direct lookup by root name (works if keys match)
-                if rn:
-                    coords = root_coords.get(rn)
-                    if coords and isinstance(coords, dict):
-                        lat = coords.get("latitude")
-                        lon = coords.get("longitude")
-                        if lat is not None or lon is not None:
-                            return (lat, lon)
-
-                # Strategy 2: Use root_mapping_dict to find timestamp key
-                root_mapping = getattr(self, "root_mapping_dict", None) or {}
-                root_id_map = getattr(self, "root_id_mapping", None) or {}
-
-                if rn and root_mapping and root_id_map:
-                    rid = root_id_map.get(rn)
-                    if rid is not None:
-                        entry = root_mapping.get(str(rid))
-                        if entry and isinstance(entry, dict):
-                            # Get folder1 files which have timestamp-based names
-                            folder1 = entry.get("folder1", {})
-                            files = folder1.get("files", []) if isinstance(folder1, dict) else []
-                            if files:
-                                # Extract timestamp from first file, e.g. "20221212_103001_750_8b.JPG" -> "20221212_103001"
-                                first_file = files[0]
-                                # Match pattern: YYYYMMDD_HHMMSS
-                                match = re.match(r'^(\d{8}_\d{6})', first_file)
-                                if match:
-                                    timestamp_key = match.group(1)
-                                    coords = root_coords.get(timestamp_key)
-                                    if coords and isinstance(coords, dict):
-                                        lat = coords.get("latitude")
-                                        lon = coords.get("longitude")
-                                        return (lat, lon)
-
-                # Strategy 3: If root_id exists, try index-based lookup into sorted root_coordinates
-                if rn and root_id_map:
-                    rid = root_id_map.get(rn)
-                    if rid is not None:
-                        # PERF: Cache sorted keys to avoid O(n log n) per polygon
-                        if not hasattr(self, '_root_coords_sorted_keys') or self._root_coords_sorted_keys is None:
-                            self._root_coords_sorted_keys = sorted(root_coords.keys())
-                        rc_keys = self._root_coords_sorted_keys
-                        idx = int(rid) - 1
-                        if 0 <= idx < len(rc_keys):
-                            coords = root_coords.get(rc_keys[idx])
-                            if coords and isinstance(coords, dict):
-                                lat = coords.get("latitude")
-                                lon = coords.get("longitude")
-                                return (lat, lon)
-
-            except Exception:
-                pass
-            return (None, None)
-
         # --- NEW: robust centroid helper (export-frame) ---
         def _centroid_from_points(points_xy):
             """
@@ -16188,7 +16121,7 @@ class ProjectTab(QtWidgets.QWidget):
             name = polygon_dict.get("name", "")
             root_name = self.get_root_by_filepath(_of_file)
             root_id = self.root_id_mapping.get(root_name, "N/A")
-            _root_lat, _root_lon = _get_root_coords(_of_file)
+            _root_lat, _root_lon = self._csv_coordinates(_of_file)
 
             pts_img = self._points_to_export_frame(filepath, parsed_points, polygon_dict, img.shape)
             pts_img = _to_index_coords(pts_img, W, H)
@@ -16711,7 +16644,7 @@ class ProjectTab(QtWidgets.QWidget):
 
             root_name = self.get_root_by_filepath(_of_file)
             root_id = self.root_id_mapping.get(root_name, "N/A")
-            _root_lat, _root_lon = _get_root_coords(_of_file)
+            _root_lat, _root_lon = self._csv_coordinates(_of_file)
 
             def _build_roi_nodata(slices, vals):
                 """Master NoData mask over an ROI, matching the full-frame result.
@@ -17935,6 +17868,7 @@ class ProjectTab(QtWidgets.QWidget):
                 logging.debug("[CSV export] Cleared scene_stats_cache before export")
         except Exception as e:
             logging.debug(f"[CSV export] Pre-export sync failed: {e}")
+        self._coordinates_read = {}             # (_csv_coordinates reads the images anew)
 
         # ----------------- helpers -----------------
         def _next_available_path(base_path: str) -> str:
@@ -25183,6 +25117,7 @@ class ProjectTab(QtWidgets.QWidget):
             # polygons) so the restored records come back display-ready.
             try:
                 fresh = self._load_polygons_from_dir(purge_trash=False)
+                self._number_polygons_by_image(fresh)
                 for gname, fmap in (fresh or {}).items():
                     cur = self.all_polygons.get(gname)
                     if not isinstance(cur, dict):
@@ -25585,6 +25520,7 @@ class ProjectTab(QtWidgets.QWidget):
         self.thermal_rgb_image_data_groups.clear()
         self.multispectral_root_names.clear()
         self.thermal_rgb_root_names.clear()
+        self.root_coordinates = {}              # by name: the Root1 of the next images is another place
 
     def clear_image_grid(self):
         """
@@ -25658,117 +25594,12 @@ class ProjectTab(QtWidgets.QWidget):
             pass
     def map_matching_roots(self):
         """
-        Build a root mapping that records *all images* loaded per root, divided
-        into folder1 (multispectral) and folder2 (thermal/RGB).still keep
-        root_id mapping intact.
-
-        root_mapping_dict format (example):
-        {
-          "1": {
-            "folder1": {"dir": "/path/multi/IMG_0114", "files": ["IMG_0114_0_radiance.tif","IMG_0114_1_radiance.tif"]},
-            "folder2": {"dir": "/path/trgb/IMG_0114",  "files": ["IMG_0114_rgb.jpg","IMG_0114_thermal.tif"]},
-            # Optional legacy convenience keys to avoid breaking old code:
-            "RGB": "IMG_0114_rgb.jpg",
-            "thermal": "IMG_0114_thermal.tif"
-          },
-          ...
-        }
+        Number the roots, note the images of each and their pairs, and write
+        root_mapping.json (its format: root_mapping.py).
         """
-        import os
         logger = logging.getLogger(__name__)
         logger.info("Mapping matching roots and generating root_mapping.json.")
-
-        def _dir_or_none(paths):
-            return os.path.dirname(paths[0]) if paths else None
-
-        def _basenames(paths):
-            return [os.path.basename(p) for p in paths]
-
-        # Reset mappings
-        self.root_id_mapping = {}
-        self.id_to_root = {}
-        self.root_mapping_dict = {}
-
-        if self.mode == 'dual_folder':
-            # Map each multispectral root to a root_id, and align a thermal/RGB root via offset
-            for ms_idx, ms_root in enumerate(self.multispectral_root_names):
-                tr_idx = ms_idx + self.root_offset
-                tr_root = self.thermal_rgb_root_names[tr_idx] if 0 <= tr_idx < len(self.thermal_rgb_root_names) else None
-
-                # Assign a unique root_id (1-based)
-                root_id = ms_idx + 1
-                self.root_id_mapping[ms_root] = root_id
-                self.id_to_root[root_id] = ms_root
-                if tr_root:
-                    self.root_id_mapping[tr_root] = root_id  # same id for the matched pair
-
-                # Gather paths
-                ms_paths = self.multispectral_image_data_groups.get(ms_root, [])
-                tr_paths = self.thermal_rgb_image_data_groups.get(tr_root, []) if tr_root else []
-
-                # Build entry
-                entry = {
-                    "folder1": {
-                        "dir": _dir_or_none(ms_paths),
-                        "files": _basenames(ms_paths),
-                    },
-                    "folder2": {
-                        "dir": _dir_or_none(tr_paths),
-                        "files": _basenames(tr_paths),
-                    }
-                }
-
-                # Legacy convenience keys (kept to avoid breaking code that expects RGB/thermal)
-                # Use first two files (if any) from folder2 as RGB/thermal best guesses.
-                if entry["folder2"]["files"]:
-                    entry["RGB"] = entry["folder2"]["files"][0]
-                    entry["thermal"] = entry["folder2"]["files"][1] if len(entry["folder2"]["files"]) > 1 else None
-                else:
-                    entry["RGB"] = None
-                    entry["thermal"] = None
-
-                self.root_mapping_dict[str(root_id)] = entry
-                logger.debug(f"Root {root_id}: folder1={len(entry['folder1']['files'])} files, "
-                             f"folder2={len(entry['folder2']['files'])} files")
-
-            # Handle extra thermal/RGB roots that don’t align to a multispectral one via offset
-       
-            last_mapped = len(self.multispectral_root_names) + self.root_offset
-            if last_mapped < len(self.thermal_rgb_root_names):
-                for i, tr_root in enumerate(self.thermal_rgb_root_names[last_mapped:], start=1):
-                    root_id = len(self.multispectral_root_names) + i
-                    self.root_id_mapping[tr_root] = root_id
-                    self.id_to_root[root_id] = tr_root
-
-                    tr_paths = self.thermal_rgb_image_data_groups.get(tr_root, [])
-                    entry = {
-                        "folder1": {"dir": None, "files": []},
-                        "folder2": {"dir": _dir_or_none(tr_paths), "files": _basenames(tr_paths)},
-                    }
-                    entry["RGB"] = entry["folder2"]["files"][0] if entry["folder2"]["files"] else None
-                    entry["thermal"] = entry["folder2"]["files"][1] if len(entry["folder2"]["files"]) > 1 else None
-
-                    self.root_mapping_dict[str(root_id)] = entry
-                    logger.debug(f"Extra thermal root '{tr_root}' → Root ID {root_id}")
-
-        elif self.mode == 'rgb_only':
-            # Only folder1 is populated; folder2 stays empty
-            for idx, root_name in enumerate(self.multispectral_root_names):
-                root_id = idx + 1
-                self.root_id_mapping[root_name] = root_id
-                self.id_to_root[root_id] = root_name
-
-                ms_paths = self.multispectral_image_data_groups.get(root_name, [])
-                entry = {
-                    "folder1": {"dir": _dir_or_none(ms_paths), "files": _basenames(ms_paths)},
-                    "folder2": {"dir": None, "files": []},
-                    "RGB": None,
-                    "thermal": None,
-                }
-                self.root_mapping_dict[str(root_id)] = entry
-                logger.debug(f"RGB-only root '{root_name}' → Root ID {root_id} ({len(ms_paths)} files)")
-
-        else:
+        if not self._build_root_mapping():
             logger.warning(f"Unknown mode '{self.mode}'. Root mapping not performed.")
             QtWidgets.QMessageBox.warning(
                 self,
@@ -25776,29 +25607,61 @@ class ProjectTab(QtWidgets.QWidget):
                 f"The application is in an unknown mode: '{self.mode}'. Root mapping was not performed."
             )
             return
-
-        # Persist
         self.save_root_mapping_json()
         logger.info("Completed root ID mapping and saved root_mapping.json.")
 
+    def _build_root_mapping(self):
+        """root_id_mapping, id_to_root and root_mapping_dict for the roots in memory. False for an unknown mode."""
+        self.root_id_mapping = {}
+        self.id_to_root = {}
+        self.root_mapping_dict = {}
+        # These only notice a change in the NUMBER of roots.
+        self._filepath_to_root_cache = self._filepath_to_root_cache_key = None
+        self._ms_root_name_to_index = self._th_root_name_to_index = None
 
+        names, groups = self.multispectral_root_names, self.multispectral_image_data_groups
+        if self.mode == 'rgb_only':
+            for number, name in enumerate(names, start=1):
+                self.root_id_mapping[name] = number
+                self.id_to_root[number] = name
+                self.root_mapping_dict[str(number)] = root_map.entry(groups.get(name, []))
+            return True
+        if self.mode != 'dual_folder':
+            return False
 
+        th_names, th_groups = self.thermal_rgb_root_names, self.thermal_rgb_image_data_groups
+        for i, name in enumerate(names):
+            j = i + self.root_offset
+            partner = th_names[j] if 0 <= j < len(th_names) else None
+            self.root_id_mapping[name] = i + 1
+            self.id_to_root[i + 1] = name
+            if partner is not None:
+                self.root_id_mapping[partner] = i + 1      # one number for the pair
+            self.root_mapping_dict[str(i + 1)] = root_map.entry(groups.get(name, []), th_groups.get(partner, []))
 
-    def save_root_mapping_json(self, mapping_file_path=None):
+        # Roots of the second folder without a partner. Those before the first pair come last, so that the
+        # numbers the others have had stay theirs. Both folders may use one name: its number stays the pair's.
+        alone = th_names[max(0, len(names) + self.root_offset):] + th_names[:max(0, self.root_offset)]
+        for number, name in enumerate(alone, start=len(names) + 1):
+            self.root_mapping_dict[str(number)] = root_map.entry([], th_groups.get(name, []))
+            if name not in self.root_id_mapping:
+                self.root_id_mapping[name] = number
+                self.id_to_root[number] = name
+        return True
+
+    def save_root_mapping_json(self, mapping_file_path=None, quiet=False):
         """
-        Saves self.root_mapping_dict to JSON.
-        Schema per root_id (string key):
-          {
-            "folder1": {"dir": <str or null>, "files": [<basename>, ...]},
-            "folder2": {"dir": <str or null>, "files": [<basename>, ...]},
-            "RGB": <basename or null>,        # legacy convenience key
-            "thermal": <basename or null>     # legacy convenience key
-          }
+        Write root_mapping_dict into the project folder. Without one there is
+        nowhere to write it (it used to land in the current directory); in a
+        tab whose project could not be opened there is nothing to write, and
+        the file in the project folder is good.
+        quiet: a failure goes to the log, without a message box.
         """
         logger = logging.getLogger(__name__)
         if not mapping_file_path:
-            mapping_file_path = (os.path.join(self.project_folder, 'root_mapping.json')
-                                 if self.project_folder else os.path.join(os.getcwd(), 'root_mapping.json'))
+            if not self.project_folder or not self.current_folder_path:
+                return
+            mapping_file_path = os.path.join(self.project_folder, 'root_mapping.json')
 
         try:
             with open(mapping_file_path, 'w', encoding='utf-8') as f:
@@ -25806,12 +25669,162 @@ class ProjectTab(QtWidgets.QWidget):
             logger.info(f"Saved root mapping to {mapping_file_path}")
         except Exception as e:
             logger.error(f"Failed to save root mapping to {mapping_file_path}: {e}")
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Save Mapping Error",
-                f"Failed to save root mapping to {mapping_file_path}:\n{e}"
-            )
+            if not quiet:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Save Mapping Error",
+                    f"Failed to save root mapping to {mapping_file_path}:\n{e}"
+                )
 
+    def _restore_saved_roots(self, project_data):
+        """
+        The images, roots and pairs a project was saved with. load_project has
+        filled the lists already: with the groups of project.json, or with what
+        the folders contain now.
+
+        One folder: the groups of project.json are the project. The mapping used
+        to replace them, and it can be older than they are, or name one folder
+        for images of two. All it is asked is what "Filter Similar Images" took
+        out since the last save.
+        Two folders: project.json has no groups, so the mapping says which
+        images belong together, and which of them were filtered out.
+        """
+        in_project, on_disk = project_data.get("root_mapping"), None
+        path = os.path.join(self.project_folder, 'root_mapping.json')
+        if os.path.exists(path):
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    on_disk = json.load(f)
+            except Exception as e:
+                logging.warning("[load_project] Could not read %s: %s", path, e)
+                on_disk = {}            # written anew below
+
+        if self.mode == 'dual_folder':
+            scan = self.multispectral_image_data_groups
+            folders = (self.current_folder_path, self.thermal_rgb_folder_path)
+            # The file is written first, so it wins when both suit the project's folders.
+            mapping = max((on_disk, in_project), key=lambda m: root_map.fit(m, scan, folders))
+            if root_map.fit(mapping, scan, folders):
+                (self.multispectral_root_names, groups, self.thermal_rgb_root_names, th_groups,
+                 self.root_offset) = root_map.roots_of_two_folders(
+                    mapping, scan, self.thermal_rgb_image_data_groups, folders, self.root_offset,
+                    self.extract_root_name)
+                self.multispectral_image_data_groups = defaultdict(list, groups)
+                self.thermal_rgb_image_data_groups = defaultdict(list, th_groups)
+        else:
+            folder = self.current_folder_path
+            if project_data.get("multispectral_root_names") and project_data.get("multispectral_image_data_groups"):
+                groups = self.multispectral_image_data_groups
+                left = None if on_disk == in_project else root_map.without_filtered(groups, on_disk, folder)
+                if left:
+                    self.multispectral_root_names = [n for n in self.multispectral_root_names if n in left]
+                groups = root_map.spelled_as_in(on_disk or in_project, left or groups, folder)
+            else:       # a project from before the groups were saved
+                groups = (root_map.roots_of_one_folder(on_disk, folder)
+                          or root_map.roots_of_one_folder(in_project, folder))
+                if groups:
+                    self.multispectral_root_names = list(groups)
+            if groups:
+                self.multispectral_image_data_groups = defaultdict(list, groups)
+            self.thermal_rgb_root_names = []
+            self.thermal_rgb_image_data_groups = defaultdict(list)
+
+        self.root_names = list(self.multispectral_root_names)
+        self._build_root_mapping()
+        # Written when it says something else. A file of the first formats is left for the next save.
+        known = in_project if on_disk is None else on_disk
+        if known != self.root_mapping_dict and (not known or root_map.lists_images(known)):
+            self.save_root_mapping_json(quiet=True)
+        logging.info("[load_project] %d root(s), %d in the second folder, offset %s",
+                     len(self.multispectral_root_names), len(self.thermal_rgb_root_names), self.root_offset)
+
+    def _number_polygons_by_image(self, polygons):
+        """
+        Give each polygon the root number of its image, in memory only (a save
+        writes that number anyway: _sidecar_root_id). After reading them, and
+        when the roots have changed.
+
+        load_polygons hides a polygon whose number is not its image's, and the
+        one in the file can be out of date: "0" from when its root had none, or
+        from a time the project was open with other roots.
+        """
+        numbers = {}
+        for file_map in (polygons or {}).values():
+            if not isinstance(file_map, dict):
+                continue
+            for fp, rec in file_map.items():
+                if fp not in numbers:
+                    numbers[fp] = self.root_id_mapping.get(self.get_root_by_filepath(fp))
+                if numbers[fp] is None or not isinstance(rec, dict):
+                    continue
+                old = dict.get(rec, 'root')
+                if isinstance(rec, polygon_lod.LazyPolygonRecord):
+                    # Its file, read later, must not bring an old number back. Also when this one is right, or there
+                    # is none (from a shapefile): the overview can say so, and the file have an old number. Ctrl+Q
+                    # writes all numbers into the overview, but only the files of changed polygons.
+                    rec.pin('root')
+                elif old in (None, ""):
+                    continue
+                if str(old) != str(numbers[fp]):
+                    rec['root'] = str(numbers[fp])
+
+    def _images_of_polygon_files(self, files):
+        """
+        {polygon file: its image}, by the name <group>_<image>_polygons.json. Both parts can have underscores, so the
+        longest image name that fits counts: "oak_IMG_1" is of IMG_1, not of an image "1". Of two images of one name
+        it is the one that has this polygon, else the last (as in _load_polygons_from_dir).
+        """
+        by_name, images = defaultdict(list), {}
+        for groups in (self.multispectral_image_data_groups, self.thermal_rgb_image_data_groups) if files else ():
+            for paths in groups.values():
+                for p in paths:
+                    by_name[os.path.splitext(os.path.basename(p))[0]].append(p)
+        for path in files:
+            parts = os.path.basename(path)[:-len('_polygons.json')].split('_')
+            for i in range(1, len(parts)):
+                named = by_name.get('_'.join(parts[i:]))
+                if named:
+                    has_it = self.all_polygons.get('_'.join(parts[:i])) or {}
+                    images[path] = next((p for p in named if p in has_it), named[-1])
+                    break
+        return images
+
+    def _polygons_by_image(self, polygons):
+        """
+        The polygons, filed under the images the project has now. Those of an
+        image in a folder that is not the project's any more ("Change Folders
+        Path") go to its image of the same file name. Without one they stay
+        where they are, like those of an image that was filtered out, and those
+        of a second folder that is out of reach (an unplugged drive).
+        """
+        def name(path):
+            return os.path.basename(path).lower()
+
+        def stem(path):
+            return os.path.splitext(name(path))[0]
+
+        def folder(path):
+            return os.path.dirname(os.path.normpath(path)).lower()
+
+        images = [p for groups in (self.multispectral_image_data_groups, self.thermal_rgb_image_data_groups)
+                  for files in groups.values() for p in files]
+        known = set(images)
+        if all(fp in known for file_map in polygons.values() for fp in file_map):
+            return polygons
+        folders = {folder(p) for p in images}
+        folders.update(os.path.normpath(p).lower() for p in (self.current_folder_path, self.thermal_rgb_folder_path) if p)
+        # Without the extension too: that is how the file of a polygon is named. (Reversed: the first image wins.)
+        by_name = {stem(p): p for p in reversed(images)}
+        by_name.update((name(p), p) for p in reversed(images))
+
+        result, now = defaultdict(dict), {}
+        for group, file_map in polygons.items():
+            for fp, rec in file_map.items():
+                if fp not in now:
+                    now[fp] = fp if folder(fp) in folders else (by_name.get(name(fp)) or by_name.get(stem(fp)) or fp)
+                if now[fp] == fp or now[fp] not in result[group]:       # (the image's own polygon counts)
+                    result[group][now[fp]] = rec
+        return result
 
 
     def _root_id_for_index(self, idx: int) -> int:
@@ -27067,6 +27080,29 @@ class ProjectTab(QtWidgets.QWidget):
                 self._save_alignment_sets()
         except Exception as e:
             logging.warning(f"[view alignment] not saved with the project: {e}")
+
+    def _images_moved(self, *folders):
+        """Change Folders Path, (from, to) for each folder: the layers and the alignments of the images go along, as the
+        polygons do. Also when the former folder is still there (this one is a copy on another drive). Of a project whose
+        folder was not found, `from` is empty: images whose files are gone are looked for."""
+        to = {norm_fp(old): [new] for old, new in folders if old and new}
+
+        def moved(fp):
+            """Where this image is now; `fp` itself when it did not move."""
+            if self.get_root_by_filepath(fp) is None:
+                gone = [] if os.path.exists(fp) else [new for _old, new in folders if new]
+                for folder in to.get(norm_fp(os.path.dirname(fp)), gone):
+                    new = os.path.join(folder, os.path.basename(fp))
+                    if self.get_root_by_filepath(new) is not None:
+                        return new
+            return fp
+        self.viewer_layers().images_moved(moved)
+        A = self._alignment_sets()
+        if any(moved(fp) != fp for s in A.sets.values() for fp in (s["reference"], *(s.get("targets") or {}))):
+            for s in A.sets.values():
+                s.update(reference=moved(s["reference"]), targets={moved(fp): t for fp, t in (s.get("targets") or {}).items()})
+            A.changed()
+            self._save_alignment_sets()
 
     def _align_raw_info(self, fp):
         """(.ax dict, raw_w, raw_h) of a file -- what records map through."""
@@ -30028,11 +30064,13 @@ class ProjectTab(QtWidgets.QWidget):
             # instead of the sidecars (those changed after it are read
             # themselves). For one root, which is saved at a refresh and on the
             # way to another root, not while the user waits for the image.
-            if self._written_since_overview:
+            if self._written_since_overview or not root_name:
                 try:
-                    if root_name:
+                    if self._names_twice():
+                        self._write_polygon_overview(background=bool(root_name))
+                    elif root_name:
                         self._overview_soon()
-                    else:
+                    elif self._written_since_overview:
                         self._write_polygon_overview()
                 except Exception as e:
                     logging.warning("[save_polygons_to_json] overview refresh failed: %s", e)
@@ -30077,6 +30115,9 @@ class ProjectTab(QtWidgets.QWidget):
 
     def _on_background_coordinates(self, coords, elapsed):
         """Merge background results and refresh project.json in place."""
+        # They go by the name of the root. Not to one that has other images by now (another batch size or folder).
+        read = getattr(self.sender(), "files", {})
+        coords = {root: c for root, c in coords.items() if self._coordinate_files(root) == read.get(root)}
         if not coords:
             return
         found = sum(1 for v in coords.values() if v.get('latitude') is not None)
@@ -30101,11 +30142,14 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception as e:
             logging.warning("[coords] Could not update project.json: %s", e)
 
+    def _coordinate_files(self, root):
+        """The images of a root that are asked for its coordinates."""
+        return tuple((list(self.multispectral_image_data_groups.get(root, ())) +
+                      list(self.thermal_rgb_image_data_groups.get(root, ())))[:self._COORD_MAX_FILES_PER_ROOT])
+
     def resolve_root_coordinate(self, root):
         """Coordinates for one root, reading at most a few of its images."""
-        paths = (self.multispectral_image_data_groups.get(root, []) +
-                 self.thermal_rgb_image_data_groups.get(root, []))
-        for filepath in paths[:self._COORD_MAX_FILES_PER_ROOT]:
+        for filepath in self._coordinate_files(root):
             try:
                 coords = self.get_gps_coordinates(filepath)
             except Exception as e:
@@ -30114,6 +30158,31 @@ class ProjectTab(QtWidgets.QWidget):
             if coords.get('latitude') is not None and coords.get('longitude') is not None:
                 return coords
         return {'latitude': None, 'longitude': None}
+
+    def _csv_coordinates(self, filepath):
+        """Lat and Long of an image in the CSV: those of its root, else those of the root paired with it in the other
+        folder; (None, None), empty cells, when there are none. A root that has none in the list has those of its
+        images, as after a save of the project. (Never those of the n-th name in the list for root number n: "Root10"
+        comes before "Root2", and a root without coordinates got the place of another.)"""
+        listed = getattr(self, "root_coordinates", None) or {}
+        # Kept apart from the list: an export can run beside the window, which writes the list into project.json.
+        read = self.__dict__.setdefault("_coordinates_read", {})
+
+        def of(root):
+            coords = listed.get(root)
+            if not isinstance(coords, dict) or coords.get("latitude") is None:
+                files = self._coordinate_files(root)
+                if files not in read:
+                    read[files] = self.resolve_root_coordinate(root)
+                coords = read[files]
+            return coords.get("latitude"), coords.get("longitude")
+        root = self.get_root_by_filepath(filepath)
+        found = of(root)
+        if found == (None, None) and root is not None and self.mode == 'dual_folder':
+            here = os.path.normpath(filepath).lower()       # (both folders can have a root of this name)
+            first = any(os.path.normpath(p).lower() == here for p in self.multispectral_image_data_groups.get(root, ()))
+            found = of(self._paired_trgb_root(root) if first else self._paired_ms_root(root))
+        return found
 
     def compute_root_coordinates(self, root_name=None, force=False, max_workers=16):
         """
@@ -31920,18 +31989,17 @@ class ProjectTab(QtWidgets.QWidget):
 
             # Decide if second folder is usable; if not, skip cleanly
             FAKE_SENTINEL = "_FAKE_SECOND_FOLDER_"
-            second_invalid = (
-                not tr_path
-                or not os.path.exists(tr_path)
-                or os.path.basename(os.path.normpath(tr_path)) == FAKE_SENTINEL
-            )
+            no_second = not tr_path or os.path.basename(os.path.normpath(tr_path)) == FAKE_SENTINEL
 
-            if second_invalid:
-                # Keep dual-folder structures valid but empty; drive UI from MS
-                self.thermal_rgb_folder_path = os.path.join(self.project_folder, FAKE_SENTINEL)
+            if no_second or not os.path.exists(tr_path):
+                # Keep dual-folder structures valid but empty; drive UI from MS.
+                # A folder that is only out of reach now (an unplugged drive)
+                # keeps its path: a save wrote the stand-in instead of it.
+                self.thermal_rgb_folder_path = (os.path.join(self.project_folder, FAKE_SENTINEL)
+                                                if no_second else tr_path)
                 self.thermal_rgb_image_data_groups = {}
                 self.thermal_rgb_root_names = []
-                self._dual_folder_fake_second = True
+                self._dual_folder_fake_second = no_second
                 self.root_names = list(self.multispectral_root_names)
             else:
                 progress.setLabelText("Loading thermal/RGB images...")
@@ -31968,14 +32036,22 @@ class ProjectTab(QtWidgets.QWidget):
                 self.multispectral_root_names = list(saved_names)
                 from collections import defaultdict as _dd
                 self.multispectral_image_data_groups = _dd(list)
+
+                def _same(p):
+                    return os.path.normcase(os.path.normpath(os.path.join(self.current_folder_path, p)))
+                in_project = {_same(p) for files in saved_groups.values() for p in files}
                 for root, files in saved_groups.items():
                     fixed = []
                     for p in files:
                         pp = p if os.path.isabs(p) else os.path.join(self.current_folder_path, p)
                         if not os.path.exists(pp):
+                            # The folder's file of that name, unless it is an
+                            # image of the project already: two images of one
+                            # name, from two folders, became one shown twice.
                             cand = os.path.join(self.current_folder_path, os.path.basename(pp))
-                            if os.path.exists(cand):
+                            if _same(cand) not in in_project and os.path.exists(cand):
                                 pp = cand
+                                in_project.add(_same(cand))
                         fixed.append(pp)
                     self.multispectral_image_data_groups[root] = fixed
                 if not self.batch_size:
@@ -32010,197 +32086,11 @@ class ProjectTab(QtWidgets.QWidget):
                                           f"The project data contains an unknown mode: '{self.mode}'.")
             return
 
-        # 4) Build root_id mapping strictly from saved root_offset (no UI)
+        # 4) The images, roots and pairs it was saved with (no UI)
         progress.setLabelText("Building root mappings...")
         progress.setValue(55)
         QtWidgets.QApplication.processEvents()
-        
-        # PERFORMANCE FIX: Try to load existing root_mapping.json instead of regenerating
-        root_mapping_loaded = False
-        try:
-            mapping_path = os.path.join(self.project_folder, 'root_mapping.json') if self.project_folder else None
-            if mapping_path and os.path.exists(mapping_path):
-                with open(mapping_path, 'r', encoding='utf-8') as f:
-                    saved_mapping = json.load(f)
-                # Validate it has expected structure
-                if isinstance(saved_mapping, dict) and len(saved_mapping) > 0:
-                    # Rebuild root_id_mapping and id_to_root from saved file
-                    self.root_id_mapping = {}
-                    self.id_to_root = {}
-                    self.root_mapping_dict = saved_mapping
-                    for rid_str, entry in saved_mapping.items():
-                        try:
-                            rid = int(rid_str)
-                            # Get root name from entry or id_to_root convention
-                            if isinstance(entry, dict):
-                                # Find the root name - check folder1 files or use index
-                                if rid - 1 < len(self.multispectral_root_names):
-                                    root_name = self.multispectral_root_names[rid - 1]
-                                    self.root_id_mapping[root_name] = rid
-                                    self.id_to_root[rid] = root_name
-                                    # Also map thermal/RGB root if exists
-                                    tr_idx = (rid - 1) + self.root_offset
-                                    if hasattr(self, 'thermal_rgb_root_names') and 0 <= tr_idx < len(self.thermal_rgb_root_names):
-                                        tr_root = self.thermal_rgb_root_names[tr_idx]
-                                        self.root_id_mapping[tr_root] = rid
-                        except (ValueError, TypeError):
-                            continue
-                    if self.root_id_mapping:
-                        root_mapping_loaded = True
-                        logging.info(f"[load_project] Loaded existing root_mapping.json with {len(self.root_id_mapping)} entries")
-        except Exception as e:
-            logging.debug(f"[load_project] Could not load root_mapping.json: {e}")
-        
-        # Fallback: Try to load root_mapping from project.json if root_mapping.json not found
-        if not root_mapping_loaded:
-            try:
-                saved_mapping = project_data.get("root_mapping", {})
-                if isinstance(saved_mapping, dict) and len(saved_mapping) > 0:
-                    self.root_id_mapping = {}
-                    self.id_to_root = {}
-                    self.root_mapping_dict = saved_mapping
-                    for rid_str, entry in saved_mapping.items():
-                        try:
-                            rid = int(rid_str)
-                            if isinstance(entry, dict):
-                                if rid - 1 < len(self.multispectral_root_names):
-                                    root_name = self.multispectral_root_names[rid - 1]
-                                    self.root_id_mapping[root_name] = rid
-                                    self.id_to_root[rid] = root_name
-                                    tr_idx = (rid - 1) + self.root_offset
-                                    if hasattr(self, 'thermal_rgb_root_names') and 0 <= tr_idx < len(self.thermal_rgb_root_names):
-                                        tr_root = self.thermal_rgb_root_names[tr_idx]
-                                        self.root_id_mapping[tr_root] = rid
-                        except (ValueError, TypeError):
-                            continue
-                    if self.root_id_mapping:
-                        root_mapping_loaded = True
-                        logging.info(f"[load_project] Loaded root_mapping from project.json with {len(self.root_id_mapping)} entries")
-            except Exception as e:
-                logging.debug(f"[load_project] Could not load root_mapping from project.json: {e}")
-        
-        if not root_mapping_loaded:
-            self.map_matching_roots()
-        else:
-            # --- CRITICAL FIX: Restore filtered state from mapping ---
-            # If we loaded a mapping, it implies the user might have filtered images.
-            # The earlier load_multispectral_images_from_folder() brought back ALL files.
-            # We must now prune/rebuild the lists to match the saved mapping.
-            
-            logging.info(f"[load_project] Restoring filtered state from {len(self.root_mapping_dict)} mapped roots...")
-            
-            new_ms_roots = []
-            new_ms_groups = defaultdict(list)
-            new_th_roots = []
-            new_th_groups = defaultdict(list)
-            
-            # Rebuild based on sorted root IDs
-            sorted_rids = sorted(self.id_to_root.keys())
-            
-            for rid in sorted_rids:
-                root_name = self.id_to_root[rid]
-                entry = self.root_mapping_dict.get(str(rid))
-                if not entry:
-                    continue
-                
-                # Restore Multispectral
-                # Entry schema: {'folder1': {'dir':..., 'files': [...]}, ...}
-                f1 = entry.get('folder1')
-                if f1 and f1.get('files'):
-                    # Reconstruct full paths
-                    d = f1.get('dir')
-                    # If dir is None or relative, try to resolve against current_folder_path
-                    dir_path = d
-                    if not dir_path or (not os.path.isabs(dir_path)):
-                        dir_path = self.current_folder_path
-                    
-                    files = []
-                    for fname in f1['files']:
-                        files.append(os.path.join(dir_path, fname))
-                    
-                    if files:
-                        new_ms_roots.append(root_name)
-                        new_ms_groups[root_name] = files
-
-                # Restore Thermal/RGB
-                f2 = entry.get('folder2')
-                if f2 and f2.get('files'):
-                    d = f2.get('dir')
-                    dir_path = d
-                    if not dir_path or (not os.path.isabs(dir_path)):
-                        dir_path = self.thermal_rgb_folder_path
-                    
-                    files = []
-                    for fname in f2['files']:
-                        files.append(os.path.join(dir_path, fname))
-                    
-                    if files:
-                        # For thermal, we track roots but usually they align with MS via offset
-                        # We'll just add to groups. If separate root names needed, adds here.
-                        # (Normally th root names are just same logic or different list)
-                        # We need the thermal ROOT NAME. 
-                        # Usually implied by offset, but let's try to find it or infer it.
-                        # If we have a stored list of thermal roots, we might need to find which one corresponds.
-                        # For now, just store in the group dict using the root_name? 
-                        # Wait, thermal groups usually keyed by thermal root name.
-                        # Using ms root name as key for thermal group is SAFE if we share keys, 
-                        # but typically they use their own names.
-                        
-                        # Fallback: if we can't easily deduce thermal root name, 
-                        # use the first file's root name logic or just index?
-                        # ACTUALLY: existing load_thermal... populated self.thermal_rgb_root_names 
-                        # with ALL roots. We should pick the one that matches this ID.
-                        
-                        # Let's see if we can find the thermal root name for this RID
-                        # id_to_root[rid] gives the MS root name usually.
-                        # We need the TH root name.
-                        
-                        # Simple approach: Rebuild thermal roots only if we can match them.
-                        pass
-
-            # Apply restored MS lists
-            if new_ms_roots:
-                self.multispectral_root_names = new_ms_roots
-                self.multispectral_image_data_groups = new_ms_groups
-                self.root_names = list(self.multispectral_root_names)
-                logging.info(f"[load_project] Filtered down to {len(self.multispectral_root_names)} roots.")
-            
-            # Also invoke filter on thermal groups to keep them in sync
-            # (Loop through thermal_rgb_image_data_groups and valid_ms_roots?)
-            # For simplicity, if MS is filtered, thermal should ostensibly be filtered too 
-            # if we trust the map.
-            
-            # Re-generate thermal lists from the map (more robust)
-            # We need to populate new_th_roots and new_th_groups
-            
-            # Reset TH lists
-            from collections import defaultdict
-            self.thermal_rgb_root_names = []
-            self.thermal_rgb_image_data_groups = defaultdict(list)
-            
-            # Scan map again for thermal
-            for rid in sorted_rids:
-                entry = self.root_mapping_dict.get(str(rid))
-                if not entry: continue
-                
-                f2 = entry.get('folder2')
-                if f2 and f2.get('files'):
-                    d = f2.get('dir')
-                    dir_path = d or self.thermal_rgb_folder_path
-                    if not os.path.exists(dir_path) and not os.path.isabs(dir_path):
-                         dir_path = os.path.join(self.project_folder, dir_path) if dir_path else self.thermal_rgb_folder_path
-
-                    files = [os.path.join(dir_path, fn) for fn in f2['files']]
-                    if files:
-                        # Extract root name from first file to be safe? 
-                        # OR if we know the offset, we can't easily guess the name without scanning.
-                        # BETTER: Just infer it from filename
-                        th_root = self.extract_root_name(os.path.basename(files[0]))
-                        self.thermal_rgb_root_names.append(th_root)
-                        self.thermal_rgb_image_data_groups[th_root] = files
-            
-            # Invalidate filepath cache
-            self._filepath_to_root_cache = None
+        self._restore_saved_roots(project_data)
 
         # 5) Restore polygons & state
         progress.setLabelText("Restoring polygons...")
@@ -32225,8 +32115,7 @@ class ProjectTab(QtWidgets.QWidget):
         
         self.root_coordinates   = project_data.get("root_coordinates", {})
         self.current_root_index = project_data.get("current_root_index", 0)
-        from . import remove_image
-        remove_image.renumber(self)     # (a root can have gone since the files of its polygons were written)
+        self._number_polygons_by_image(self.all_polygons)
 
         # Log polygon count for debugging (fast count, don't iterate all values)
         group_count = len(self.all_polygons)
@@ -32367,6 +32256,8 @@ class ProjectTab(QtWidgets.QWidget):
         if not self.project_folder:
             self.save_project()
             return
+        if self._is_empty_tab():
+            return
 
         # Optional recompute prompt
         if not skip_recompute:
@@ -32399,6 +32290,12 @@ class ProjectTab(QtWidgets.QWidget):
                     self.root_coordinates = existing_project_data.get("root_coordinates", {})
                 except Exception as e:
                     print(f"Failed to load existing root coordinates: {e}")
+
+        # The roots as they are now, like save_project. After "Change Batch Size"
+        # or "Change Folders Path" the mapping in memory was still that of the
+        # former roots, and it brought them back when the project was opened.
+        # (Before the polygons: their files hold the root number.)
+        self.map_matching_roots()
 
         # Prepare project data (mirror save_project)
         # Polygons are NOT embedded (see save_incremental). With
@@ -32605,22 +32502,28 @@ class ProjectTab(QtWidgets.QWidget):
                 for p in (paths or []):
                     base_to_fp[os.path.splitext(os.path.basename(p))[0]] = p
         bases = sorted(base_to_fp, key=len, reverse=True)
+        in_overview = {}        # {file: (group, [its images])}
 
         def _split(fname):
+            """The group and the images of a file. Its name leaves open which of two images of one name; the overview
+            knows. (Without this, a crown changed by a quick save was on the last image of the name.)"""
+            if fname in in_overview:
+                return in_overview[fname]
             stem = fname[:-len('_polygons.json')]
             for b in bases:
                 if stem.endswith('_' + b):
-                    return stem[:-(len(b) + 1)], base_to_fp[b]
+                    return stem[:-(len(b) + 1)], [base_to_fp[b]]
             return None, None
 
         def _read(fname):
-            group, fp = _split(fname)
+            group, images = _split(fname)
             if not group:
                 return None
             try:
                 with open(os.path.join(polygons_dir, fname), 'r',
                           encoding='utf-8') as f:
-                    return group, fp, json.load(f)
+                    data = json.load(f)
+                return group, {fp: dict(data) for fp in images}
             except Exception as e:
                 logging.warning("[load_polygons_from_dir] unreadable %s: %s",
                                 fname, e)
@@ -32656,6 +32559,7 @@ class ProjectTab(QtWidgets.QWidget):
                 src = os.path.join(polygons_dir, src_name)
                 if src_name not in on_disk and not os.path.exists(src):
                     continue        # file deleted since the overview was written
+                in_overview.setdefault(src_name, (group, []))[1].append(fp)
                 if polygon_lod.entry_is_degenerate(e, ov_version):
                     # written before rings were protected from collapsing (the
                     # triangles on coarse rasters): its sidecar is read below
@@ -32701,8 +32605,7 @@ class ProjectTab(QtWidgets.QWidget):
                     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
                         for item in ex.map(_read, missing):
                             if item:
-                                m_group, m_fp, m_data = item
-                                result.setdefault(m_group, {})[m_fp] = m_data
+                                result.setdefault(item[0], {}).update(item[1])
                     logging.info("[load_polygons_from_dir] overview missed %d "
                                  "sidecar(s) (newly drawn?%s); read them directly",
                                  len(missing),
@@ -32717,7 +32620,9 @@ class ProjectTab(QtWidgets.QWidget):
                 logging.info("[load_polygons_from_dir] overview: %d group(s) "
                              "lazily in %.3fs (level %s)",
                              len(result), time.perf_counter() - t0, level)
-                return result
+                # It has whole paths, and can be older or newer than the folder
+                # in project.json.
+                return self._polygons_by_image(result)
             logging.info("[load_polygons_from_dir] overview stale (%d entries vs "
                          "%d files) -- rebuilding from disk", n_lazy, len(fnames))
 
@@ -32726,8 +32631,8 @@ class ProjectTab(QtWidgets.QWidget):
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
             for item in ex.map(_read, fnames):
                 if item:
-                    group, fp, data = item
-                    result.setdefault(group, {})[fp] = data
+                    result.setdefault(item[0], {}).update(item[1])
+        result = self._polygons_by_image(result)
         logging.info("[load_polygons_from_dir] %d file(s) -> %d group(s) in %.2fs",
                      len(fnames), len(result), time.perf_counter() - t0)
 
@@ -32812,6 +32717,14 @@ class ProjectTab(QtWidgets.QWidget):
                 return 0
         self._overview_future = ex.submit(_safe)
         return 0
+
+    def _names_twice(self):
+        """Whether two images of the project have one file name. The file of a polygon has that name too, so only the
+        overview says which of them it is on: it is not just a cache then, and a save writes it at once."""
+        images = {p for groups in (self.multispectral_image_data_groups, self.thermal_rgb_image_data_groups)
+                  for paths in groups.values() for p in paths}
+        names = {p.replace("\\", "/").rpartition("/")[2].rpartition(".")[0] for p in images}     # (faster than os.path)
+        return len(names) < len(images)
 
     def _overview_soon(self):
         """The overview, in the background, once nothing is loaded or drawn: in a project of 32,770 polygons it is 35 MB and
@@ -33253,6 +33166,19 @@ class ProjectTab(QtWidgets.QWidget):
         # Older sidecars that carry one are still read correctly.
         return data_to_save
 
+    def _is_empty_tab(self):
+        """True, and said, when load_project did not find the images (a drive that is not connected). Such a tab knows
+        its project and holds nothing: saved, it took the place of the project, and the crowns that an older project
+        has in project.json only were gone. (save_project refuses this too.)"""
+        if self.current_folder_path:
+            return False
+        QtWidgets.QMessageBox.warning(
+            self, "Not Saved",
+            "Nothing was saved: this project could not be opened, so its tab is empty.\n"
+            "The project itself is unchanged."
+        )
+        return True
+
     def save_incremental(self, show_status: bool = True, update_project_json: bool = True):
         """
         FAST SAVE: Saves modified polygon files AND optionally updates project.json state.
@@ -33272,6 +33198,8 @@ class ProjectTab(QtWidgets.QWidget):
         if not self.project_folder:
             # No project folder - fall back to full save
             self.save_project()
+            return
+        if self._is_empty_tab():
             return
         
         dirty = getattr(self, '_dirty_polygon_entries', set())
@@ -33398,7 +33326,11 @@ class ProjectTab(QtWidgets.QWidget):
                     existing_data["all_polygons"] = {k: v for k, v in (self.all_polygons or {}).items()}
                     existing_data["polygons_external"] = False
                 existing_data["current_root_index"] = self.current_root_index
-                existing_data["root_coordinates"] = getattr(self, "root_coordinates", {}) or {}
+                # The folder is stored by a save of the project, not here: after
+                # "Change Folders Path" these are not of the images in this file.
+                folder = existing_data.get("rgb_folder_path") or existing_data.get("multispectral_folder_path")
+                if not folder or folder == self.current_folder_path:
+                    existing_data["root_coordinates"] = getattr(self, "root_coordinates", {}) or {}
                 _annot = self._annotator_payload()
                 if _annot is not None:
                     existing_data["annotator"] = _annot
@@ -33454,7 +33386,7 @@ class ProjectTab(QtWidgets.QWidget):
     
     def _autosave_tick(self):
         """Called by autosave timer - performs incremental save if there are changes."""
-        if not self.project_folder:
+        if not self.project_folder or not self.current_folder_path:
             return
         
         # CRITICAL FIX: Sync ALL viewer polygons to memory BEFORE saving
@@ -35462,18 +35394,19 @@ class ProjectTab(QtWidgets.QWidget):
         logging.info(f"Grouped {total_images} images into {num_roots} roots from {folder_path}.")
         return True
 
-    def _setup_roots_from_single_folder_with_batch_SAFE(self, folder_path: str, old_rgb_folder: str = "", override_batch_size: int = None):
+    def _setup_roots_from_single_folder_with_batch_SAFE(self, folder_path: str, scan_folder: bool = False, override_batch_size: int = None):
         """
         Safe single-folder (RGB/stack) builder:
+          • Takes the images the project has, without those "Filter Similar Images" took out;
+            with scan_folder (another folder was chosen) those of the folder.
           • Prompts for batch size (unless override_batch_size is given) and groups images.
           • Preserves project name and polygons.
-          • Remaps polygon keys (filepaths) into the new folder by matching basenames.
+          • With scan_folder, remaps polygon keys (filepaths) into the new folder by matching basenames.
           • Keeps current_folder_path set.
 
-        Returns True on success, False if user cancels or folder invalid.
+        Returns True on success. False if user cancels, folder invalid or without images: nothing is changed.
         """
-        import os, logging, copy
-        from collections import defaultdict
+        import os, logging
         from PyQt5 import QtWidgets
 
         # 1) Validate folder
@@ -35481,12 +35414,34 @@ class ProjectTab(QtWidgets.QWidget):
             logging.warning("SAFE builder: invalid folder_path")
             return False
 
-        # 2) Determine batch size
+        # 2) Collect images, before anything is cleared
+        all_images = []
+        if not scan_folder:
+            for rn in self.multispectral_root_names:
+                all_images.extend(self.multispectral_image_data_groups.get(rn, []))
+            logging.info(f"Collected {len(all_images)} images from memory (preserving filter).")
+        if not all_images:
+            image_extensions = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.cogref')
+            all_images = [
+                os.path.join(folder_path, f)
+                for f in sorted(os.listdir(folder_path))
+                if f.lower().endswith(image_extensions)
+            ]
+        if not all_images:
+            QtWidgets.QMessageBox.warning(self, "No Images Found", "No images were found in the selected folder.")
+            return False
+
+        # After "Folder Not Found" this tab is empty: load_project went no further.
+        saved = {}
+        if scan_folder and self.project_folder and not self.current_folder_path:
+            saved = self._read_json_silently(os.path.join(self.project_folder, 'project.json'))
+
+        # 3) Determine batch size
         if override_batch_size is not None and override_batch_size > 0:
             batch_size = int(override_batch_size)
         else:
             try:
-                cur_bs = int(getattr(self, "batch_size", 10) or 10)
+                cur_bs = int(saved.get("batch_size") or getattr(self, "batch_size", 10) or 10)
             except Exception:
                 cur_bs = 10
             batch_size, ok = QtWidgets.QInputDialog.getInt(
@@ -35498,20 +35453,18 @@ class ProjectTab(QtWidgets.QWidget):
         
         self.batch_size = int(batch_size)
 
-        # Use shallow copy instead of deepcopy for speed (we won't mutate inner objects, just move them)
-        saved_polys = getattr(self, "all_polygons", {})
+        # 4) Before the images and the polygons get other paths: which files each root had, and the
+        # polygons that were changed into their files
+        def _file_names(groups):
+            return {root: [os.path.basename(p).lower() for p in files] for root, files in groups.items()}
+
+        files_before = {root: list(files) for root, files in
+                        (saved.get("multispectral_image_data_groups") or self.multispectral_image_data_groups).items()}
+        if scan_folder:
+            self.update_all_polygons()
+            self._flush_dirty_polygons()
         saved_project_folder = getattr(self, "project_folder", None)
         saved_current_root_index = int(getattr(self, "current_root_index", 0) or 0)
-
-        # 4) Collect images from MEMORY FIRST (before clearing!)
-        # This preserves filtered state when just changing batch size.
-        all_images = []
-        ms_groups_snap = dict(getattr(self, "multispectral_image_data_groups", {}) or {})
-        ms_roots_snap  = list(getattr(self, "multispectral_root_names", []) or [])
-        if ms_roots_snap and ms_groups_snap:
-            for rn in ms_roots_snap:
-                all_images.extend(ms_groups_snap.get(rn, []))
-            logging.info(f"Collected {len(all_images)} images from memory (preserving filter).")
 
         # 5) NOW clear image-group structures (do NOT nuke polygons/paths)
         try:
@@ -35528,23 +35481,14 @@ class ProjectTab(QtWidgets.QWidget):
             try: self.clear_image_grid()
             except Exception: pass
         if hasattr(self, "polygon_manager") and hasattr(self.polygon_manager, "list_widget"):
-            try: self.polygon_manager.list_widget.clear()
+            try:
+                self.polygon_manager.list_widget.clear()
+                # (else it stays empty: the names are the same)
+                self.polygon_manager._groups_by_filepath = None
+                self.polygon_manager._cached_group_names = None
             except Exception: pass
 
-        # 6) Fallback to disk scan ONLY if memory was empty (e.g. different folder)
-        if not all_images:
-            image_extensions = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.cogref', '.PNG', '.JPG', '.JPEG', '.BMP', '.TIF', '.TIFF', '.COGREF')
-            all_images = [
-                os.path.join(folder_path, f)
-                for f in sorted(os.listdir(folder_path))
-                if any(f.endswith(ext) for ext in image_extensions)
-            ]
-        
-        if not all_images:
-            QtWidgets.QMessageBox.warning(self, "No Images Found", "No images were found in the selected folder.")
-            return False
-
-        # 7) Build batches as roots
+        # 6) Build batches as roots
         from math import ceil
         total_images = len(all_images)
         num_roots = ceil(total_images / self.batch_size)
@@ -35566,13 +35510,22 @@ class ProjectTab(QtWidgets.QWidget):
             self.thermal_rgb_image_data_groups[root].extend(imgs)
 
         self.root_names = list(self.multispectral_root_names)
-        self.root_id_mapping = {name: idx + 1 for idx, name in enumerate(self.multispectral_root_names)}
         self.current_root_index = 0 if self.multispectral_root_names else -1
 
-        # 7) Update mode/paths
+        # 7) Update mode/paths, number the roots
         self.current_folder_path = folder_path
         self.thermal_rgb_folder_path = ""
         self.mode = "rgb_only"
+        self._build_root_mapping()
+
+        # Coordinates go by the name of the root: right for the same images only. In a folder that was moved every root
+        # has the same file names; with another batch size, Root2 has other images. (Not an empty dict:
+        # save_project_quick would take those in project.json.)
+        listed, groups = saved.get("root_coordinates") or self.root_coordinates or {}, self.multispectral_image_data_groups
+        if not (scan_folder and _file_names(groups) == _file_names(files_before)):
+            listed = {name: listed.get(name) or {} if groups[name] == files_before.get(name) else {}
+                      for name in self.root_names}
+        self.root_coordinates = listed
 
         # 8) UI slider/label
         try:
@@ -35589,41 +35542,22 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception:
             pass
 
-        # 9) Remap polygon filepaths by basename into the new folder AND new group structure
+        # 9) The polygons go with their images, and have the numbers of the roots these are in now
         # Structure: all_polygons[polygon_name][filepath] = polygon_data
-        # NOTE: polygon_name is the polygon's name (like "ad"), NOT the root name!
         try:
-            # Build an index for fast lookups: basename -> index in all_images
-            # This is O(N) where N = total images
-            bn_to_idx = {os.path.basename(fp): i for i, fp in enumerate(all_images)}
-
-            new_polys = defaultdict(dict)
-            
-            # Iterate only through existing polygons (O(P) where P << N usually)
-            for group, by_fp in (saved_polys or {}).items():
-                for old_fp, pdata in (by_fp or {}).items():
-                    bn = os.path.basename(old_fp)
-                    idx = bn_to_idx.get(bn)
-                    
-                    if idx is not None:
-                        # Calculated expected root based on new batch size
-                        new_root_idx = idx // self.batch_size
-                        
-                        if 0 <= new_root_idx < len(self.multispectral_root_names):
-                            new_fp = all_images[idx]  # Use the fresh path from current scan
-                            
-                            # UPDATE INTERNAL ROOT PROPERTY
-                            if isinstance(pdata, dict):
-                                # Update "root" to the new root ID (numeric string like "1", "2", etc.)
-                                pdata["root"] = str(new_root_idx + 1)
-                            
-                            # FIX: Keep original polygon group name (e.g. "ad"), NOT root name
-                            new_polys[group][new_fp] = pdata
-            
-            self.all_polygons = dict(new_polys)
+            if scan_folder:
+                polygons = self.all_polygons
+                if saved:
+                    polygons = self._load_polygons_from_dir() or saved.get("all_polygons") or {}
+                self.all_polygons = self._polygons_by_image(polygons)
+            else:       # without those of the images that were filtered out
+                left = {group: {fp: rec for fp, rec in file_map.items() if self.get_root_by_filepath(fp)}
+                        for group, file_map in self.all_polygons.items()}
+                self.all_polygons = {group: file_map for group, file_map in left.items() if file_map}
+            self._number_polygons_by_image(self.all_polygons)
         except Exception as e:
             logging.warning(f"Polygon remap failed, keeping original polygons: {e}")
-            self.all_polygons = saved_polys
+        self._poly_norm_index_invalid = True
 
         # 10) Restore project folder reference and previous root selection (if still valid)
         self.project_folder = saved_project_folder
@@ -35633,6 +35567,7 @@ class ProjectTab(QtWidgets.QWidget):
         logging.info(f"[SAFE] Grouped {total_images} images into {num_roots} roots from {folder_path}.")
 
         # Kick off background thumbnail generation for slider preview
+        self._thumb_gen_running = False             # (one that still runs is for the former roots)
         try:
             self._generate_thumbnail_cache()
         except Exception:
@@ -35643,131 +35578,22 @@ class ProjectTab(QtWidgets.QWidget):
     def _setup_roots_from_single_folder_with_batch(self, folder_path: str):
         return self._setup_roots_from_single_folder_with_batch_SAFE(folder_path)
 
-    def _fast_update_polygon_roots_on_disk(self, basename_to_new_root: dict):
-        """
-        FAST polygon root update: Only updates the "root" field in polygon JSON files.
-        
-        Args:
-            basename_to_new_root: dict mapping image basename (without extension) -> new root ID string
-                                  e.g. {"IMG_0001": "1", "IMG_0002": "1", "IMG_0003": "2", ...}
-        
-        This is O(P) where P = number of polygon files, with minimal JSON parsing.
-        """
-        import os, json, logging
-        
-        project_folder = getattr(self, "project_folder", None)
-        if not project_folder:
-            logging.debug("_fast_update_polygon_roots_on_disk: no project_folder")
-            return 0
-        
-        polygons_dir = os.path.join(project_folder, "polygons")
-        if not os.path.isdir(polygons_dir):
-            logging.debug("_fast_update_polygon_roots_on_disk: no polygons directory")
-            return 0
-        
-        updated_count = 0
-        
-        # Scan all polygon JSON files
-        try:
-            for filename in os.listdir(polygons_dir):
-                if not filename.endswith("_polygons.json"):
-                    continue
-                
-                # Extract image base from filename pattern: {group}_{imageBase}_polygons.json
-                # e.g. "ad_IMG_0001_polygons.json" -> "IMG_0001"
-                base_part = filename[:-len("_polygons.json")]  # Remove "_polygons.json"
-
-                # Group names may contain underscores (e.g. "random_shape_5"), so the
-                # image base is NOT simply "everything after the first underscore".
-                # Fast heuristic first; if that isn't a known basename, match the known
-                # image basename that is a suffix of base_part (longest wins).
-                underscore_idx = base_part.find("_")
-                image_base = base_part if underscore_idx == -1 else base_part[underscore_idx + 1:]
-                if image_base not in basename_to_new_root:
-                    best = None
-                    for bn in basename_to_new_root.keys():
-                        if base_part == bn or base_part.endswith("_" + bn):
-                            if best is None or len(bn) > len(best):
-                                best = bn
-                    if best is not None:
-                        image_base = best
-                
-                # Look up new root for this image
-                new_root_id = basename_to_new_root.get(image_base)
-                if new_root_id is None:
-                    # Try without extension variations
-                    for bn, rid in basename_to_new_root.items():
-                        if bn.startswith(image_base) or image_base.startswith(bn):
-                            new_root_id = rid
-                            break
-                
-                if new_root_id is None:
-                    continue  # Image not in current batch, skip
-                
-                filepath = os.path.join(polygons_dir, filename)
-                
-                try:
-                    # Read, update root, write back
-                    with open(filepath, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                    
-                    old_root = data.get("root")
-                    if old_root != new_root_id:
-                        data["root"] = new_root_id
-                        polygon_lod.dump_sidecar(filepath, data)  # C-encoder JSON, atomic
-                        updated_count += 1
-                        
-                except Exception as e:
-                    logging.warning(f"Failed to update polygon file {filename}: {e}")
-                    continue
-        
-        except Exception as e:
-            logging.error(f"_fast_update_polygon_roots_on_disk failed: {e}")
-        
-        logging.info(f"_fast_update_polygon_roots_on_disk: updated {updated_count} polygon files")
-        return updated_count
-
-    def _build_basename_to_root_mapping(self, all_images: list, batch_size: int) -> dict:
-        """
-        Build a fast lookup dictionary: image basename (no ext) -> root ID string.
-        
-        Args:
-            all_images: List of full image paths in order
-            batch_size: Images per root
-            
-        Returns:
-            dict like {"IMG_0001": "1", "IMG_0002": "1", "IMG_0003": "2", ...}
-        """
-        import os
-        mapping = {}
-        for idx, fp in enumerate(all_images):
-            # Get basename without extension
-            basename = os.path.basename(fp)
-            name_no_ext = os.path.splitext(basename)[0]
-            
-            # Calculate root ID (1-indexed)
-            root_id = str((idx // batch_size) + 1)
-            mapping[name_no_ext] = root_id
-        
-        return mapping
-
     def change_batch_size(self):
         """
         Ask user for new batch size and update project data immediately.
         
         Flow:
         1. User enters new batch size
-        2. Collect all images in order
-        3. Build basename -> new root ID mapping  
-        4. Re-group images into new roots
-        5. Remap polygons in memory (update "root" field, keep polygon names)
-        6. Update polygon JSON files on disk (fast - only "root" field)
-        7. Reload current root in viewer
-        8. Update polygon manager
-        9. Save project
+        2. Re-group images into new roots; the polygons in memory get the numbers of these
+        3. Reload current root in viewer
+        4. Update polygon manager
+        5. Save project
+
+        The polygon files stay as they are. The number in one is that of the time it was written, and whoever reads it
+        takes the number of its image (_number_polygons_by_image). Writing the new one into 32,000 files took 14
+        minutes, with the window frozen: Windows' virus scanner checks a file when it is first opened (about 20 ms).
         """
         from PyQt5.QtWidgets import QInputDialog, QMessageBox
-        import os
 
         # Default to 4 as per user request if not set, or existing value
         current_val = int(getattr(self, "batch_size", 4) or 4)
@@ -35783,42 +35609,11 @@ class ProjectTab(QtWidgets.QWidget):
             
         logging.info(f"User changing batch_size from {current_val} to {new_val}")
         
-        # STEP 1: Collect all images BEFORE re-grouping
-        all_images = []
-        if hasattr(self, "current_folder_path") and self.current_folder_path:
-            # Try from existing groups first (faster)
-            if (hasattr(self, "multispectral_root_names") and 
-                hasattr(self, "multispectral_image_data_groups") and
-                self.multispectral_root_names):
-                try:
-                    for r in sorted(self.multispectral_root_names, 
-                                   key=lambda x: int(x.replace("Root", "")) if x.startswith("Root") else 0):
-                        all_images.extend(self.multispectral_image_data_groups.get(r, []))
-                except Exception:
-                    all_images = []
-            
-            # Fallback to disk scan
-            if not all_images:
-                image_extensions = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.cogref',
-                                   '.PNG', '.JPG', '.JPEG', '.BMP', '.TIF', '.TIFF', '.COGREF')
-                try:
-                    all_images = [
-                        os.path.join(self.current_folder_path, f)
-                        for f in sorted(os.listdir(self.current_folder_path))
-                        if any(f.endswith(ext) for ext in image_extensions)
-                    ]
-                except Exception:
-                    pass
-        
-        if not all_images:
+        if not self.current_folder_path:
             QMessageBox.warning(self, "Error", "No images found to re-group.")
             return
         
-        # STEP 2: Build basename -> new root ID mapping for disk update
-        basename_to_root = self._build_basename_to_root_mapping(all_images, new_val)
-        logging.info(f"Built mapping for {len(basename_to_root)} images")
-        
-        # STEP 3: Re-group images (this also remaps polygons in memory)
+        # STEP 1: Re-group images (this also numbers the polygons in memory)
         success = self._setup_roots_from_single_folder_with_batch_SAFE(
             self.current_folder_path, 
             override_batch_size=new_val
@@ -35827,11 +35622,7 @@ class ProjectTab(QtWidgets.QWidget):
             QMessageBox.warning(self, "Update Failed", "Failed to re-group images with new batch size.")
             return
         
-        # STEP 4: Update polygon JSON files on disk (fast - only "root" field)
-        updated = self._fast_update_polygon_roots_on_disk(basename_to_root)
-        logging.info(f"Updated {updated} polygon files with new root IDs")
-        
-        # STEP 5: Reload current root in viewer
+        # STEP 2: Reload current root in viewer
         try:
             if self.multispectral_root_names and self.current_root_index >= 0:
                 current_root = self.multispectral_root_names[min(self.current_root_index, 
@@ -35846,21 +35637,20 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception as e:
             logging.warning(f"Failed to reload viewer: {e}")
         
-        # STEP 6: Update polygon manager
+        # STEP 3: Update polygon manager
         try:
             if hasattr(self, "update_polygon_manager"):
                 self.update_polygon_manager()
         except Exception as e:
             logging.warning(f"Failed to update polygon manager: {e}")
         
-        # STEP 7: Save project
+        # STEP 4: Save project
         if hasattr(self, "save_project_quick"):
             try:
                 self.save_project_quick(skip_polygon_files=True)
                 QMessageBox.information(self, "Saved", 
                     f"Batch size updated to {new_val}.\n"
-                    f"Images re-grouped into {len(self.multispectral_root_names)} roots.\n"
-                    f"{updated} polygon files updated.")
+                    f"Images re-grouped into {len(self.multispectral_root_names)} roots.")
             except Exception as e:
                 logging.error(f"Failed to quick-save: {e}")
                 QMessageBox.critical(self, "Save Error", f"Failed to save changes:\n{e}")
@@ -35871,6 +35661,7 @@ class ProjectTab(QtWidgets.QWidget):
         """
         Change project folder path(s) safely, rebuild roots when needed, refresh the viewer,
         and (ONLY in dual-folder mode) run the SAME offset flow as open_folder (matching_roots_dialog).
+        In a single folder: its images, in batches of the size asked for; cancelled, nothing changes.
         """
         import os, logging
         from PyQt5 import QtWidgets, QtCore
@@ -35955,19 +35746,19 @@ class ProjectTab(QtWidgets.QWidget):
                 if picked_ms and picked_ms != current_ms:
                     new_ms = picked_ms; any_changed = True; changed_sides.append("Multispectral")
 
-            # Commit
-            self.current_folder_path = new_ms
-            self.thermal_rgb_folder_path = new_trgb
-            self.mode = "dual_folder"
-
             if not any_changed:
                 return
 
-            ms_ok   = _existing_dir(self.current_folder_path)
-            trgb_ok = _existing_dir(self.thermal_rgb_folder_path)
+            ms_ok   = _existing_dir(new_ms)
+            trgb_ok = _existing_dir(new_trgb)
 
             try:
                 if ms_ok and trgb_ok:
+                    # Commit
+                    self.current_folder_path = new_ms
+                    self.thermal_rgb_folder_path = new_trgb
+                    self.mode = "dual_folder"
+
                     # Load both sides
                     if hasattr(self, "load_multispectral_images_from_folder"):
                         self.load_multispectral_images_from_folder(self.current_folder_path)
@@ -35991,6 +35782,7 @@ class ProjectTab(QtWidgets.QWidget):
 
                     # Now clamp index/offset to avoid OOB, then refresh
                     _clamp_index_and_offset()
+                    self._images_moved((current_ms, new_ms), (current_trgb, new_trgb))
                     try:
                         self.refresh_viewer()
                     except Exception as e:
@@ -36004,11 +35796,9 @@ class ProjectTab(QtWidgets.QWidget):
 
                 else:
                     # Fallback to single (NO offset UI here)
-                    one = self.current_folder_path if ms_ok else (self.thermal_rgb_folder_path if trgb_ok else "")
+                    one = new_ms if ms_ok else (new_trgb if trgb_ok else "")
                     if one:
-                        ok = self._setup_roots_from_single_folder_with_batch_SAFE(
-                            one, old_rgb_folder=(current_ms or current_trgb)
-                        )
+                        ok = self._setup_roots_from_single_folder_with_batch_SAFE(one, scan_folder=True)
                         if not ok:
                             return
                         self.current_folder_path = one
@@ -36016,6 +35806,7 @@ class ProjectTab(QtWidgets.QWidget):
                         self.mode = "rgb_only"
                         # Clamp and refresh
                         _clamp_index_and_offset()
+                        self._images_moved((current_ms, one), (current_trgb, one))
                         self.refresh_viewer()
 
             except Exception as e:
@@ -36028,12 +35819,12 @@ class ProjectTab(QtWidgets.QWidget):
                 mb.exec_()
 
         else:
-            # rgb_only (unchanged)
+            # rgb_only
             picked = _pick_dir("Select new RGB folder", start_dir=current_ms)
-            if not picked or picked == current_ms:
+            if not picked or os.path.normcase(os.path.normpath(picked)) == os.path.normcase(os.path.normpath(current_ms)):
                 return
             try:
-                ok = self._setup_roots_from_single_folder_with_batch_SAFE(picked, old_rgb_folder=current_ms)
+                ok = self._setup_roots_from_single_folder_with_batch_SAFE(picked, scan_folder=True)
                 if not ok:
                     return
                 self.current_folder_path = picked
@@ -36041,6 +35832,7 @@ class ProjectTab(QtWidgets.QWidget):
                 self.mode = "rgb_only"
                 # Clamp & refresh
                 _clamp_index_and_offset()
+                self._images_moved((current_ms, picked))
                 self.refresh_viewer()
             except Exception as e:
                 import logging
@@ -37577,41 +37369,6 @@ class ProjectTab(QtWidgets.QWidget):
         self._filepath_to_root_cache = None
         self._filepath_to_root_cache_key = None
         
-        # Rebuild id_to_root mapping (root_id -> root_name)
-        try:
-            id_to_root = {}
-            rootname_to_new_id = {}
-            for idx, rn in enumerate(self.root_names):
-                id_to_root[idx + 1] = rn  # 1-based IDs
-                rootname_to_new_id[rn] = idx + 1
-            self.id_to_root = id_to_root
-        except Exception as e:
-            logging.error(f"Failed to rebuild id_to_root after filter: {e}")
-            rootname_to_new_id = {}
-
-        # Reindex polygon 'root' fields so they match new root indices
-        try:
-            all_polys = getattr(self, "all_polygons", {})
-            reindexed = 0
-            for group_name, file_map in all_polys.items():
-                if not isinstance(file_map, dict):
-                    continue
-                for filepath, poly_data in file_map.items():
-                    if not isinstance(poly_data, dict):
-                        continue
-                    # Look up which root this file belongs to now
-                    root_name = self.get_root_by_filepath(filepath)
-                    if root_name and root_name in rootname_to_new_id:
-                        new_id = rootname_to_new_id[root_name]
-                        old_id = poly_data.get('root')
-                        if str(old_id) != str(new_id):
-                            poly_data['root'] = str(new_id)
-                            reindexed += 1
-            if reindexed:
-                logging.info(f"Reindexed {reindexed} polygon root fields after filter.")
-        except Exception as e:
-            logging.error(f"Failed to reindex polygon roots after filter: {e}")
-
         # --- REBUILD & RELOAD ---
         
         # 4b. Clear internal lookup caches
@@ -37620,9 +37377,10 @@ class ProjectTab(QtWidgets.QWidget):
         if hasattr(self, "_th_root_name_to_index"):
             self._th_root_name_to_index = None
             
-        # 4c. Rebuild root ID mappings
+        # 4c. Rebuild root ID mappings, and give the polygons the numbers their roots have now
         try:
             self.map_matching_roots()
+            self._number_polygons_by_image(self.all_polygons)
         except Exception as e:
              logging.error(f"Failed to rebuild root mappings: {e}")
         

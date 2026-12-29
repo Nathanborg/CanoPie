@@ -428,6 +428,19 @@ class ViewerLayers(QtCore.QObject):
         if new:
             self._write(os.path.join(new, VL.FILE_NAME), self._store)
 
+    def images_moved(self, moved):
+        """The project's images are in another folder (Change Folders Path): moved(path) is the new place of one, or
+        `path` itself. The lists go along; an image that has one there already keeps it."""
+        s = self.store()
+        for fp in s.images():
+            new, had = moved(fp), s.layers(fp)
+            now = [dict(x, path=moved(x["path"])) for x in had]
+            if (new == fp and now == had) or (new != fp and s.layers(new)):
+                continue
+            s.put(fp, [])
+            s.put(new, now)
+            self._changed(new, None if new == fp else fp)
+
     def add(self, main, paths):
         """Put files on top of the layers of an image, and the first of them on
         screen. The images that are layers of it already stay where they are.
