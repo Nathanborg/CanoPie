@@ -4,8 +4,9 @@ Validate the crown annotator against field observations.
 Takes a crown map (a polygon shapefile with a field-observed class per crown,
 e.g. the BCI crown map's ``Liana`` index 0-4), puts the crowns on one image
 (georeferenced: any CRS the .prj names, any image CanoPie reads with a
-transform, including ArcGIS tile pointers), asks Claude for the matching rubric
-field on a stratified sample, and reports how well the two agree.
+transform, including ArcGIS tile pointers), asks Claude for the matching
+built-in field on a stratified sample, as Annotate crowns asks about a crown
+with one date (crown_series.py), and reports how well the two agree.
 
     python -m canopie.crown_validate \\
         --shapefile C:\\BCI_a_bunch\\converted_vectors\\combined_crownmaps_2025\\combined_crownmaps_2025_woodysp6_final.shp \\
@@ -24,7 +25,6 @@ protocol really uses that scale before quoting the numbers.
 """
 from __future__ import annotations
 
-import concurrent.futures as cf
 import csv
 import json
 import logging
@@ -33,7 +33,9 @@ import random
 
 import numpy as np
 
+from . import canopy_finder as CF
 from . import crown_annotator as ca
+from . import crown_series as CS
 
 DEFAULT_SITE = ("RGB orthophotos of the 50-ha forest dynamics plot on Barro Colorado Island, "
                 "Panama. Dry season December-April, wet season May-November.")
@@ -72,7 +74,7 @@ def load_crowns(shp_path, field, image_path, min_area=0.0, min_illum=None, valid
         raise RuntimeError("The image has no georeference CanoPie can read: %s" % image_path)
     if src is None:
         raise RuntimeError("The shapefile has no .prj; its coordinate system is unknown.")
-    x0, rx, _a, y0, _b, ry = [float(v) for v in prof.transform]
+    x0, a, b, y0, d, e = [float(v) for v in prof.transform]
     W, H = int(prof.width), int(prof.height)
     tr = Transformer.from_crs(src, CRS.from_epsg(int(prof.epsg)), always_xy=True)
     stats = {"features": len(feats), "no_value": 0, "small": 0, "shaded": 0, "off_image": 0}
@@ -104,13 +106,31 @@ def load_crowns(shp_path, field, image_path, min_area=0.0, min_illum=None, valid
         if ring is None:
             continue
         xs, ys = tr.transform(np.asarray(ring)[:, 0], np.asarray(ring)[:, 1])
-        px = (np.asarray(xs) - x0) / rx
-        py = (np.asarray(ys) - y0) / ry
+        px, py = np.linalg.solve([[a, b], [d, e]], [np.asarray(xs) - x0, np.asarray(ys) - y0])
         if px.min() < 0 or py.min() < 0 or px.max() >= W or py.max() >= H:
             stats["off_image"] += 1
             continue
         crowns.append({"points": np.stack([px, py], axis=1).tolist(), "truth": truth, "props": props})
     return crowns, {"w": W, "h": H}, stats
+
+
+def as_tree(crown, name, image, geo=None):
+    """A crown of load_crowns() as crown_series asks about it. ``geo``: the image's canopy_finder frame."""
+    pts = np.asarray(crown["points"], np.float64)
+    located = geo is not None and geo.located
+    shot = CS.Shot(name, image, {}, pts, float(np.mean(CF.gsd_m(geo, *pts.mean(axis=0)))) if located else None)
+    return CS.Tree(name, shot, [shot])
+
+
+def picture(read, tree, max_nodata):
+    """The JPEG of the crown as it is sent, None where more than ``max_nodata`` of its box holds no data (the edge of
+    the mosaic, missing tiles)."""
+    t = tree.ref
+    (x0, y0), (x1, y1) = np.floor(t.pts.min(axis=0)).astype(int), np.ceil(t.pts.max(axis=0)).astype(int)
+    a, ok, _f, _o = read(t.fp, t.ax, x0, y0, x1, y1, bands=t.bands, factor=max(1.0, max(x1 - x0, y1 - y0) / 400.0))
+    if a.size == 0 or float((~ok | (np.nan_to_num(a).max(axis=2) == 0)).mean()) > max_nodata:
+        return None
+    return CS.look(read, tree, t)
 
 
 def stratified(crowns, per_class, seed=0):
@@ -233,7 +253,7 @@ def _tag(c):
     return str(c["props"].get("Plot_tag") or c["props"].get("Tag") or id(c))
 
 
-def few_shot_grid(reader, ref, crowns, per_class, cuts, seed=1, exclude=(), side=256, max_nodata=0.03):
+def few_shot_grid(read, image, geo, crowns, per_class, cuts, seed=1, exclude=(), side=256, max_nodata=0.03):
     """One labelled image: a column per field class, ``per_class`` example
     crowns each, drawn from crowns NOT in ``exclude`` (the test sample).
     Returns (jpg bytes, label text, [tags used])."""
@@ -249,13 +269,10 @@ def few_shot_grid(reader, ref, crowns, per_class, cuts, seed=1, exclude=(), side
         for c in pool:
             if len(tiles) >= per_class:
                 break
-            cr = ca.read_crown(reader, c["points"], ref)
-            if cr is None:
+            jpg = picture(read, as_tree(c, _tag(c), image, geo), max_nodata)
+            if jpg is None:
                 continue
-            x0, y0, x1, y1 = cr["box"]
-            if float((cr["rgb"][y0:y1, x0:x1].max(axis=2) == 0).mean()) > max_nodata:
-                continue
-            tiles.append(cv2.resize(ca.finish_crop(cr), (side, side)))
+            tiles.append(cv2.resize(cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)[..., ::-1], (side, side)))
             used.append(_tag(c))
         while len(tiles) < per_class:
             tiles.append(np.zeros((side, side, 3), np.uint8))
@@ -265,10 +282,10 @@ def few_shot_grid(reader, ref, crowns, per_class, cuts, seed=1, exclude=(), side
         cols.append(np.vstack([head] + tiles))
         cols.append(np.full((cols[-1].shape[0], 6, 3), 255, np.uint8))
     grid = np.hstack(cols[:-1])
-    text = ("LABELLED EXAMPLES from field surveys of this same forest and mosaic. Each COLUMN is one "
+    text = ("examples.jpg holds LABELLED EXAMPLES from field surveys of this same forest and mosaic. Each COLUMN is one "
             "field liana class, scored by observers on the ground for the outlined crown: "
             + "; ".join("class %d = %s of the crown covered by lianas" % (k, labels[k]) for k in range(n))
-            + ". Study how the classes differ in THIS imagery, then estimate the CURRENT crown on the "
+            + ". Study how the classes differ in THIS imagery, then estimate the crown of ref.jpg on the "
               "same scale.")
     return ca.jpeg_bytes(grid, 85), text, used
 
@@ -406,7 +423,7 @@ def calibrate_dir(out, field="Liana", n_classes=5):
 
 # --- run ------------------------------------------------------------------------------
 def run(shp, image, out, field="Liana", rubric_field="liana cover", per_class=10, cuts=(2, 25, 50, 75),
-        model=ca.MODEL, backend="auto", workers=3, dry_run=False, min_area=30.0, min_illum=None,
+        model=CS.MODEL, backend="auto", workers=3, dry_run=False, min_area=30.0, min_illum=None,
         seed=0, site=DEFAULT_SITE, log=print, max_nodata=0.03, classes=None, few_shot=0):
     os.makedirs(out, exist_ok=True)
     n_classes = len(cuts) + 1
@@ -419,72 +436,60 @@ def run(shp, image, out, field="Liana", rubric_field="liana cover", per_class=10
     sample = stratified(crowns, per_class, seed)
     log("sample: %d crowns, %s per class" % (len(sample), {k: sum(1 for c in sample if c["truth"] == k)
                                                            for k in range(n_classes)}))
-    spec = next((dict(f, use=True) for f in ca.DEFAULT_FIELDS + ca.PRESET_FIELDS if f["name"] == rubric_field), None)
-    if spec is None:
-        raise SystemExit("No built-in field named '%s'." % rubric_field)
-    rubric = ca.Rubric([spec], site, matched=False)
-    reader = ca.open_image(image)
-    if reader is None:
-        raise SystemExit("Cannot open %s" % image)
+    spec = ca.builtin(rubric_field)
+    if spec is None or spec["kind"] != ca.KIND_NUMBER or spec.get("compute"):
+        raise SystemExit("No built-in number field named '%s'." % rubric_field)
+    fields = [ca.normalise_field(dict(spec, use=True))]
+    read, geo = CF.Frames().read, CF.frame_for(image, ax={})
     crops, skipped = [], 0
     for i, c in enumerate(sample):
-        cr = ca.read_crown(reader, c["points"], ref)
-        if cr is None:
-            continue
-        x0, y0, x1, y1 = cr["box"]
-        if float((cr["rgb"][y0:y1, x0:x1].max(axis=2) == 0).mean()) > max_nodata:
-            skipped += 1                    # mosaic edge / missing tiles
-            continue
-        jpg = ca.jpeg_bytes(ca.finish_crop(cr))
         tag = str(c["props"].get("Plot_tag") or c["props"].get("Tag") or i)
+        tree = as_tree(c, tag, image, geo)
+        jpg = picture(read, tree, max_nodata)
+        if jpg is None:
+            skipped += 1
+            continue
         name = "%s__%s__c%d.jpg" % (field, ca._safe(tag, 30), c["truth"])
         with open(os.path.join(out, name), "wb") as fh:
             fh.write(jpg)
-        crops.append((c, tag, name, jpg))
+        tree.ref.key = len(crops)
+        crops.append((c, tag, name, jpg, tree))
     if skipped:
         log("skipped %d crop(s) with more than %d%% no-data (mosaic edge)" % (skipped, round(max_nodata * 100)))
     _contact_sheet(out, crops)
-    context = None
+    more = None
     if few_shot:
         all_on_image, _r, _s = load_crowns(shp, field, image, min_area=min_area, min_illum=min_illum,
                                            valid=set(range(n_classes)))
-        grid, text, _used = few_shot_grid(reader, ref, all_on_image, few_shot, cuts,
-                                          exclude={t for _c, t, _n, _j in crops})
+        grid, text, _used = few_shot_grid(read, image, geo, all_on_image, few_shot, cuts,
+                                          exclude={crop[1] for crop in crops})
         with open(os.path.join(out, "few_shot_examples.jpg"), "wb") as fh:
             fh.write(grid)
-        context = [(text, grid)]
+        more = ("examples.jpg", grid, text)
         log("few-shot: %d example crowns per class, none from the test sample (few_shot_examples.jpg)" % few_shot)
     if dry_run:
         log("dry run: %d crops and contact_sheet.jpg in %s" % (len(crops), out))
         return None
     client = ca.make_backend(backend)
-    cache = os.path.join(out, "cache")
     rows = []
 
-    def one(item):
-        c, tag, name, jpg = item
-        res, cached = ca.annotate_crown(client, jpg, context, model, cache, rubric=rubric)
-        return c, tag, name, res, cached
+    def done(a):
+        c, tag, name = crops[a.key][:3]
+        pct = a.values.get(spec["id"])
+        row = {"tag": tag, "species": c["props"].get("SpeciesNam", ""), "truth": c["truth"],
+               "claude_pct": None if pct is None else round(pct, 1), "pred_class": to_class(pct, cuts),
+               "status": a.status, "area_m2": c["props"].get("Area_m2"), "census_date": c["props"].get("Census_dat"),
+               "crop": name}
+        rows.append(row)
+        log("[%d/%d] %s field %d -> Claude %s%% (class %s)" % (
+            len(rows), len(crops), tag, row["truth"], row["claude_pct"], row["pred_class"]))
 
-    with cf.ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
-        futs = [ex.submit(one, it) for it in crops]
-        for k, fu in enumerate(cf.as_completed(futs), 1):
-            try:
-                c, tag, name, res, cached = fu.result()
-            except SystemExit:
-                raise
-            except Exception as exc:
-                log("failed: %s" % exc)
-                continue
-            pct = res.get(rubric_field)
-            row = {"tag": tag, "species": c["props"].get("SpeciesNam", ""), "truth": c["truth"],
-                   "claude_pct": None if pct is None else round(pct, 1),
-                   "pred_class": to_class(pct, cuts), "confidence": res.get("confidence"),
-                   "area_m2": c["props"].get("Area_m2"), "census_date": c["props"].get("Census_dat"),
-                   "crop": name, "note": res.get("note", "")}
-            rows.append(row)
-            log("[%d/%d] %s field %d -> Claude %s%% (class %s)%s" % (
-                k, len(crops), tag, row["truth"], row["claude_pct"], row["pred_class"], " cached" if cached else ""))
+    rep = CS.run(read, [crop[4] for crop in crops], client, fields, model, place=site,
+                 cache_dir=os.path.join(out, "cache"), parallel=max(1, int(workers)), done=done, more=more)
+    for what, why in rep.failed:
+        log("failed: %s: %s" % (what, why))
+    if rep.problem:
+        raise SystemExit(rep.problem)
     rows.sort(key=lambda r: (r["truth"], r["tag"]))
     with open(os.path.join(out, "validation.csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()) if rows else ["tag"])
@@ -510,7 +515,7 @@ def _contact_sheet(out, crops, cols=8, side=200):
     except ImportError:
         return
     tiles = []
-    for c, tag, _name, jpg in crops:
+    for c, tag, _name, jpg, _tree in crops:
         im = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
         im = cv2.resize(im, (side, side))
         cv2.rectangle(im, (0, 0), (side, 18), (0, 0, 0), -1)
@@ -537,7 +542,7 @@ def main(argv=None):
     ap.add_argument("--cuts", default="2,25,50,75", help="upper %% bounds of classes 0..n-2")
     ap.add_argument("--min-area", type=float, default=30.0, help="m2 (Area_m2 column)")
     ap.add_argument("--min-illum", type=float, default=None, help="drop crowns with Illuminati below this")
-    ap.add_argument("--model", default=ca.MODEL)
+    ap.add_argument("--model", default=CS.MODEL)
     ap.add_argument("--backend", choices=["auto", "api", "claude-cli"], default="auto")
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--seed", type=int, default=0)

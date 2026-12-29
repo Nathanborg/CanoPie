@@ -353,21 +353,324 @@ def test_arrow_down_in_the_polygon_manager_moves_to_the_next_polygon(two_crowns,
     assert pm.get_selected_polygon_groups() == [b]
 
 
-def test_ml_manager_list_click_and_arrows_move_the_viewer(two_crowns, qapp):
-    from PyQt5.QtTest import QTest
-    pt, v, centres, (a, b) = two_crowns
+# ------------------- the list the other windows share (polygon_list.PolygonList)
+
+def _ml_list(pt):
     mlm = pt.show_machine_learning_manager()
     mlm.refresh_polygon_groups()
-    lw = mlm.list_widget
-    rows = {lw.item(i).text(): i for i in range(lw.count())}
-    zoom0 = v.transform().m11()
-    QTest.mouseClick(lw.viewport(), QtCore.Qt.LeftButton, QtCore.Qt.NoModifier,
-                     lw.visualItemRect(lw.item(rows[a])).center())
+    return mlm.polygons
+
+
+def _annotate_list(pt):
+    return pt.show_crown_annotator().crowns
+
+
+@pytest.fixture(params=[_ml_list, _annotate_list], ids=["ML manager", "Annotate crowns"])
+def crown_list(request, two_crowns, own_settings, monkeypatch):
+    """The list of a window, with the two crowns and the project's others. The user's saved choices are left alone."""
+    import canopie.polygon_manager as PM
+    saved = {"on": False}
+    monkeypatch.setattr(PM, "list_in_view_only_setting", lambda: saved["on"])
+    monkeypatch.setattr(PM, "set_list_in_view_only_setting", lambda on: saved.update(on=bool(on)))
+    pt = two_crowns[0]
+    pt.polygon_manager.set_polygons(pt.all_polygons)
+    pt.polygon_manager.cb_list_in_view.setChecked(False)
+    yield request.param(pt), saved
+    dlg = getattr(pt, "_crown_annotate_dialog", None)
+    if dlg is not None:
+        dlg.close()
+
+
+def _mouse(lst, name, modifier=QtCore.Qt.NoModifier, double=False):
+    from PyQt5.QtTest import QTest
+    lw, it = lst.list_widget, lst.item(name)
+    lw.scrollToItem(it)
+    pos = lw.visualItemRect(it).center()
+    QTest.mouseClick(lw.viewport(), QtCore.Qt.LeftButton, modifier, pos)
+    if double:
+        QTest.mouseDClick(lw.viewport(), QtCore.Qt.LeftButton, modifier, pos)
+    QtWidgets.QApplication.processEvents()
+
+
+def test_a_list_works_as_the_polygon_manager_does(crown_list, two_crowns, qapp, monkeypatch):
+    """A click selects the polygon in the viewers and goes to it at the same
+    zoom; Ctrl adds a row, a plain click drops the others; Up / Down is a
+    click; a double-click zooms onto the polygon; a right-click opens the
+    Polygon Manager's own menu, for the rows selected."""
+    from PyQt5.QtTest import QTest
+    lst, _saved = crown_list
+    pt, v, centres, (a, b) = two_crowns
+
+    def there(g):
+        c = _view_centre(v)
+        return abs(c.x() - centres[g].x()) < 3 and abs(c.y() - centres[g].y()) < 3
+
+    def in_viewer():
+        return sorted(it.name for it in v.get_all_polygons() if it.isSelected())
+    told = []
+    lst.selection_changed.connect(lambda: told.append(lst.selected()))
+    zoom = v.transform().m11()
+    _mouse(lst, a)
+    assert there(a) and in_viewer() == [a] and lst.selected() == [a] and told[-1] == [a]
+    _mouse(lst, b, QtCore.Qt.ControlModifier)
+    assert there(b) and in_viewer() == [a, b] and lst.selected() == [a, b] and told[-1] == [a, b]
+    assert f"{lst.list_widget.count():,}" in lst.count.text() and "2 selected" in lst.count.text()
+    # the menu: the same as the Polygon Manager's, for both rows; for a row not selected, that one alone
+    asked = []
+    monkeypatch.setattr(QtWidgets.QMenu, "exec_", lambda menu, *_a: asked.append([x.text() for x in menu.actions()]))
+    lst.list_widget.customContextMenuRequested.emit(lst.list_widget.visualItemRect(lst.item(b)).center())
+    pm = pt.polygon_manager
+    pm.highlight_group(a)
+    pm.highlight_group(b, additive=True)
+    pm.show_context_menu(pm.list_widget.visualItemRect(pm.list_widget.currentItem()).center())
+    assert asked[0] == asked[1] and "Copy (2 selected)" in asked[0]
+    _mouse(lst, a)
+    assert there(a) and in_viewer() == [a] and lst.selected() == [a]
+    lst.list_widget.customContextMenuRequested.emit(lst.list_widget.visualItemRect(lst.item(b)).center())
+    assert "Copy" in asked[2] and lst.selected() == [a]
+    # the keyboard
+    QTest.keyClick(lst.list_widget, QtCore.Qt.Key_Down)
     qapp.processEvents()
-    c = _view_centre(v)
-    assert abs(c.x() - centres[a].x()) < 3 and abs(c.y() - centres[a].y()) < 3, "an ML list click did not move the viewer"
-    assert v.transform().m11() == pytest.approx(zoom0)
-    QTest.keyClick(lw, QtCore.Qt.Key_Down)
+    assert there(b) and in_viewer() == [b] and lst.selected() == [b]
+    assert v.transform().m11() == pytest.approx(zoom), "a click or an arrow key must keep the zoom"
+    # a double-click (the stand-in picture is not the size of the file it is of)
+    v.scale(0.5, 0.5)
+    zoom = v.transform().m11()
+    monkeypatch.setattr(pt, "polygon_basis_hw", lambda *_a, **_k: (2000, 2000))
+    _mouse(lst, a, double=True)
+    assert there(a) and in_viewer() == [a] and v.transform().m11() > 1.5 * zoom
+
+
+@pytest.fixture(params=["Polygon Manager", "ML manager", "Annotate crowns", "Find canopy"])
+def any_list(request, two_crowns, own_settings, monkeypatch):
+    """Every list of polygons, open: (its QListWidget, the rows it works on, picked()) -- picked() lets it carry a click to
+    the viewers and returns what they have selected."""
+    import canopie.polygon_manager as PM
+    monkeypatch.setattr(PM, "list_in_view_only_setting", lambda: False)
+    monkeypatch.setattr(PM, "set_list_in_view_only_setting", lambda _on: None)
+    pt, v = two_crowns[:2]
+    pm = pt.polygon_manager
+    pm.set_polygons(pt.all_polygons)
+    pm.cb_list_in_view.setChecked(False)
+    dlg = lst = None
+    if request.param == "Polygon Manager":
+        pt.show_polygon_manager()
+        lw, rows = pm.list_widget, pm.get_selected_polygon_groups
+    else:
+        if request.param == "Find canopy":
+            from canopie.canopy_finder_dialog import CanopyFinderDialog
+            dlg = CanopyFinderDialog(pt, two_crowns[3][0], v.image_data.filepath)
+            pt._canopy_finder_dialog = dlg
+            dlg.show()
+            lst = dlg.crowns
+        else:
+            lst = {"ML manager": _ml_list, "Annotate crowns": _annotate_list}[request.param](pt)
+        lw, rows = lst.list_widget, lst.selected
+    QtWidgets.QApplication.processEvents()
+
+    def picked():
+        QtWidgets.QApplication.processEvents()
+        if dlg is not None and dlg._crown_timer.isActive():     # (Find canopy waits for the row an arrow key stops on)
+            dlg._crown_timer.stop()
+            dlg._show_pending_crown()
+        return sorted(it.name for it in v.get_all_polygons() if it.isSelected())
+    yield lw, rows, picked
+    if dlg is not None:
+        dlg.close()
+        dlg.deleteLater()
+        pt._canopy_finder_dialog = None
+    dlg = getattr(pt, "_crown_annotate_dialog", None)
+    if dlg is not None:
+        dlg.close()
+
+
+def _row(lw, name):
+    return next(lw.item(i) for i in range(lw.count()) if lw.item(i).data(QtCore.Qt.UserRole) == name)
+
+
+def test_the_viewers_select_what_the_list_has_selected(any_list, two_crowns, qapp):
+    """Ctrl + click on a selected row took it out of the list only: on the image the polygon stayed selected, and Delete
+    there deleted it too. Rows taken with Shift, or with the mouse drawn over them, did not all reach the image."""
+    from PyQt5.QtTest import QTest
+    lw, worked_on, picked = any_list
+    pt, v, centres, (a, b) = two_crowns
+    CTRL, SHIFT, NO = QtCore.Qt.ControlModifier, QtCore.Qt.ShiftModifier, QtCore.Qt.NoModifier
+
+    def rows():
+        return sorted(worked_on())
+
+    def at(name):
+        lw.scrollToItem(_row(lw, name))
+        return lw.visualItemRect(_row(lw, name)).center()
+
+    def click(name, mods=NO):
+        QTest.mouseClick(lw.viewport(), QtCore.Qt.LeftButton, mods, at(name))
+        return picked()
+    assert lw.row(_row(lw, b)) == lw.row(_row(lw, a)) + 1, "precondition: b follows a in the list"
+    try:
+        assert click(a) == rows() == [a]
+        assert click(b, CTRL) == rows() == [a, b]
+        v.centerOn(centres[a])
+        qapp.processEvents()
+        here = _view_centre(v)
+        assert click(b, CTRL) == rows() == [a], "a row taken out must be taken out on the image"
+        assert _view_centre(v) == here, "the view went to the polygon that was taken out"
+        assert click(b) == rows() == [b]
+        assert click(a, SHIFT) == rows() == [a, b], "a range"
+        assert click(a) == rows() == [a]
+        # the keyboard: a range that grows and shrinks again
+        QTest.keyClick(lw, QtCore.Qt.Key_Down, SHIFT)
+        assert picked() == rows() == [a, b]
+        QTest.keyClick(lw, QtCore.Qt.Key_Up, SHIFT)
+        assert picked() == rows() == [a]
+        # the mouse drawn over two rows: no click, but they are selected
+        QTest.mousePress(lw.viewport(), QtCore.Qt.LeftButton, NO, at(a))
+        for name in (a, b):
+            QtWidgets.QApplication.sendEvent(lw.viewport(), QtGui.QMouseEvent(
+                QtCore.QEvent.MouseMove, QtCore.QPointF(at(name)), QtCore.QPointF(lw.viewport().mapToGlobal(at(name))),
+                QtCore.Qt.NoButton, QtCore.Qt.LeftButton, NO))
+        QTest.mouseRelease(lw.viewport(), QtCore.Qt.LeftButton, NO, at(b))
+        assert picked() == rows() == [a, b]
+    finally:
+        QTest.mouseClick(lw.viewport(), QtCore.Qt.LeftButton, NO, at(a))     # (the keys held are forgotten)
+        picked()
+
+
+def test_coming_to_a_window_does_not_move_the_viewers(any_list, two_crowns, qapp):
+    """A list just filled, with every row selected as it opens, that gets the focus takes its first row as the current one
+    (Qt does), and the image went to that polygon."""
+    lw, _rows, picked = any_list
+    _pt, v, centres, (a, b) = two_crowns
+    blocker = QtCore.QSignalBlocker(lw)
+    lw.clear()
+    for name in (a, b):
+        it = QtWidgets.QListWidgetItem(name)
+        it.setData(QtCore.Qt.UserRole, name)
+        lw.addItem(it)
+        it.setSelected(True)
+    del blocker
+    v.centerOn(centres[b])
     qapp.processEvents()
-    c = _view_centre(v)
-    assert abs(c.x() - centres[b].x()) < 3 and abs(c.y() - centres[b].y()) < 3, "Down in the ML list did not move"
+    here, selected = _view_centre(v), picked()
+    QtWidgets.QApplication.sendEvent(lw, QtGui.QFocusEvent(QtCore.QEvent.FocusIn, QtCore.Qt.ActiveWindowFocusReason))
+    assert lw.currentItem() is lw.item(0), "precondition"
+    assert picked() == selected and _view_centre(v) == here
+
+
+def test_a_list_follows_the_project_and_keeps_its_rows(crown_list, two_crowns, qapp):
+    """tree2 before tree10; the rows selected stay selected when polygons come
+    and go, also those the search hides -- which are not worked on meanwhile."""
+    lst, _saved = crown_list
+    pt, v, _c, (a, b) = two_crowns
+    fp = v.image_data.filepath
+    for g in ("tree10", "tree2", "tree1"):
+        pt.all_polygons[g] = {fp: dict(pt.all_polygons[a][fp], name=g)}
+    try:
+        pt.update_polygon_manager()
+        assert [n for n in lst.names() if n.startswith("tree")] == ["tree1", "tree2", "tree10"]
+        lst.select(["tree2", "tree10"])
+        lst.search.setText("TREE1")
+        assert lst.selected() == ["tree10"]
+        assert [n for n in lst.names() if not lst.item(n).isHidden()] == ["tree1", "tree10"]
+        assert lst.count.text().startswith("2 of ") and "1 selected" in lst.count.text()
+        rows = lst.item("tree1")
+        pt.update_polygon_manager()
+        assert lst.item("tree1") is rows, "the same polygons: the rows were made again"
+        pt.all_polygons["tree3"] = {fp: dict(pt.all_polygons[a][fp], name="tree3")}
+        pt.all_polygons.pop("tree10")
+        pt.update_polygon_manager()
+        assert lst.selected() == []
+        lst.search.clear()
+        assert lst.selected() == ["tree2"] and lst.item("tree10") is None and lst.item("tree3") is not None
+        # a polygon the search hides is left hidden when it is clicked in a viewer
+        lst.search.setText("tree1")
+        assert lst.highlight("tree2") is None and lst.highlight("no such polygon") is None
+        assert lst.highlight("tree1") is lst.item("tree1") and lst.selected() == ["tree1"]
+    finally:
+        lst.search.clear()
+        for g in ("tree1", "tree2", "tree3", "tree10"):
+            pt.all_polygons.pop(g, None)
+        pt.update_polygon_manager()
+
+
+def test_only_in_view_is_one_choice_for_every_list(crown_list, two_crowns, qapp):
+    """Ticked in one list, in the Polygon Manager or in the Configuration menu:
+    ticked in all, and kept. The rows off screen are not listed, nor worked on;
+    one clicked in a viewer is listed at once."""
+    from types import SimpleNamespace
+    from canopie.main_window import MainWindow
+    lst, saved = crown_list
+    pt, v, centres, (a, b) = two_crowns
+    pm = pt.polygon_manager
+
+    def listed():
+        return {n for n in lst.names() if not lst.item(n).isHidden()}
+
+    def look(g):
+        v.centerOn(centres[g])
+        qapp.processEvents()
+        lst._watch_views()
+    look(a)
+    assert a in listed() and b in listed() and lst.item(a).font().bold() and not lst.item(b).font().bold()
+    lst.select([a, b])
+    lst.cb_in_view.setChecked(True)
+    assert saved["on"] and pm.cb_list_in_view.isChecked()
+    assert listed() == {a} and lst.selected() == [a]
+    look(b)
+    assert listed() == {b} and lst.selected() == [b]
+    lst.always = {a}                        # a crown the window was opened for
+    look(b)
+    lst._show_rows()
+    assert listed() == {a, b}
+    lst.always = set()
+    lst._show_rows()
+    assert listed() == {b}
+    assert lst.highlight(a) is not None and a in listed() and lst.selected() == [a]
+    pm.cb_list_in_view.setChecked(False)
+    assert not saved["on"] and not lst.cb_in_view.isChecked() and listed() == set(lst.names())
+    tabs = SimpleNamespace(count=lambda: 1, widget=lambda i: pt)
+    MainWindow.set_list_in_view_only(SimpleNamespace(tab_widget=tabs), True)
+    assert saved["on"] and lst.cb_in_view.isChecked() and pm.cb_list_in_view.isChecked()
+    lst.cb_in_view.setChecked(False)
+    assert not saved["on"] and not pm.cb_list_in_view.isChecked()
+
+
+def test_only_in_view_follows_a_filter_and_an_edit(crown_list, two_crowns, qapp):
+    """The rows were those in view when the viewers last MOVED: polygons a filter had hidden did not come back with "Clear
+    Filters", also not after a pan, and a polygon drawn or given another place was looked for at the old one."""
+    lst, _saved = crown_list
+    pt, v, centres, (a, b) = two_crowns
+    pm, fp = pt.polygon_manager, v.image_data.filepath
+    v.resetTransform()
+    v.scale(.1, .1)                         # the whole image
+
+    def listed():
+        qapp.processEvents()
+        lst._watch_views()                  # (the timer)
+        return {n for n in lst.names() if not lst.item(n).isHidden()}
+    lst.cb_in_view.setChecked(True)
+    try:
+        assert listed() == {a, b}
+        pm._on_filter_finished({(g, k): {"visible": g != b, "color": None}
+                                for g, images in pt.all_polygons.items() for k in images}, {}, [])
+        assert listed() == {a}
+        pm._clear_filters()
+        assert listed() == {a, b}
+        # an outline that is elsewhere now
+        v.resetTransform()
+        v.scale(2.0, 2.0)
+        v.centerOn(centres[a])
+        assert listed() == {a}
+        x, y = centres[a].x(), centres[a].y()
+        pt._outline_changed(b, fp, b, [QtCore.QPointF(x + i, y + j) for i, j in ((9, 9), (40, 9), (40, 40))])
+        assert listed() == {a, b}
+        # a new polygon
+        pt.all_polygons["__crown_c__"] = {fp: dict(pt.all_polygons[a][fp], name="__crown_c__")}
+        v.add_polygon_to_scene(QtGui.QPolygonF([QtCore.QPointF(x + i, y + j) for i, j in ((0, 0), (20, 0), (20, 20))]),
+                               name="__crown_c__")
+        pt.update_polygon_manager()
+        assert listed() == {a, b, "__crown_c__"}
+    finally:
+        pt.all_polygons.pop("__crown_c__", None)
+        lst.cb_in_view.setChecked(False)
+        pt.update_polygon_manager()

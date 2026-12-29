@@ -153,7 +153,8 @@ class _ImageLoadRunnable(QtCore.QRunnable):
                 base = os.path.basename(self._filepath)
             except Exception:
                 base = str(self._filepath)
-            try: self.signals.error.emit(self._index, f"{base}: {e}")
+            why = str(e)                  # (which can begin with the name already)
+            try: self.signals.error.emit(self._index, why if why.startswith(base + ":") else f"{base}: {why}")
             except RuntimeError: pass
 
         finally:

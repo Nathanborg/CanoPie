@@ -10,9 +10,31 @@ behavior change, not a fix for an actual problem. If a future environment
 needs it, set the env var before the test process starts rather than here.
 """
 import os
+import shutil
+import sys
+import tempfile
 
 import pytest
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
+
+
+class _RunSettings(QtCore.QSettings):
+    """The settings of a test run are files of its own: QSettings(organisation, application), the user's on this computer,
+    is never read or written, whatever a test forgets to patch. (The user's own, the Claude key among them, were erased by
+    a test's clean-up on 2026-12-25.) Two runs at the same time do not see each other's."""
+    FOLDER = tempfile.mkdtemp(prefix="canopie_qc_settings_")
+
+    def __init__(self, *args, **kw):
+        if len(args) > 1 and isinstance(args[0], str) and isinstance(args[1], str):
+            args = (os.path.join(self.FOLDER, "%s - %s.ini" % args[:2]), QtCore.QSettings.IniFormat) + args[2:]
+        super().__init__(*args, **kw)
+
+
+_users_exiftool = QtCore.QSettings("YourOrg", "YourApp").value("exiftool_path", "", type=str)     # (read only: where it is)
+for _m in [QtCore] + [m for n, m in list(sys.modules.items()) if n.split(".")[0] == "canopie" and hasattr(m, "QSettings")]:
+    _m.QSettings = _RunSettings
+if _users_exiftool:
+    QtCore.QSettings("YourOrg", "YourApp").setValue("exiftool_path", _users_exiftool)
 
 from .. import performance as performance_module
 
@@ -141,6 +163,7 @@ def pytest_unconfigure(config):
         faulthandler.disable()
     except Exception:
         pass
+    shutil.rmtree(_RunSettings.FOLDER, ignore_errors=True)
     os._exit(_exit_status["code"])
 
 
@@ -152,6 +175,18 @@ def qapp():
     use_pyqt_qt_plugins()                    # a full opencv-python on Linux (see canopie/app.py)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["canopie-qc"])
     yield app
+
+
+@pytest.fixture
+def own_settings(tmp_path):
+    """The windows keep their settings (folded sections, the Claude key, the model) in a file of this test alone, given
+    back as the arguments of QSettings. It stays so after a test's monkeypatch.undo()."""
+    from .. import canopy_finder_dialog, crown_annotator_dialog, crown_outliner_dialog
+    store = (str(tmp_path / "settings.ini"), QtCore.QSettings.IniFormat)
+    with pytest.MonkeyPatch.context() as mp:
+        for m in (canopy_finder_dialog, crown_annotator_dialog, crown_outliner_dialog):
+            mp.setattr(m, "SETTINGS_ID", store)
+        yield store
 
 
 @pytest.fixture(autouse=True)

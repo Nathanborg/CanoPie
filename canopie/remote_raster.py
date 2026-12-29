@@ -111,6 +111,7 @@ OUTAGE_S = 30.0
 
 class RemoteError(IOError):
     """A remote read failed. The message never contains an API key."""
+    status = None               # the HTTP status, when the server answered with one
 
 
 class HostUnreachable(RemoteError):
@@ -663,9 +664,16 @@ class _RangeSource:
                 except Exception:
                     body = b""
                 snippet = redact(body.decode("utf-8", "replace")).strip().replace("\n", " ")
-                raise RemoteError("{}: HTTP {} {}{}".format(
+                if "<html" in snippet.lower():         # a web page made for a browser: its title says it
+                    tm = re.search(r"<title>(.*?)</title>", snippet, re.I)
+                    snippet = tm.group(1).strip() if tm else ""
+                    if snippet == "{} {}".format(resp.status_code, resp.reason):
+                        snippet = ""
+                exc = RemoteError("{}: HTTP {} {}{}".format(
                     self.label, resp.status_code, resp.reason or "",
                     (": " + snippet[:300]) if snippet else ""))
+                exc.status = resp.status_code
+                raise exc
             m = _CONTENT_RANGE_RE.match(resp.headers.get("Content-Range", ""))
             if not m or int(m.group(1)) != int(start):
                 raise RemoteError("{}: bad Content-Range {!r} for bytes {}-{}".format(
@@ -1010,6 +1018,23 @@ class RangeFile:
 _SOURCES = OrderedDict()
 _SOURCES_LOCK = threading.Lock()
 _MAX_SOURCES = 16
+_GONE = {}                      # the pointers whose server said that there is no such file -> its words
+
+
+def _pointer_key(path):
+    abspath = os.path.abspath(os.fspath(path))
+    return os.path.normcase(abspath), os.stat(abspath).st_mtime_ns
+
+
+def gone(path):
+    """What the server of this ``.cogref`` said when it was last asked, if that was that the file is not there (HTTP 404
+    or 410), else None. A pointer written anew is another one."""
+    if not _GONE or not str(path).lower().endswith(".cogref"):
+        return None
+    try:
+        return _GONE.get(_pointer_key(path))
+    except OSError:
+        return None
 
 
 def _source_for(ptr, label, api_key=None):
@@ -1036,17 +1061,22 @@ def open_pointer(path):
     """
     abspath = os.path.abspath(os.fspath(path))
     try:
-        mtime = os.stat(abspath).st_mtime_ns
+        key = _pointer_key(abspath)
     except OSError as exc:
         raise RemoteError("{}: {}".format(os.path.basename(abspath), exc)) from None
-    key = (os.path.normcase(abspath), mtime)
     with _SOURCES_LOCK:
         src = _SOURCES.get(key)
         if src is not None:
             _SOURCES.move_to_end(key)
     if src is None:
         ptr = read_pointer(abspath)
-        src = _source_for(ptr, os.path.basename(abspath))
+        try:
+            src = _source_for(ptr, os.path.basename(abspath))
+        except RemoteError as exc:
+            if exc.status in (404, 410):
+                _GONE[key] = str(exc)
+            raise
+        _GONE.pop(key, None)
         with _SOURCES_LOCK:
             src = _SOURCES.setdefault(key, src)
             _SOURCES.move_to_end(key)

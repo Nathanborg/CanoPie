@@ -111,6 +111,36 @@ FEATURE_MAP = {
     "test_crown_redraw": (
         "Find canopy: the registered crowns drawn again by Claude",
         "outline and status per date, gone trees not saved, price asked first, no answer = registered outline kept"),
+    "test_viewer_layers": (
+        "Layers over an image: where they lie, what is read",
+        "georeferences in any two projections, alignments, frames on a DSM, plain photos; part and detail read; the list kept"),
+    "test_viewer_layers_screen": (
+        "Layers over an image: on screen",
+        "drawn in their place, order, opacity, stretch and bands of each, zoomed in, saved with the project, the Layers window"),
+    "test_layers_panel": (
+        "The list of layers over a viewer",
+        "one line each, scrolls and folds, the frames of Find canopy in it"),
+    "test_layer_align": (
+        "A layer aligned to the image under it",
+        "found by itself or dragged into place, kept in the project, frames on a DSM moved over it"),
+    "test_layer_values": (
+        "Layers in the CSV, the tables and the shapefile",
+        "every kind of file against its own pixels, Layer columns, edits, NoData, what is left out is told"),
+    "test_layer_inspect_and_table": (
+        "Layers in Inspect and in the ML table",
+        "exact pixels under a click, L1_ columns in the three modes"),
+    "test_geotiff_georeference": (
+        "Georeference of a GeoTIFF",
+        "rotated, pixel is point, projections by code, by name or by their definition, against pyproj"),
+    "test_drop_files": (
+        "Images dropped on a tab",
+        "asked: only these or the folder, the root, inside a viewer, in place of the others"),
+    "test_remove_image": (
+        "An image taken out of CanoPie",
+        "the other windows stay, its polygons kept or not, whole roots, two folders, Ctrl+Z, saved project"),
+    "test_refresh_viewer": (
+        "Refresh Viewer with many crowns",
+        "writes only what was changed, the overview later in the background; one window's crowns after the other"),
     "test_smart_canopy": (
         "Smart Canopy brush (paint a crown, Enter saves)",
         "crown selection IoU, erase, stop at neighbours, 16-bit/1-band input, viewer session keys"),

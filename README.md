@@ -80,6 +80,18 @@ pip install .
 canopie
 ```
 
+### Several images over each other (layers)
+Drop an image on a viewer and choose *Put inside*, or use the layers button beside ⌖: GeoTIFFs, TIFF stacks, JPEG,
+PNG and raw drone frames are laid over the viewer's image, each in its place. Press a name in the list on the viewer to
+see that layer alone; only the layers on screen are read and drawn. A layer can be made transparent and moved up or down,
+and has a stretch and bands of its own. GeoTIFFs may have different projections (the coordinates are converted, the files
+are not changed). A layer without a georeference, or with one that is off, can be dragged into place or aligned to the
+image under it, alone or with all the layers of the viewer (⌖).
+
+Polygons are drawn once, on the image at the bottom, and measured on the layers as well, on each file's own pixels. In
+the CSV the column `Layer` says which image a row comes from; the shapefile and the ML Manager's CSV have the layers in
+columns `L1_...`, `L2_...`. See the [tutorial](docs/tutorial.md#lay-other-images-over-a-viewer).
+
 ### Following a crown across images (Find canopy in other images)
 Right-click a polygon (in a viewer or in the Polygon Manager; several polygons can be selected) and choose
 **Find canopy in other images…**. CanoPie locates the same crown in:
@@ -164,8 +176,8 @@ with a loading bar, an opacity slider and a tick per layer. *Canopy browser* ope
 them (the overlay follows); *Prepare the next crowns* readies the following crowns in the background and
 *Pre-process all crowns* does them all. Only the placements are kept on disk (`raw_frames_placements.json`, a
 few KB a crown); overlays live in memory, and *Export this crown's GeoTIFFs* writes them when asked.
-*Annotate crowns with Claude* can then add the flight as one more date of the series: each crown stitched from
-its frames is scored like the orthomosaic dates, and its answers are stored on the crown's orthomosaic polygon
+*Annotate crowns with Claude* can then take the flight as one more date of the series: each crown stitched from
+its frames is described like the orthomosaic dates, and its answers are stored on the crown's orthomosaic polygon
 as `<field>@<flight date>`.
 
 *Don't know where a raw frame lies on the orthomosaic?* Draw the crown on the raw frame (where you can see it)

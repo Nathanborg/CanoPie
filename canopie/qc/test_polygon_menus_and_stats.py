@@ -17,7 +17,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 pytestmark = [pytest.mark.polygons, pytest.mark.extraction]
 
-SHARED = {"Edit vertices", "Edit properties", "Find canopy in other images…"}
+SHARED = {"Edit vertices", "Edit size", "Edit properties", "Find canopy in other images…"}
 
 
 @pytest.fixture()
@@ -180,3 +180,90 @@ def test_old_polygon_stats_is_now_polygon_info(project_tab, monkeypatch):
     monkeypatch.setattr(QtWidgets.QDialog, "exec_", lambda self: titles.append(self.windowTitle()) or 0)
     pm.show_polygon_info([_polygon_pairs(pt, 1)[0][0]])
     assert titles == ["Polygon Info"]
+
+
+# ---------------- "Edit" and "Delete" in a list: which polygons they take ----------------
+@pytest.fixture()
+def dates(project_tab):
+    """(project, images): crowns a, b and c on the first three images, the first of which is shown. The paths of a and b
+    are spelled as a shapefile import writes them, those of c as the viewers have them."""
+    pt = project_tab
+    images = {r: [f.replace("\\", "/") for f in fs] for r, fs in pt.multispectral_image_data_groups.items()}
+    pt.multispectral_image_data_groups, pt.image_data_groups, pt.root_names = images, images, pt.multispectral_root_names
+    files = [images[r][0] for r in pt.root_names[:3]]
+    pt.all_polygons = {g: {fp if g == "c" else os.path.normpath(fp): {
+        "name": g, "type": "polygon", "coord_space": "image", "root": str(i + 1), "image_ref_size": {"w": 60, "h": 60},
+        "points": [[5 + k, 5], [25 + k, 5], [25 + k, 30]]} for i, fp in enumerate(files)} for k, g in enumerate("abc")}
+    pt._poly_norm_index_invalid = pt._polygons_embedded = True
+    pt.current_root_index = 0
+    return pt, files
+
+
+def _where(pt, files):
+    """{crown: the images it is on, by number}, from the records; the same must be on disk."""
+    base = [os.path.splitext(os.path.basename(f))[0] for f in files]
+    out = {g: sorted(base.index(os.path.splitext(os.path.basename(k))[0]) for k in m) for g, m in pt.all_polygons.items() if m}
+    folder = os.path.join(pt.project_folder, "polygons")
+    disk = {f for f in os.listdir(folder) if f.endswith("_polygons.json")} if os.path.isdir(folder) else set()
+    assert not disk or disk == {f"{g}_{base[i]}_polygons.json" for g, on in out.items() for i in on}
+    return out
+
+
+def _choose(monkeypatch, name):
+    """The next menus: the entry ``name`` is chosen, if it can be."""
+    monkeypatch.setattr(QtWidgets.QMenu, "exec_", lambda menu, *a, **k: next(
+        (x for x in menu.actions() if _base(x.text()) == name and x.isEnabled()), None))
+
+
+ALL = [0, 1, 2]
+
+
+def test_edit_in_a_list_takes_one_crown_and_ctrl_z_gives_it_back(dates, monkeypatch):
+    """With every row selected, as the Polygon Manager opens, "Edit" deleted them all and could not be undone."""
+    pt, files = dates
+    pm, drawn = pt.polygon_manager, []
+    pm.edit_group_signal.connect(drawn.append)
+    _choose(monkeypatch, "Edit")
+    pm.open_group_menu("a", ["a", "b", "c"], QtCore.QPoint())
+    assert _where(pt, files) == {"a": ALL, "b": ALL, "c": ALL} and drawn == []
+    before = dict(pt.all_polygons["a"][os.path.normpath(files[0])])
+    pm.open_group_menu("a", ["a"], QtCore.QPoint())
+    assert _where(pt, files) == {"a": [1, 2], "b": ALL, "c": ALL} and drawn == ["a"]
+    # drawn again in the viewer, which spells the path its own way
+    pt.all_polygons["a"][files[0]] = {**before, "points": [[1, 1], [2, 1], [2, 2]]}
+    pt._save_specific_polygon_file("a", files[0])
+    pt.undo()
+    assert _where(pt, files) == {"a": ALL, "b": ALL, "c": ALL}
+    assert pt.all_polygons["a"][os.path.normpath(files[0])]["points"] == before["points"]
+
+
+@pytest.mark.parametrize("crown", ["a", "c"])
+def test_delete_in_a_list_keeps_to_the_image_shown_however_its_path_is_spelled(dates, monkeypatch, crown):
+    """The import's spelling was not found among the images of the root shown: the crown was deleted on every date."""
+    pt, files = dates
+    asked = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a, **k: asked.append(a[2]))
+    _choose(monkeypatch, "Delete")
+    pt.polygon_manager.open_group_menu(crown, [crown], QtCore.QPoint())
+    assert _where(pt, files) == {**{g: ALL for g in "abc"}, crown: [1, 2]} and asked == []
+    pt.undo()
+    assert _where(pt, files) == {"a": ALL, "b": ALL, "c": ALL}
+    # a row that is the crown on one image (the Annotator's tree)
+    pt.polygon_manager.open_group_menu(crown, [crown], QtCore.QPoint(), None, [files[1]])
+    assert _where(pt, files) == {**{g: ALL for g in "abc"}, crown: [0, 2]} and asked == []
+
+
+def test_delete_asks_for_a_crown_that_is_not_on_the_image_shown(dates, monkeypatch):
+    pt, files = dates
+    pt.all_polygons["c"].pop(files[0])
+    asked, answer = [], [QtWidgets.QMessageBox.No]
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a, **k: (asked.append(a[2]), answer[0])[1])
+    _choose(monkeypatch, "Delete")
+    pt.polygon_manager.open_group_menu("c", ["b", "c"], QtCore.QPoint())
+    assert _where(pt, files) == {"a": ALL, "b": [1, 2], "c": [1, 2]}
+    assert len(asked) == 1 and "'c'" in asked[0] and "2 other images" in asked[0]
+    answer[0] = QtWidgets.QMessageBox.Yes
+    pt.polygon_manager.open_group_menu("c", ["c"], QtCore.QPoint())
+    assert _where(pt, files) == {"a": ALL, "b": [1, 2]}
+    pt.undo()
+    assert _where(pt, files) == {"a": ALL, "b": [1, 2], "c": [1, 2]}

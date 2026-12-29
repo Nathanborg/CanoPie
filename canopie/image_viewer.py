@@ -4,6 +4,7 @@ import os
 import re
 import json
 import math
+import contextlib
 import time
 import glob
 import csv
@@ -20,6 +21,7 @@ import copy
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 from functools import partial
+from itertools import chain
 
 import numpy as np
 import cv2
@@ -56,6 +58,7 @@ def _no_file_basicConfig(*args, **kwargs):
 logging.basicConfig = _no_file_basicConfig
 
 from .utils import *
+from .size_editor import SizeEditor, STEP as RESIZE_STEP
 
 # -------------------------------------------------------------------
 # Small, movable on-image overlay button (hidden by default; shows on hover)
@@ -516,13 +519,13 @@ def _xy_from_qpolygonf_slow(poly):
 
 
 def _qpolygonf_from_xy_fast(xy):
-    a = np.ascontiguousarray(xy, dtype=np.float64).reshape(-1, 2)
+    a = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
     n = a.shape[0]
     poly = QtGui.QPolygonF(n)
     if n:
         ptr = poly.data()
         ptr.setsize(n * 16)
-        np.frombuffer(ptr, dtype=np.float64, count=n * 2)[:] = a.ravel()
+        ptr[:] = a.tobytes()
     return poly
 
 
@@ -549,6 +552,14 @@ if _fast_qpolygonf_ok():
     qpolygonf_from_xy, xy_from_qpolygonf = _qpolygonf_from_xy_fast, _xy_from_qpolygonf_fast
 else:                                             # pragma: no cover - platform guard
     qpolygonf_from_xy, xy_from_qpolygonf = _qpolygonf_from_xy_slow, _xy_from_qpolygonf_slow
+
+
+def ring_array(points):
+    """The points of a record as an (N, 2) array. numpy reads a list of pairs as one run of numbers three times faster
+    than as a list of lists."""
+    if not isinstance(points, np.ndarray):
+        points = np.fromiter(chain.from_iterable(points), np.float64)
+    return np.asarray(points, dtype=np.float64).reshape(-1, 2)
 
 # A drawn point is meant to represent exactly ONE RAW raster pixel (points are
 # stored/exported in raw coordinates everywhere else in the app -- CSV stats,
@@ -817,6 +828,10 @@ class PolygonPropertiesDialog(QtWidgets.QDialog):
 # -------------------------------------------------------------------
 # Editable overlay items
 # -------------------------------------------------------------------
+_POSITION_CHANGES = QtWidgets.QGraphicsItem.ItemPositionChange
+_POSITION_CHANGED = QtWidgets.QGraphicsItem.ItemPositionHasChanged
+
+
 class EditablePolygonItem(QtWidgets.QGraphicsObject):
     polygon_modified = QtCore.pyqtSignal()
 
@@ -895,6 +910,9 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         #: replace the real one. `ProjectTab.update_all_polygons` skips these,
         #: and any attempt to drag one upgrades it to full geometry first.
         self.is_lod_geometry = False
+        #: True while a drag of Edit size draws it larger or smaller than it is (size_editor.SizeEditor): nothing may
+        #: store that outline before the mouse is released (ProjectTab.update_all_polygons, the autosave).
+        self.size_preview = False
         # Backing fields for the show_label / _hover_showing_label PROPERTIES
         # below. They must exist before _invalidate_geometry_cache() runs, and
         # must be set directly (not via the properties) here, because the
@@ -930,7 +948,7 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         # ---- Geometry cache (invalidated via polygon property setter) ----
         self._cached_brect = None          # full bounding rect (with label)
         self._cached_brect_drag = None     # tight bounding rect (no label)
-        self._cached_shape = None          # QPainterPath from addPolygon
+        self._cached_shape = None          # QPainterPath from addPolygon, made when first asked for
 
         #: True while ImageViewer.start_vertex_editing has handles up for
         #: THIS item. While active, _set_vertex_point (not the `polygon`
@@ -1188,25 +1206,24 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         except Exception:
             self._pts_np = None
 
-        self._update_bounding_rect()
+        self._update_bounding_rect(raw)
 
-        # Cached shape (QPainterPath)
-        path = QtGui.QPainterPath()
-        path.addPolygon(poly)
-        self._cached_shape = path
+        # (shape() makes it: an outline behind the zoomed-out tiles is never asked for one)
+        self._cached_shape = None
 
         # Also invalidate pen cache (color depends on is_rgb/mask)
         self._pen_base = None
 
-    def _update_bounding_rect(self):
+    def _update_bounding_rect(self, raw=None):
         """Recompute only the bounding rect (label visibility change)."""
-        raw = self._polygon.boundingRect()
+        if raw is None:
+            raw = self._polygon.boundingRect()
         margin_tight = 10
         self._cached_brect_drag = raw.adjusted(-margin_tight, -margin_tight,
                                                margin_tight, margin_tight)
 
         full = QtCore.QRectF(raw)
-        if self.label_text and (self._show_label or self._hover_showing_label):
+        if (self._show_label or self._hover_label) and self.label_text:
             label_rect = label_scene_rect(self, full.topRight(), self.label_text)
             full = full.united(label_rect)
         margin = 50
@@ -1258,20 +1275,20 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         return self._cached_brect if self._cached_brect else QtCore.QRectF()
 
     def shape(self):
-        if self._cached_shape is not None:
-            return self._cached_shape
-        path = QtGui.QPainterPath()
-        path.addPolygon(self._polygon)
-        return path
+        if self._cached_shape is None:
+            path = QtGui.QPainterPath()
+            path.addPolygon(self._polygon)
+            self._cached_shape = path
+        return self._cached_shape
 
     def itemChange(self, change, value):
         """Notify scene of geometry changes to ensure proper repainting."""
-        if change == QtWidgets.QGraphicsItem.ItemPositionChange:
+        if change == _POSITION_CHANGES:
             # During active dragging, skip expensive scene updates - Qt handles basic redraw
             # The full cleanup happens in mouseReleaseEvent when dragging ends
             if not self.is_moving:
                 self.prepareGeometryChange()
-        elif change == QtWidgets.QGraphicsItem.ItemPositionHasChanged:
+        elif change == _POSITION_CHANGED:
             # Only do expensive cleanup when NOT actively dragging
             # During drag, Qt's default redraw is sufficient
             if not self.is_moving:
@@ -1280,7 +1297,9 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
                     br = self.boundingRect()
                     scene_rect = self.mapRectToScene(br.adjusted(-200, -200, 200, 200))
                     scene.update(scene_rect)
-        return super().itemChange(change, value)
+        # What QGraphicsItem.itemChange answers too. A new outline gets eight of these notices (flags, z, scene, shown),
+        # and asking Qt for that answer each time was as much work as making the outline.
+        return value
 
     def _ensure_pens(self):
         """Lazily build cached QPen objects.  Called once or after geometry invalidation."""
@@ -1436,6 +1455,9 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
 
     def mousePressEvent(self, event):
         if event.button() == QtCore.Qt.LeftButton:
+            if event.modifiers() & QtCore.Qt.ControlModifier:
+                event.ignore()               # selecting several, not a drag of this one: ImageViewer._ctrl_release
+                return
             # Locked polygons refuse to start a drag. Checked here -- at the
             # very top, before selection/undo bookkeeping -- rather than
             # inside a running drag, because interrupting an ALREADY-active
@@ -1477,16 +1499,13 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
 
             self.is_moving = True
             
-            # Only deselect others if:
-            #   - This item is NOT already selected (i.e. a fresh click on a new polygon), AND
-            #   - Ctrl is NOT held (Ctrl = intentional multi-select)
+            # Only deselect others if this item is NOT already selected (i.e. a fresh click on a new polygon).
             # This preserves Ctrl-built groups during drag: the user clicks an already-selected
             # item to start the drag without Ctrl, and we must NOT clear the group.
             try:
                 scene = self.scene()
                 if scene:
-                    mods = event.modifiers()
-                    if not self.isSelected() and not (mods & QtCore.Qt.ControlModifier):
+                    if not self.isSelected():
                         for item in scene.selectedItems():
                             if item is not self:
                                 item.setSelected(False)
@@ -1571,7 +1590,7 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
 
                 if not moved_via_undo:
                     self.polygon_modified.emit()
-        super(EditablePolygonItem, self).mouseReleaseEvent(event)
+        _release_on_item(self, event, super(EditablePolygonItem, self).mouseReleaseEvent)
 
 
     def switch_to_tab(self, tab_name):
@@ -1591,8 +1610,8 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
 def _polygon_context_menu(item, is_point=False):
     """Right-click menu of a polygon / point in a viewer. The SAME entries, in
     the same order, as the Polygon Manager's menu (PolygonManager.show_context_menu).
-    Stats, info, copy and replicate act on every selected polygon / point
-    (Ctrl+click or Ctrl+drag to select several), or on this one if it is
+    Edit size, stats, info, copy and replicate act on every selected polygon /
+    point (Ctrl+click or Ctrl+drag to select several), or on this one if it is
     not selected."""
     scene = item.scene()
     v = scene.views()[0] if scene is not None and scene.views() else None
@@ -1607,11 +1626,13 @@ def _polygon_context_menu(item, is_point=False):
     menu = QtWidgets.QMenu()
     a_zoom = menu.addAction("Zoom to polygon")
     menu.addSeparator()
-    a_edit = a_edit_all = a_vertices = a_find = None
+    a_edit = a_edit_all = a_vertices = a_size = a_find = None
     if not is_point:
         a_edit = menu.addAction("Edit this polygon")
         a_edit_all = menu.addAction("Edit all polygons in this group")
         a_vertices = menu.addAction("Edit vertices")
+        outlines = [it for it in targets if isinstance(it, EditablePolygonItem)]
+        a_size = menu.addAction("Edit size" + (f" ({len(outlines)} selected)" if len(outlines) > 1 else ""))
     a_props = menu.addAction("Edit properties")
     if not is_point:
         a_find = menu.addAction("Find canopy in other images…")
@@ -1627,6 +1648,7 @@ def _polygon_context_menu(item, is_point=False):
     menu.addSeparator()
     a_delete = menu.addAction("Delete this polygon")
     a_delete_all = menu.addAction("Delete all polygons in this group")
+    a_delete_sel = menu.addAction(f"Delete all selected ({n})") if n > 1 else None      # on this image
 
     chosen = menu.exec_(QtGui.QCursor.pos())
     if chosen is None:
@@ -1639,6 +1661,8 @@ def _polygon_context_menu(item, is_point=False):
         v.edit_all_polygons_in_group(item, start_redraw=True, respect_sync=True)
     elif a_vertices is not None and chosen == a_vertices and hasattr(v, "start_vertex_editing"):
         v.start_vertex_editing(item)
+    elif a_size is not None and chosen == a_size and hasattr(v, "start_size_editing"):
+        v.start_size_editing(item, outlines)
     elif chosen == a_props and hasattr(v, "edit_polygon_properties"):
         v.edit_polygon_properties(item)
     elif a_find is not None and chosen == a_find and hasattr(v, "find_canopy_in_other_images"):
@@ -1659,20 +1683,34 @@ def _polygon_context_menu(item, is_point=False):
         v.delete_polygon_for_this_file(item)
     elif chosen == a_delete_all and hasattr(v, "delete_all_polygons_in_group"):
         v.delete_all_polygons_in_group(item)
+    elif a_delete_sel is not None and chosen == a_delete_sel and hasattr(v, "delete_items"):
+        v.delete_items(targets)
 
 
-def _notify_polygon_click(item):
+def _notify_polygon_click(item, additive=False):
     """Tell the owning viewer's polygon_click_listener (ProjectTab wires it to
-    the Annotator) that `item` was pressed. True if the listener took it."""
+    the lists of polygons and the Annotator) that `item` was pressed, or
+    clicked with Ctrl (additive). True if the Annotator took it."""
     try:
         scn = item.scene()
         views = scn.views() if scn is not None else []
         v = views[0] if views else None
         listener = getattr(v, "polygon_click_listener", None) if v is not None else None
-        return bool(listener(item, v)) if listener is not None else False
+        return bool(listener(item, v, additive)) if listener is not None else False
     except Exception:
         logging.debug("[annotator] polygon click listener failed", exc_info=True)
         return False
+
+
+def _release_on_item(item, event, base_release):
+    """The mouse is let go on a polygon or point: `base_release`, Qt's part.
+    On one of several selected that was not dragged it leaves this one
+    selected alone, and the lists of polygons are told."""
+    scn = item.scene()
+    several = scn is not None and len(scn.selectedItems()) > 1
+    base_release(event)
+    if several and scn.selectedItems() == [item] and scn.views():
+        scn.views()[0].tell_selection([item.name])
 
 
 def _arm_locked_drag(item, event):
@@ -2250,6 +2288,9 @@ class EditablePointItem(QtWidgets.QGraphicsObject):
 
     def mousePressEvent(self, event):
         if event.button() == QtCore.Qt.LeftButton:
+            if event.modifiers() & QtCore.Qt.ControlModifier:
+                event.ignore()               # selecting several, not a drag of this one: ImageViewer._ctrl_release
+                return
             annotator_took_it = _notify_polygon_click(self)
             if getattr(self, "is_locked", False):
                 if annotator_took_it:
@@ -2264,12 +2305,11 @@ class EditablePointItem(QtWidgets.QGraphicsObject):
 
             self.is_moving = True
 
-            # Only deselect others if this item is NOT already selected AND Ctrl is NOT held.
+            # Only deselect others if this item is NOT already selected.
             try:
                 scene = self.scene()
                 if scene:
-                    mods = event.modifiers()
-                    if not self.isSelected() and not (mods & QtCore.Qt.ControlModifier):
+                    if not self.isSelected():
                         for item in scene.selectedItems():
                             if item is not self:
                                 item.setSelected(False)
@@ -2321,7 +2361,7 @@ class EditablePointItem(QtWidgets.QGraphicsObject):
                 except Exception:
                     logging.debug("[point] snap on release failed", exc_info=True)
                 self.point_modified.emit()
-        super(EditablePointItem, self).mouseReleaseEvent(event)
+        _release_on_item(self, event, super(EditablePointItem, self).mouseReleaseEvent)
 
 
     def contextMenuEvent(self, event):
@@ -2376,6 +2416,16 @@ class ImageViewer(QtWidgets.QGraphicsView):
     # about the sender.
     highres_tile_ready = QtCore.pyqtSignal(object, float, float, float, float, object)
 
+    # Another picture is in the view (set_image): the layers drawn over it are
+    # put on it again (viewer_layers_dialog.ViewerLayers).
+    image_replaced = QtCore.pyqtSignal()
+    # The same image is drawn otherwise (a stretch, other bands): the layers
+    # made of its file, over other images, follow.
+    look_changed = QtCore.pyqtSignal()
+    # Another part of the image is on screen, or in another size (told only with
+    # layers over it: they are read as fine as the screen then).
+    view_changed = QtCore.pyqtSignal()
+
     # Global overlay toggle state across all viewers
     overlays_muted = False
 
@@ -2393,6 +2443,11 @@ class ImageViewer(QtWidgets.QGraphicsView):
         self.setScene(self._scene)
         self._scene.selectionChanged.connect(self._on_scene_selection_changed)
         self._image = None
+        self.layer_items = {}          # layer key -> its picture over the image (viewer_layers_dialog)
+        self.bar_target = None         # the layer the stretch and band bars act on (layer_look.LayerLook), or the image
+        # Files dropped on a viewer go to its tab, which asks what to do with them. (A
+        # QGraphicsView takes the drag itself, and then its scene refuses the drop.)
+        self.setAcceptDrops(False)
 
         # === PERFORMANCE OPTIMIZATIONS FOR LARGE IMAGES ===
         # Use minimal viewport updates - only repaint what changed
@@ -2445,8 +2500,11 @@ class ImageViewer(QtWidgets.QGraphicsView):
         self._drawing = False
         self.currentPolygon = QtGui.QPolygonF()
         self.polygons = []
-        self._rb_dragging = False
+        self._rb_dragging = False            # Ctrl + press: selecting several (_ctrl_release)
+        self._rb_box = False                 # ... and the mouse went far enough to draw a box
+        self._rb_press_pos = QtCore.QPoint()
         self.setRubberBandSelectionMode(Qt.IntersectsItemShape)
+        self.rubberBandChanged.connect(self._remember_rubber_band)
         self.temp_drawing_item = None
 
         if not hasattr(ImageViewer, "overlays_muted"):
@@ -2467,6 +2525,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
         self.middle_button_pressed = False
         self._is_panning = False  # Track active panning to skip expensive hover operations
         self.last_pan_point = QtCore.QPoint()
+        self._pan_from = QtCore.QPoint()     # where the drag of the image began
         self.inspection_mode = False
 
         # Original Image Data Reference
@@ -2602,6 +2661,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
                         delattr(self, _attr)
                     except Exception:
                         pass
+            self.bar_target = None                 # (a layer of the old one)
         self._image_data = value
         try:
             self._refresh_band_bar()
@@ -2686,6 +2746,11 @@ class ImageViewer(QtWidgets.QGraphicsView):
         img = getattr(idata, "image", None) if idata is not None else None
         if idata is None or img is None:
             bb.hide_immediately()
+            return
+        bb.aim(self.bar_target)
+        if self.bar_target is not None:            # the bands of a layer
+            bb.populate(**self.bar_target.bands())
+            bb.reposition()
             return
 
         profile = getattr(idata, "profile", None)
@@ -2859,7 +2924,12 @@ class ImageViewer(QtWidgets.QGraphicsView):
         This is used for visual updates like stretching, where the underlying geometry is the same.
         """
         if self._image is not None and pixmap is not None and not pixmap.isNull():
+            resized = self._image.pixmap().size() != pixmap.size()
             self._image.setPixmap(pixmap)
+            if resized and self.layer_items:
+                self.image_replaced.emit()        # (they lie on the pixels of the picture)
+            else:
+                self.look_changed.emit()
             self.setSceneRect(QtCore.QRectF(pixmap.rect()))
             self.viewport().update()
             
@@ -3081,6 +3151,8 @@ class ImageViewer(QtWidgets.QGraphicsView):
             try:
                 ex, ey = self._export_pixel_index(scene_pt)
                 payload = owner.inspect_export_pixel(self, ex, ey, hover=bool(hover))
+                if payload and self.layer_items:
+                    payload = owner.viewer_layers().inspected(self, scene_pt, payload, bool(hover))
             except Exception as e:
                 logging.warning(f"[Inspector] export-pixel read failed, showing the preview value: {e}")
             if payload is not Ellipsis:
@@ -3744,6 +3816,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
         # We manually clear polygons/misc items but keep the heavy pixmap item.
         self.clear_polygons()
         self._clear_highres_overlay()
+        self.clear_layer_items()
         
         # Remove rect zoom item if exists
         if self._rect_zoom_item:
@@ -3819,7 +3892,24 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 sb.refresh_range()
             except Exception as e:
                 logging.debug(f"[ImageViewer] stretch bar auto-refresh failed: {e}")
-    
+
+        self.image_replaced.emit()
+
+    # --- Layers: pictures of other images over this one (viewer_layers_dialog.py) ---
+    def add_layer_item(self, key, item):
+        self.remove_layer_item(key)
+        self.layer_items[key] = item
+        self._scene.addItem(item)
+
+    def remove_layer_item(self, key):
+        item = self.layer_items.pop(key, None)
+        if item is not None and not sip.isdeleted(item) and item.scene() is not None:
+            item.scene().removeItem(item)
+
+    def clear_layer_items(self):
+        for key in list(self.layer_items):
+            self.remove_layer_item(key)
+
     def _apply_fixed_zoom(self):
         """Apply the fixed zoom level and scroll position from _ZoomBar."""
         if _ZoomBar._fixed_zoom is None:
@@ -3978,6 +4068,8 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 logging.debug(f"[ImageViewer] stretch to view failed: {e}")
 
     def _trigger_highres_update(self):
+        if self.layer_items:
+            self.view_changed.emit()
         if not getattr(self, "_highres_enabled", False):
             return
         self.cancel_pending_highres_requests()
@@ -4421,17 +4513,23 @@ class ImageViewer(QtWidgets.QGraphicsView):
     def mousePressEvent(self, event):
         self.setFocus(QtCore.Qt.MouseFocusReason)
 
-        # CTRL + Left: start rubber-band multi-selection (when not drawing/inspecting)
+        # EDIT SIZE: a corner handle is dragged; a click beside the polygon ends it (mouseReleaseEvent: a drag pans),
+        # with Ctrl it adds another polygon to those resized
+        if self._size_editor is not None and event.button() == QtCore.Qt.LeftButton:
+            if self._size_editor.press(event.pos()):
+                event.accept()
+                return
+            beside = not (event.modifiers() & QtCore.Qt.ControlModifier or self._size_editor.holds(event.pos()))
+            self._size_click = event.pos() if beside else None
+
+        # CTRL + Left: select several, with clicks or a box (when not drawing/inspecting). See _ctrl_release.
         if (event.button() == QtCore.Qt.LeftButton
                 and not self.drawing
                 and not self.inspection_mode
                 and (event.modifiers() & QtCore.Qt.ControlModifier)):
             self._rb_dragging = True
-            self._rb_scene_rect = None
-            self._rb_press_scene = self.mapToScene(event.pos())
-            if not getattr(self, "_rb_signal_connected", False):
-                self.rubberBandChanged.connect(self._remember_rubber_band)
-                self._rb_signal_connected = True
+            self._rb_box = False
+            self._rb_press_pos = event.pos()
             self.setDragMode(QtWidgets.QGraphicsView.RubberBandDrag)
             super(ImageViewer, self).mousePressEvent(event)
             return
@@ -4452,6 +4550,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
         # DRAWING / PAN / CONTROLS
         if event.button() == QtCore.Qt.LeftButton and self.has_image():
             if (event.modifiers() & QtCore.Qt.ShiftModifier) or self.drawing:
+                self.stop_size_editing()
                 if not self.drawing:
                     self.drawing = True
                     self.setDragMode(QtWidgets.QGraphicsView.NoDrag)
@@ -4546,7 +4645,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 if polygon_count == 0 and not getattr(self, "_has_canopy_temp", False):
                     # No polygons - always start panning (no need for items lookup)
                     self._is_panning = True
-                    self.last_pan_point = event.pos()
+                    self.last_pan_point = self._pan_from = event.pos()
                     self.setCursor(QtCore.Qt.ClosedHandCursor)
                     event.accept()
                 else:
@@ -4554,8 +4653,11 @@ class ImageViewer(QtWidgets.QGraphicsView):
                     scene_pos = self.mapToScene(event.pos())
                     items_at_pos = self._scene.items(scene_pos)
                     # Filter out the pixmap - we only care about interactive items like polygons
+                    # (nor the box and the handles of Edit size: they have been asked already)
+                    frame = self._size_editor.frame() if self._size_editor is not None else ()
                     clickable_items = [it for it in items_at_pos 
-                                       if it != self._image and not isinstance(it, QtWidgets.QGraphicsPixmapItem)]
+                                       if it != self._image and not isinstance(it, QtWidgets.QGraphicsPixmapItem)
+                                       and it not in frame]
                     
                     if clickable_items:
                         # Clicked on an item - let Qt handle selection/dragging normally
@@ -4563,7 +4665,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
                     else:
                         # Clicked on background - use fast manual panning
                         self._is_panning = True
-                        self.last_pan_point = event.pos()
+                        self.last_pan_point = self._pan_from = event.pos()
                         self.setCursor(QtCore.Qt.ClosedHandCursor)
                         event.accept()
 
@@ -4638,6 +4740,11 @@ class ImageViewer(QtWidgets.QGraphicsView):
             return None
 
     def mouseMoveEvent(self, event):
+        if self._size_editor is not None and self._size_editor.dragging():
+            self._size_editor.move(event.pos())
+            event.accept()
+            return
+
         # --- A locked polygon pressed while the Annotator is open: a click
         # only picked it; once the mouse moves past the drag distance the user
         # is trying to drag it, so ask to unlock (and do not pan meanwhile).
@@ -4684,6 +4791,8 @@ class ImageViewer(QtWidgets.QGraphicsView):
         if getattr(self, '_item_being_dragged', False):
             # Let Qt handle the item drag, skip all hover inspection
             super(ImageViewer, self).mouseMoveEvent(event)
+            if self._size_editor is not None:
+                self._size_editor.refresh()      # the handles go along
             return
         
         # --- FAST PATH: Skip hover inspection during active drawing ---
@@ -4782,6 +4891,19 @@ class ImageViewer(QtWidgets.QGraphicsView):
         super(ImageViewer, self).mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._size_editor is not None and event.button() == QtCore.Qt.LeftButton:
+            if self._size_editor.dragging():
+                self._size_editor.release()
+                event.accept()
+                return
+            click, self._size_click = self._size_click, None
+            if click is not None and (event.pos() - click).manhattanLength() < QtWidgets.QApplication.startDragDistance():
+                self.stop_size_editing()
+        # The image was dragged: QGraphicsView, which did not get the press, would take the release for a click beside the
+        # polygons and drop the selection (after a short, quick drag it did), and crowns are selected one after the other
+        # with drags in between.
+        dragged = (event.button() == QtCore.Qt.LeftButton and self._is_panning
+                   and (event.pos() - self._pan_from).manhattanLength() >= QtWidgets.QApplication.startDragDistance())
         if event.button() == QtCore.Qt.LeftButton:
             self._locked_drag = None          # a plain click: no prompt
         if event.button() == QtCore.Qt.LeftButton and getattr(self, "_zoomed_out_press", False):
@@ -4799,11 +4921,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
             event.accept()
             return
         if self._rb_dragging and event.button() == QtCore.Qt.LeftButton:
-            self._rb_dragging = False
-            if getattr(self, "_batch_active", False):
-                self._zoomed_out_rubber_band(self.mapToScene(event.pos()))
-            self.setDragMode(QtWidgets.QGraphicsView.ScrollHandDrag)
-            event.accept()
+            self._ctrl_release(event)
             return
 
         # Rectangle zoom completion
@@ -4889,9 +5007,16 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 _ZoomBar.update_fixed_center(self)
             event.accept()
 
+        if dragged:
+            event.accept()
+            return
         super(ImageViewer, self).mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
+        if self._size_editor is not None and event.button() == QtCore.Qt.LeftButton \
+                and self._size_editor.press(event.pos()):
+            event.accept()                   # the second of two quick drags of a handle
+            return
         if self.drawing and self.drawing_mode == "smart_canopy":
             # two quick brush clicks are two strokes, not "commit" (that is Enter)
             event.accept()
@@ -4899,6 +5024,8 @@ class ImageViewer(QtWidgets.QGraphicsView):
         if self.drawing and self.has_image():
             self.finish_polygon()
             event.accept()
+        elif event.button() == QtCore.Qt.LeftButton and event.modifiers() & QtCore.Qt.ControlModifier:
+            self.mousePressEvent(event)      # the second of two quick Ctrl+clicks
         else:
             super(ImageViewer, self).mouseDoubleClickEvent(event)
 
@@ -4932,8 +5059,12 @@ class ImageViewer(QtWidgets.QGraphicsView):
             event.accept()
             return
 
-        # --- Escape: Cancel drawing OR finish vertex editing ---
+        # --- Escape: Cancel drawing OR finish vertex editing; Edit size goes back to the size it began with ---
         if k == QtCore.Qt.Key_Escape:
+            if self._size_editor is not None:
+                self.stop_size_editing(keep=False)
+                event.accept()
+                return
             if self._vertex_editing_item:
                 self.finish_vertex_editing()
                 event.accept()
@@ -4956,8 +5087,12 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 event.accept()
                 return
         
-        # --- Enter/Return: Finish vertex editing / commit the smart-canopy crown ---
+        # --- Enter/Return: Finish vertex editing / Edit size / commit the smart-canopy crown ---
         if k in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+            if self._size_editor is not None:
+                self.stop_size_editing()
+                event.accept()
+                return
             if self._vertex_editing_item:
                 self.finish_vertex_editing()
                 event.accept()
@@ -5003,11 +5138,10 @@ class ImageViewer(QtWidgets.QGraphicsView):
         def _resize(delta_sign):
             owner = self._find_project_owner()
             if owner and hasattr(owner, "resize_selected_polygons"):
-                step = getattr(owner, "polygon_resize_step", 0.07)
                 try:
-                    owner.resize_selected_polygons(delta_sign * float(step))
+                    owner.resize_selected_polygons(delta_sign * float(getattr(owner, "polygon_resize_step", RESIZE_STEP)))
                 except Exception:
-                    pass
+                    logging.debug("[resize] + / - failed", exc_info=True)
 
         if event.matches(QKeySequence.Copy):
             self.copy_selection()
@@ -5035,10 +5169,13 @@ class ImageViewer(QtWidgets.QGraphicsView):
         if is_minus and _has_viewer_poly_selection():
             _resize(-1.0); event.accept(); return
 
-        # Delete/Backspace: delete ONLY the selected item's group for THIS file
+        # Delete/Backspace: the selected polygons / points, on THIS image
         if k in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
             selected = list(self._scene.selectedItems())
             if not selected:
+                event.accept(); return
+            several = [it for it in selected if isinstance(it, (EditablePolygonItem, EditablePointItem))]
+            if len(several) > 1 and self.delete_items(several):
                 event.accept(); return
             item = selected[0]
 
@@ -5801,6 +5938,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
              return True
         return False
 
+    @QtCore.pyqtSlot()              # (connecting an outline to a plain method costs three times as much)
     def on_polygon_modified(self):
         try:
             self._last_modified_item = self.sender()
@@ -5964,9 +6102,21 @@ class ImageViewer(QtWidgets.QGraphicsView):
         else:
             self.smart_fit_to_scene_rect(rect, native_hw)
 
-    #: callable(item, viewer) -> bool, called on every left press of a
-    #: polygon/point (see _notify_polygon_click). ProjectTab sets it.
+    #: callable(item, viewer, additive) -> bool, called on every left press of a
+    #: polygon/point and Ctrl + click (see _notify_polygon_click). ProjectTab sets it.
     polygon_click_listener = None
+    #: callable(names, additive): these polygons were selected here otherwise (a
+    #: box; one of several clicked). ProjectTab sets it (_select_in_lists).
+    selection_listener = None
+
+    def tell_selection(self, names, additive=False):
+        if self.selection_listener is not None and names:
+            self.selection_listener(names, additive)
+
+    def selected_names(self):
+        """The polygons and points selected on this image."""
+        return [it.name for it in self._scene.selectedItems()
+                if isinstance(it, (EditablePolygonItem, EditablePointItem)) and getattr(it, "name", None)]
 
     def reset_pointer_interaction(self):
         """Return the canvas to its idle state after a press whose release
@@ -6193,7 +6343,8 @@ class ImageViewer(QtWidgets.QGraphicsView):
     def clear_polygons(self):
         # Stop any vertex editing first
         self.stop_vertex_editing()
-        
+        self.stop_size_editing()
+
         # Force prepareGeometryChange on all items first
         all_items = self.get_all_polygons()
         for item in all_items:
@@ -6202,12 +6353,15 @@ class ImageViewer(QtWidgets.QGraphicsView):
             except Exception:
                 pass
         
-        # Remove all items
-        for item in all_items:
-            try:
-                self._scene.removeItem(item)
-            except Exception:
-                pass
+        # Remove all items. Selected ones with one notification: each sent its
+        # own, which walks every crown, and going to the next image with 3,500
+        # selected (the Polygon Manager opens with all of them) took 6 s.
+        with self.bulk_selection() if self._scene.selectedItems() else contextlib.nullcontext():
+            for item in all_items:
+                try:
+                    self._scene.removeItem(item)
+                except Exception:
+                    pass
         
         self.polygons = []
         # PERFORMANCE: Reset polygon count for fast panning detection
@@ -6418,6 +6572,8 @@ class ImageViewer(QtWidgets.QGraphicsView):
         if getattr(self, "_batch_tiles", None):
             self.clear_polygon_batch()
         self._batch_built_count = -1
+        if self._size_editor is not None:
+            self._size_editor.refresh()          # its handles go where the polygon is now
 
     def rebuild_polygon_batch(self):
         """(Re)build the tile items from the current polygon items."""
@@ -6437,8 +6593,8 @@ class ImageViewer(QtWidgets.QGraphicsView):
         if img is not None and len(img.shape) == 3 and img.shape[2] == 3:
             is_rgb = True
 
-        # Collect geometry once, as arrays, with each polygon's centroid.
-        geoms, cxs, cys, colors = [], [], [], []
+        # Collect geometry once, as arrays.
+        geoms, colors = [], []
         for it in items:
             # A polygon a filter rule hid must not reappear the moment the
             # LOD batch takes over -- exclude it from the tile entirely
@@ -6480,13 +6636,15 @@ class ImageViewer(QtWidgets.QGraphicsView):
             col = getattr(it, "current_color", None)
             # (a tool's mark colours the tile as it colours the item)
             colors.append(col if col is not None else getattr(it, "status_color", None))
-            cxs.append(arr[:, 0].mean())
-            cys.append(arr[:, 1].mean())
         if not geoms:
             return
 
-        cxs = _np.asarray(cxs)
-        cys = _np.asarray(cys)
+        # The centre and the box of each, all in one pass (a call for each of the six was half the time of the tiles).
+        n = _np.fromiter(map(len, geoms), _np.int64, len(geoms))
+        starts = _np.cumsum(n) - n
+        every = _np.concatenate(geoms)
+        lo, hi = _np.minimum.reduceat(every, starts, axis=0), _np.maximum.reduceat(every, starts, axis=0)
+        cxs, cys = (_np.add.reduceat(every, starts, axis=0) / n[:, None]).T
         # Tile GRANULARITY has to follow the polygon count, not be fixed.
         #
         # A tile is all-or-nothing: if any part of it is on screen, every
@@ -6505,19 +6663,16 @@ class ImageViewer(QtWidgets.QGraphicsView):
         iy = _np.clip(((cys - y0) / dy).astype(int), 0, ny - 1)
 
         buckets = {}
-        for k, (gx, gy) in enumerate(zip(ix, iy)):
-            buckets.setdefault((int(gx), int(gy)), []).append((geoms[k], colors[k]))
+        for k, cell in enumerate((ix * ny + iy).tolist()):
+            buckets.setdefault(cell, []).append(k)
 
-        for polys in buckets.values():
+        for ks in buckets.values():
             # TIGHT rect from the real geometry, not the tile grid -- the rect
             # is what lets Qt cull, and a loose one is how the naive
             # single-item version ended up 10x slower when zoomed in.
-            minx = min(float(p[:, 0].min()) for p, _c in polys)
-            maxx = max(float(p[:, 0].max()) for p, _c in polys)
-            miny = min(float(p[:, 1].min()) for p, _c in polys)
-            maxy = max(float(p[:, 1].max()) for p, _c in polys)
+            (minx, miny), (maxx, maxy) = lo[ks].min(axis=0).tolist(), hi[ks].max(axis=0).tolist()
             rect = QtCore.QRectF(minx, miny, maxx - minx, maxy - miny)
-            tile = PolygonTileItem(rect, polys, is_rgb=is_rgb)
+            tile = PolygonTileItem(rect, [(geoms[k], colors[k]) for k in ks], is_rgb=is_rgb)
             tile.setVisible(False)
             self._scene.addItem(tile)
             self._batch_tiles.append(tile)
@@ -6579,8 +6734,6 @@ class ImageViewer(QtWidgets.QGraphicsView):
         notification. Each setSelected() otherwise emits selectionChanged, and
         _on_scene_selection_changed walks every crown -- Ctrl+dragging over
         3,506 zoomed-out crowns, or deselecting them all, was O(n^2)."""
-        import contextlib
-
         @contextlib.contextmanager
         def _cm():
             scene = getattr(self, "_scene", None)
@@ -6671,23 +6824,54 @@ class ImageViewer(QtWidgets.QGraphicsView):
         event.accept()
         return True
 
-    def _remember_rubber_band(self, rect, from_scene, to_scene):
+    # ---- selecting several: Ctrl + click, Ctrl + drag a box -------------------
+    def _remember_rubber_band(self, rect, _from_scene, _to_scene):
         if not rect.isNull():
-            self._rb_scene_rect = QtCore.QRectF(from_scene, to_scene).normalized()
+            self._rb_box = True
 
-    def _zoomed_out_rubber_band(self, release_scene):
-        """Ctrl+drag (or Ctrl+click) while zoomed out: add the tiled crowns the
-        band touches (or the one clicked) to the selection."""
-        rect = getattr(self, "_rb_scene_rect", None)
-        press = getattr(self, "_rb_press_scene", None)
-        tiny = rect is None or (
-            self.mapFromScene(rect.topLeft()) - self.mapFromScene(rect.bottomRight())).manhattanLength() < 4
-        if tiny:
-            hit = self._hidden_polygon_at(press if press is not None else release_scene)
-            if hit is not None:
-                self.select_polygon_item(hit, not hit.isSelected())
+    def _polygon_at(self, pos):
+        """The polygon / point drawn at a place of the viewport (the topmost;
+        while zoomed out, where the tiles draw them, the smallest crown there),
+        or None."""
+        drawn = [it for it in self.items(pos) if isinstance(it, (EditablePolygonItem, EditablePointItem))]
+        if getattr(self, "_batch_active", False) and not any(isinstance(it, EditablePointItem) for it in drawn):
+            return self._hidden_polygon_at(self.mapToScene(pos))
+        return drawn[0] if drawn else None
+
+    def _ctrl_release(self, event):
+        """The end of a Ctrl + press. A drag drew a box, from anywhere: what it
+        touches joins the selection (Qt has added it, except the crowns the
+        tiles draw). A click adds the polygon under it to the selection, or
+        takes it out. The lists are told, and that it was with Ctrl: the key
+        may be up by now.
+
+        The polygons themselves refuse a press with Ctrl (mousePressEvent), so
+        a Ctrl + drag never moves one. They used to take it, and as they never
+        got the release they kept the mouse: every next click, with Ctrl or
+        without, went to the first polygon clicked instead of the one under the
+        pointer. A vertex handle does take it, and gets its release here."""
+        self._rb_dragging = False
+        held = self._scene.mouseGrabberItem()
+        super(ImageViewer, self).mouseReleaseEvent(event)      # ends the box; a handle lets go
+        self.setDragMode(QtWidgets.QGraphicsView.ScrollHandDrag)
+        event.accept()
+        if held is not None:
             return
-        band = QtGui.QPolygonF(rect)
+        if self._rb_box:
+            if getattr(self, "_batch_active", False):
+                self._zoomed_out_rubber_band(event.pos())
+            self.tell_selection(self.selected_names(), additive=True)
+            return
+        hit = self._polygon_at(self._rb_press_pos)
+        if hit is not None:
+            self.select_polygon_item(hit, not hit.isSelected())
+            _notify_polygon_click(hit, additive=True)
+
+    def _zoomed_out_rubber_band(self, release_pos):
+        """A box drawn while zoomed out: add the tiled crowns it touches to the
+        selection."""
+        band = self.mapToScene(QtCore.QRect(self._rb_press_pos, release_pos).normalized())
+        rect = band.boundingRect()
         with self.bulk_selection():
             for it in self._tiled_polygons():
                 try:
@@ -6699,7 +6883,10 @@ class ImageViewer(QtWidgets.QGraphicsView):
 
     def _on_scene_selection_changed(self):
         """While zoomed out (tiles active), a crown drawn on its own only
-        because it was selected goes back to the tile once deselected."""
+        because it was selected goes back to the tile once deselected.
+        Edit size ends when its polygon is no longer selected."""
+        if self._size_editor is not None and not self._size_editor.follow_selection():
+            self.stop_size_editing()
         if not getattr(self, "_batch_active", False):
             return
         try:
@@ -6878,6 +7065,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
         
         # Stop any existing vertex editing
         self.stop_vertex_editing()
+        self.stop_size_editing()
         
         self._vertex_editing_item = polygon_item
         self._vertex_handles = []
@@ -7202,11 +7390,15 @@ class ImageViewer(QtWidgets.QGraphicsView):
         msg = ("Vertex edit: a drag moves only one vertex (] for a smooth radius)" if self._vx_radius_screen <= 0
                else f"Vertex edit: smooth drag radius {self._vx_radius_screen:.0f} px ([ / ] to change, "
                     "Shift+drag: one vertex)")
+        self._say(msg)
+
+    def _say(self, msg, ms=5000):
+        """A line in the main window's status bar."""
         try:
             owner = self._find_project_owner()
             win = owner.window() if owner is not None else self.window()
             if callable(getattr(win, "statusBar", None)):
-                win.statusBar().showMessage(msg, 5000)
+                win.statusBar().showMessage(msg, ms)
         except Exception:
             pass
 
@@ -7232,6 +7424,66 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 logging.warning(f"[ImageViewer] Vertex editing: error emitting signal: {e}")
         
         logging.info("[ImageViewer] Vertex editing finished")
+
+    # ---- Edit size (size_editor.py) ----
+    _size_editor = None                 # SizeEditor while Edit size is on
+    _size_click = None                  # where a press beside the polygons being resized began
+
+    def start_size_editing(self, item, items=None):
+        """"Edit size": handles on ``item`` that make it larger or smaller, its shape kept. ``items`` (default: it
+        alone) are resized with it, each about its own middle. False when it cannot be done here."""
+        owner = self._find_project_owner()
+        if not isinstance(item, EditablePolygonItem) or item.scene() is not self._scene \
+                or owner is None or not hasattr(owner, "scale_polygons"):
+            return False
+        if self._vertex_editing_item is not None:
+            self.finish_vertex_editing()
+        self.stop_size_editing()
+        # its box and its percentage are those of the real outline, not of the simplified one of a pyramid item
+        if not self.ensure_full_geometry(item):
+            return False
+        items = [item] + [it for it in (items or ()) if it is not item]
+        wanted = {id(it) for it in items}
+        with self.bulk_selection():
+            for it in self._scene.selectedItems():
+                if id(it) not in wanted:
+                    it.setSelected(False)
+            for it in items:
+                self.select_polygon_item(it, True)
+        editor = SizeEditor(self, owner, item)
+        if not editor.follow_selection():        # (a hidden item cannot be selected)
+            editor.close()
+            self._say("Edit size: this polygon is hidden. Show the polygons first.", 6000)
+            return False
+        self._size_editor = editor
+        if not editor.in_view():
+            self.zoom_to_items([item])           # (zoomed in on a crown, its corners are outside the window)
+        self.window().activateWindow()           # (asked from a list: Enter and Esc are for the viewer now)
+        self.setFocus(QtCore.Qt.OtherFocusReason)
+        self._say("Edit size: drag a corner, or press + or -. Enter keeps the new size, Esc goes back.", 10000)
+        return True
+
+    def stop_size_editing(self, keep=True):
+        """End Edit size. Each change is stored as it is made: ``keep`` False takes them back."""
+        editor, self._size_editor, self._size_click = self._size_editor, None, None
+        if editor is None:
+            return False
+        if not keep:
+            editor.cancel()
+        editor.close()
+        return True
+
+    def delete_items(self, items):
+        """"Delete all selected": these polygons / points on this viewer's image, as ONE undo step. (A group's
+        polygons on other images stay.) True when that was done."""
+        owner, fp = self._owner_and_fp()
+        names = list(dict.fromkeys(n for n in (getattr(it, "name", None) for it in items) if n))
+        if owner is None or not fp or not names or not hasattr(owner, "delete_polygons_on_files"):
+            return False
+        self.stop_vertex_editing()
+        self.stop_size_editing()
+        owner.delete_polygons_on_files(names, [fp], title=f"Delete {len(names)} polygons")
+        return True
 
     def delete_polygon_for_this_file(self, item):
         """
@@ -7541,12 +7793,27 @@ class ImageViewer(QtWidgets.QGraphicsView):
             group_here = None
         if group_here:
             act_find = menu.addAction(f"Find canopy '{group_here}' in other images…")
+        owner = self._find_project_owner()
+        act_layers = menu.addAction("Layers…") if hasattr(owner, "open_layers_window") else None
+        act_remove = menu.addAction("Remove this image from CanoPie") if hasattr(owner, "remove_viewer") else None
+        # as in a polygon's own menu, for a click that fell beside the ones selected
+        picked = [it for it in self._scene.selectedItems() if isinstance(it, (EditablePolygonItem, EditablePointItem))]
+        act_delete_sel = None
+        if len(picked) > 1:
+            menu.addSeparator()
+            act_delete_sel = menu.addAction(f"Delete all selected ({len(picked)})")
         chosen = menu.exec_(event.globalPos())
 
-        if chosen == act_paste:
+        if act_delete_sel is not None and chosen == act_delete_sel:
+            self.delete_items(picked)
+        elif chosen == act_paste:
             self.paste_geometry(self.mapToScene(event.pos()))
         elif act_find is not None and chosen == act_find:
             self.find_canopy_in_other_images(group_here)
+        elif act_layers is not None and chosen == act_layers:
+            owner.open_layers_window(self)
+        elif act_remove is not None and chosen == act_remove:
+            owner.remove_viewer(self)
 
     def _record_group_at(self, scene_pt):
         """Group of the stored polygon of this image under a scene point (the
@@ -7595,8 +7862,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 return
 
             group_name = (getattr(poly_item, "name", "") or "Unnamed").strip()
-            polygons_dir = os.path.join(owner.project_folder, "polygons")
-            os.makedirs(polygons_dir, exist_ok=True)
+            polygons_dir = owner.polygons_folder()
 
             base_for_json = os.path.splitext(os.path.basename(fp_view))[0]
             json_path = os.path.join(polygons_dir, f"{group_name}_{base_for_json}_polygons.json")
@@ -8272,6 +8538,8 @@ class _OverlayToggleButton(QtWidgets.QToolButton):
             for v in all_viewers:
                 if hasattr(v, "_overlay_toggle_btn"):
                     v._overlay_toggle_btn.update_icon()
+                if getattr(v, "_layers_panel", None):        # (the list of what is laid over it)
+                    v._layers_panel.arrange()
                 if ImageViewer.overlays_muted:
                     if getattr(v, "_bandbar", None): v._bandbar.hide_immediately()
                     if getattr(v, "_stretchbar", None): v._stretchbar.hide_immediately()
@@ -8781,6 +9049,22 @@ class _ZoomBar(QtWidgets.QFrame):
         self._align_menu.aboutToShow.connect(self._build_align_menu)
         self._btn_align.setMenu(self._align_menu)
         lay.addWidget(self._btn_align)
+        # Layers: other images drawn over this one
+        from .viewer_layers_dialog import layers_icon
+        self._btn_layers = QtWidgets.QToolButton(self)
+        self._btn_layers.setObjectName("_ZoomBarLayersBtn")
+        self._btn_layers.setIcon(layers_icon())
+        self._btn_layers.setIconSize(QtCore.QSize(16, 16))
+        self._btn_layers.setCheckable(True)
+        self._btn_layers.setFixedSize(20, 20)
+        self._btn_layers.setStyleSheet("QToolButton#_ZoomBarLayersBtn { padding: 0px; }"
+                                       "QToolButton#_ZoomBarLayersBtn::menu-indicator { image: none; }")
+        self._btn_layers.setToolTip("Layers: other images laid over this one")
+        self._btn_layers.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self._layers_menu = QtWidgets.QMenu(self._btn_layers)
+        self._layers_menu.aboutToShow.connect(self._build_layers_menu)
+        self._btn_layers.setMenu(self._layers_menu)
+        lay.addWidget(self._btn_layers)
         lay.addSpacing(2)
         lay.addWidget(self._btn_minus)
         lay.addWidget(self._slider)
@@ -8856,7 +9140,7 @@ class _ZoomBar(QtWidgets.QFrame):
             self._btn_align.setChecked(bool(on))
         finally:
             self._btn_align.blockSignals(b)
-        self._btn_align.setToolTip(tip)
+        self._btn_align.setToolTip(tip + "\nPress to align the other viewers, or the layers of this one, to this image")
 
     def _build_align_menu(self):
         m = self._align_menu
@@ -8868,8 +9152,11 @@ class _ZoomBar(QtWidgets.QFrame):
             return
         on, _tip = pt.view_alignment_state(self._view)
         v = self._view
+        m.setToolTipsVisible(True)
         m.addAction("Align viewers to this image\u2026",
                     lambda: pt.start_view_alignment(v, manual=False))
+        if hasattr(pt, "viewer_layers"):
+            pt.viewer_layers().align_entries(m, v)
         m.addSeparator()
         act = m.addAction("Use alignment")
         act.setCheckable(True)
@@ -8883,6 +9170,24 @@ class _ZoomBar(QtWidgets.QFrame):
         upd.setEnabled(not str(_tip).startswith("Align viewers: not aligned"))
         m.addAction("Clear this alignment", lambda: pt.clear_view_alignment(v))
         self.sync_align_button()
+
+    # ---------- layers ----------
+    def _build_layers_menu(self):
+        pt = self._align_owner()
+        if pt is None or not hasattr(pt, "viewer_layers"):
+            self._layers_menu.clear()
+            self._layers_menu.addAction("Layers need a project").setEnabled(False)
+            return
+        pt.viewer_layers().fill_menu(self._layers_menu, self._view)
+
+    def sync_layers_button(self):
+        """Pressed while a layer is shown over this image."""
+        pt = self._align_owner()
+        if pt is None or not hasattr(pt, "viewer_layers"):
+            return
+        on, tip = pt.viewer_layers().state(self._view)
+        self._btn_layers.setChecked(on)
+        self._btn_layers.setToolTip(tip)
 
     # The alignment ANCHOR: where the aligned viewers look, in raw pixels of
     # the alignment's reference image, plus the view's linear part per
@@ -9564,6 +9869,10 @@ class _BandBar(QtWidgets.QFrame):
                 border: 1px solid rgba(180, 180, 180, 200);
                 border-radius: 6px;
             }
+            QFrame#_BandBar[layer="true"] {
+                background: rgba(222, 234, 246, 230);
+                border: 1px solid #4682B4;
+            }
             QToolButton {
                 color: black;
                 background: transparent;
@@ -9722,10 +10031,20 @@ class _BandBar(QtWidgets.QFrame):
         finally:
             self.setUpdatesEnabled(True)
 
+    def aim(self, target):
+        """Is it for the bands of a layer (layer_look.LayerLook), or of the image (None)?"""
+        _on_a_layer(self, target is not None)
+        self._composite_btn.setToolTip(
+            f"{target.name}: show its bands together again" if target is not None else
+            "Return to the full composite stretch (Auto/RGB) configured in the Stretch dialog.")
+
     def _on_button_clicked(self, band_idx):
         """band_idx == -1 is the sentinel for the leading composite button."""
         try:
-            self._view.band_selected.emit(int(band_idx))
+            if self._view.bar_target is not None:
+                self._view.bar_target.show_band(int(band_idx))
+            else:
+                self._view.band_selected.emit(int(band_idx))
         except Exception as e:
             logging.debug(f"[_BandBar] band_selected emit failed: {e}")
         # Clicking is itself an interaction -- keep the bar up a while longer.
@@ -9949,6 +10268,14 @@ def attach_band_bar(viewer):
     return bb
 
 
+def _on_a_layer(bar, on):
+    """Colour a bar as one that acts on a layer over the image, not on the image."""
+    if bool(bar.property("layer")) != on:
+        bar.setProperty("layer", on)
+        bar.style().unpolish(bar)
+        bar.style().polish(bar)
+
+
 def _make_stretch_params(**kwargs):
     """Helper to instantiate _StretchParams from project_tab or fallback container."""
     try:
@@ -10013,6 +10340,10 @@ class _StretchBar(QtWidgets.QFrame):
                 border: 1px solid rgba(180, 180, 180, 200);
                 border-radius: 6px;
             }
+            QFrame#_StretchBar[layer="true"] {
+                background: rgba(222, 234, 246, 230);
+                border: 1px solid #4682B4;
+            }
             QLabel {
                 color: black;
                 font-size: 11px;
@@ -10059,8 +10390,8 @@ class _StretchBar(QtWidgets.QFrame):
         layout.setContentsMargins(8, 3, 8, 3)
         layout.setSpacing(6)
 
-        title = QtWidgets.QLabel("Stretch:", self)
-        layout.addWidget(title)
+        self._title = QtWidgets.QLabel("Stretch:", self)
+        layout.addWidget(self._title)
 
         lbl_min = QtWidgets.QLabel("Min", self)
         layout.addWidget(lbl_min)
@@ -10271,7 +10602,21 @@ class _StretchBar(QtWidgets.QFrame):
         band 11 is a sensor azimuth angle (0-360), the sliders were mapping
         over an interval that had nothing to do with the pixels on screen.
         The range is now derived from, and cached per, the displayed band.
+
+        With a layer as the bar's target: its range, and what it is drawn
+        between now.
         """
+        target = self._view.bar_target
+        self._name_target(target)
+        if target is not None:
+            rng, now = target.range(), target.limits()
+            if now is not None and not (self._slider_min.isSliderDown() or self._slider_max.isSliderDown()):
+                lo, hi = rng or now
+                self._data_min, self._data_max = min(lo, now[0]), max(hi, now[1])
+                if self._data_max <= self._data_min:
+                    self._data_max = self._data_min + 1.0
+                self._show_limits(*now)
+            return
         idata = getattr(self._view, "image_data", None)
         img = getattr(idata, "image", None) if idata is not None else None
         if img is None or not isinstance(img, np.ndarray) or img.size == 0:
@@ -10296,25 +10641,44 @@ class _StretchBar(QtWidgets.QFrame):
 
         # --- position sliders to match current stretch_params ---
         sp = getattr(self._view, "stretch_params", None)
+        if sp is not None and getattr(sp, "mode", "") == "absolute":
+            # Use current absolute bounds (prefer band_mins/band_maxs for per-ch)
+            bm = getattr(sp, "band_mins", None)
+            bx = getattr(sp, "band_maxs", None)
+            if bm and bx:
+                c_min = float(min(bm))
+                c_max = float(max(bx))
+            elif sp.min_val is not None and sp.max_val is not None:
+                c_min = float(sp.min_val)
+                c_max = float(sp.max_val)
+            else:
+                c_min, c_max = self._data_min, self._data_max
+        else:
+            # Non-absolute stretch (auto/percentile): sliders show full data range
+            c_min, c_max = self._data_min, self._data_max
+        self._show_limits(c_min, c_max)
+
+    def _name_target(self, target):
+        """Say what the bar acts on: a layer by its name, the image when there are layers over it."""
+        _on_a_layer(self, target is not None)
+        if target is not None:
+            name = target.name
+            text = self._title.fontMetrics().elidedText(name, QtCore.Qt.ElideMiddle, 130) + ":"
+            tip = f"The stretch and the bands act on the layer {name}. Press another line of the list of layers to change that"
+        elif self._view.layer_items:
+            text, tip = "Image:", "The stretch and the bands act on the image under the layers"
+        else:
+            text, tip = "Stretch:", ""
+        if self._title.text() != text or self._title.toolTip() != tip:
+            self._title.setText(text)
+            self._title.setToolTip(tip)
+            self.reposition()
+
+    def _show_limits(self, c_min, c_max):
+        """The sliders and the numbers at these values."""
         b_min = self._slider_min.blockSignals(True)
         b_max = self._slider_max.blockSignals(True)
         try:
-            if sp is not None and getattr(sp, "mode", "") == "absolute":
-                # Use current absolute bounds (prefer band_mins/band_maxs for per-ch)
-                bm = getattr(sp, "band_mins", None)
-                bx = getattr(sp, "band_maxs", None)
-                if bm and bx:
-                    c_min = float(min(bm))
-                    c_max = float(max(bx))
-                elif sp.min_val is not None and sp.max_val is not None:
-                    c_min = float(sp.min_val)
-                    c_max = float(sp.max_val)
-                else:
-                    c_min, c_max = self._data_min, self._data_max
-            else:
-                # Non-absolute stretch (auto/percentile): sliders show full data range
-                c_min, c_max = self._data_min, self._data_max
-
             range_len = max(1e-6, self._data_max - self._data_min)
             pos_min = int(round(max(0.0, min(1.0, (c_min - self._data_min) / range_len)) * 1000))
             pos_max = int(round(max(0.0, min(1.0, (c_max - self._data_min) / range_len)) * 1000))
@@ -10330,6 +10694,8 @@ class _StretchBar(QtWidgets.QFrame):
         return self._data_min + frac * (self._data_max - self._data_min)
 
     def _format_val(self, val):
+        if self._view.bar_target is not None:
+            return f"{int(round(val))}" if self._view.bar_target.whole_numbers else f"{val:.4g}"
         try:
             img = getattr(getattr(self._view, "image_data", None), "image", None)
             if img is not None and img.dtype.kind in ('i', 'u'):
@@ -10362,6 +10728,10 @@ class _StretchBar(QtWidgets.QFrame):
         # Formatted dynamically to prevent UI overlap for integers/large floats
         self._lbl_vals.setText(f"{self._format_val(c_min)} – {self._format_val(c_max)}")
         self.show_briefly()
+        if self._view.bar_target is not None:
+            self._view.bar_target.preview(c_min, c_max)
+            if not (self._slider_min.isSliderDown() or self._slider_max.isSliderDown()):
+                self._apply_stretch()              # (a key or a click beside the handle: no release follows)
 
     def _apply_stretch(self):
         """Apply absolute stretch — preserves all display_mode/band settings from the
@@ -10370,6 +10740,9 @@ class _StretchBar(QtWidgets.QFrame):
         pmax = self._slider_max.value()
         c_min = self._pos_to_val(pmin)
         c_max = self._pos_to_val(pmax)
+        if self._view.bar_target is not None:
+            self._view.bar_target.stretch(c_min, c_max)
+            return
 
         old_sp = getattr(self._view, "stretch_params", None)
         # Carry over every display setting — only override the stretch bounds.
@@ -10421,7 +10794,10 @@ class _StretchBar(QtWidgets.QFrame):
 
     def _on_view_clicked(self):
         try:
-            self._view.stretch_to_view()
+            if self._view.bar_target is not None:
+                self._view.bar_target.to_view()
+            else:
+                self._view.stretch_to_view()
         except Exception as e:
             logging.debug(f"[_StretchBar] stretch to view failed: {e}")
         self.show_briefly()
@@ -10429,6 +10805,10 @@ class _StretchBar(QtWidgets.QFrame):
     def _on_auto_clicked(self):
         """Restore the saved stretch (file → root → project) without wiping band selection.
         Emits None so the ProjectTab re-runs its normal stretch lookup chain."""
+        if self._view.bar_target is not None:
+            self._view.bar_target.auto()
+            self.show_briefly()
+            return
         # Clear only the in-memory override; ProjectTab._on_stretch_apply(None) will
         # fall back through file/root/project saved stretch, preserving band selection.
         self._view.stretch_params = None

@@ -78,6 +78,10 @@ Projects start from image folders:
   you are asked how many images make one root (**File > Change Batch Size** changes it
   later).
 - **File > Open Image files (Select Files…)** -- hand-picked files.
+- **Drop files or a folder on the tab** -- for files you are asked whether to open only those
+  or all the images of their folder; a folder opens with all its images. When the tab has
+  images already, you are asked whether to add them to the root on screen, to put them
+  inside a viewer as layers (below), or to open them in place of the others.
 - **File > Open multispectral/multiple Folders** -- two cameras flown together. Try it
   on the example: choose `flight/multispectral` as the first folder and
   `flight/thermal` as the second. Frames are grouped into roots by their capture name
@@ -86,6 +90,62 @@ Projects start from image folders:
   and `IMG_0101`, since each camera numbers its own frames. Each root then shows the
   four bands and the thermal frame of one capture. **Set Root Offset** changes the
   pairing later.
+
+### Lay other images over a viewer
+
+A viewer can show other images over its own, each in its place: another date, a finer flight,
+a height model, a photo. Drop the file on the viewer and choose *Put inside*, or use the
+layers button on the viewer's zoom bar, beside ⌖. In the example project, drop
+`mosaics/mosaic_RGBN_2024-05-12.tif` on the viewer of `mosaic_RGBN_2024-02-10.tif`.
+
+The list at the top left of the viewer has a line for each layer, the top one first, and the
+image itself last. Press a name to see that layer alone, or the last line to see the image
+alone. To see several at once, tick their boxes or press their names with **Ctrl**; the
+percentage sets the opacity. The project keeps the list and the ticks.
+
+Only the layers on screen are read and drawn, so many dates can wait in the list without making
+the viewer slower. When you add several files, the first one is shown.
+
+- **Order.** Right-click a line: *To the top*, *Up*, *Down*, *To the bottom*. **…** opens the
+  *Layers* window (also **View > Image Layers…**), where the lines can be dragged.
+- **Stretch and bands.** The stretch bar, the band buttons and **Stretch…** act on the layer
+  whose name you pressed, or on the image after you press the last line.
+- **Aligning.** A layer lies as well as the two georeferences agree, and the example's dates are
+  a few metres apart. Right-click the layer > *Align to this image…*: CanoPie looks for the same
+  spots in both pictures; press **Apply** to lay the layer by them. When the pictures are too
+  different, use *Place by hand…*: drag something in the layer onto the same thing in the image,
+  then, if it is off elsewhere, drag something far from that point. *Forget its alignment* takes
+  it back. Aligning the viewers (⌖) works too, and the layers follow it.
+- **Aligning all the layers of a viewer.** ⌖ > *Align the layers of this viewer…*, choose the
+  spots and press **Match**. It is the window that aligns viewers, and its *Images* list switches
+  between the two. The layers need not be on screen. Those whose spots agree are ticked, and
+  **Apply** lays the ticked ones; check the others with *Show matches…* or place them by hand.
+- **Images without a georeference** (JPEG, PNG, plain stacks) cover the whole image when they
+  have the same shape. Any other is laid in the middle, to be aligned from there.
+- ⚠ on a line means that the layer is not drawn; hold the mouse over it to read why.
+
+**Values from the layers.** Polygons are drawn on the image at the bottom and measured on all the
+layers in its list, shown or not, each on its own pixels:
+
+| Where | How the layers appear |
+|---|---|
+| CSV export, *Polygon Stats* | Rows of their own. The column `Layer` has the name of the layer's file and is empty for the image itself; `Layer Placement` says how the layer was put in its place. |
+| Shapefile | Fields `L1_...` for the layer on top, `L2_...` for the next. |
+| CSV of the ML Manager | Columns `L1_...`, `L2_...` in the same row. |
+| **Inspect** | A line for each layer on screen. |
+
+To export the image alone, untick *Also the values of the added layers* under *Image Options* in
+the export window. A layer that was only laid in the middle is not measured before it is aligned,
+and where a polygon lies outside a layer there is no row for it.
+
+**Projections.** The files may have different ones. The image at the bottom is the reference, and
+no file is changed. The *Layers* window shows the projection of each layer once it was on screen.
+
+### Remove an image
+
+✕ beside the name of an image, or right-click > *Remove this image from CanoPie*, takes it out of
+the project. The file stays on the disk. If polygons are drawn on it you are asked whether to keep
+them, and **Ctrl+Z** brings the image back.
 
 ## 5. Draw and manage polygons
 
@@ -132,8 +192,13 @@ already*, and read in the window's log how many of them Claude found.
 With **Sync On**, a shape drawn in one viewer is placed at the same position on every
 image of the root. **Edit > Undo** / **Redo** (Ctrl+Z) step back through polygon
 changes. Right-click a polygon to copy it to the other viewers, *Edit vertices*
-(drag a handle; **[** / **]** set how much of the outline follows it), edit its
-properties, or delete it. **Copy Polys Next / Previous** and **Copy Polys → All Roots**
+(drag a handle; **[** / **]** set how much of the outline follows it), *Edit size*, edit
+its properties, or delete it. *Edit size* makes it larger or smaller and keeps its shape:
+drag a corner of the box, or press **+** / **-**; **Enter** keeps the new size, **Esc**
+takes it back. (**+** / **-** also work on a selected polygon without it.) With several
+polygons selected (Ctrl + click, or Ctrl + drag a box), both act on all of them, and
+**Delete all selected** at the end of the menu, or the **Delete** key, removes them from
+that image. **Copy Polys Next / Previous** and **Copy Polys → All Roots**
 copy the current root's polygons to the next, the previous or every root; **Clean root
 Polys** removes them.
 
@@ -146,7 +211,11 @@ unbiased samples for statistics or training data.
 The **Polygon Manager** lists every group: click one to find it, right-click to zoom,
 edit, copy or move it, show statistics, import or export shapefiles (`.shp`), or export
 the selected groups' pixels, thumbnails and segmentation masks for machine learning
-(section 8).
+(section 8). The lists of polygons in the ML Manager, *Find canopy* and *Annotate crowns
+with Claude* work the same way: click a polygon to go to it, Ctrl or Shift + click (or
+Ctrl+A) for several, double-click to zoom onto it, right-click for the same menu. What a
+window does, it does for the rows selected. The rows selected are the polygons selected
+on the image, whichever of the two you use (only Ctrl+A stays in the list).
 
 ## 6. The image editor
 
@@ -303,10 +372,11 @@ It works across very different images, with no photogrammetry and no elevation m
 - **raw frame → orthomosaic**, or → another flight's frames;
 - **phenocam frames**, matched in image coordinates.
 
-Clicking a crown in the *Polygons* list of the window shows it at once in the viewers:
-each viewer holding the crown is zoomed onto it and has it selected (the root on screen
-is kept when the crown is there). The other way round, clicking a polygon in a viewer
-takes the list to its row.
+The crowns searched are the rows selected in the *Polygons* list of the window. Clicking
+one shows it at once in the viewers: each viewer holding the crown goes to it, at the zoom
+it has, and has it selected (the root on screen is kept when the crown is there); a
+double-click zooms onto it. The other way round, clicking a polygon in a viewer takes the
+list to its row.
 
 The **Canopy browser** pages through each crown on every date, each tile drawn with the
 bands and the stretch its image has in the viewers (change them in the main window and
@@ -325,11 +395,23 @@ outline not rejected, and **Save, replacing the existing one** overwrites a crow
 was already there (a zip backup is written first). After **Save all**, a window lists the
 crowns of the search that are still not saved on every image they fall in, with the reason
 per image (not saved, rejected, not found, not searched); **Missing crowns…** shows the same
-for every crown of the project at any time, and **Tick these crowns** selects them for the
+for every crown of the project at any time, and **Select these crowns** selects them for the
 next search. While the window is open, the crowns already found are marked: a green dot in
 the *Polygons* list and a green outline in the viewers for a crown saved on every image it
 falls in, amber for one saved on some of them (untick **Mark the crowns already found** to
 keep the usual colours).
+
+**Annotate crowns with Claude** (*Modules* menu) describes the crowns on every date once they
+are outlined there: the leaf cover in %, and whether the tree is alive, leafless, dead or gone.
+Select the crowns in the list, as in the Polygon Manager; the window gives the number of
+crown-dates and the price, and asks before the close-ups go to Anthropic's servers. Claude
+follows each tree through its dates from the outline you drew first (*Images and dates*
+changes that, and which images are used). The date a tree died is read from its whole
+series, and dates that do not agree with the others are marked to check. The values are kept
+with each polygon, as in the Annotator, so they go into the CSV and the shapefiles. Only what
+is missing is asked for, unless you tick *Ask again*.
+*More fields* has flowers, fruit, lianas and others, and takes your own. It needs an API key or
+your Claude login (*Modules > Claude connection*).
 
 ## 11. Export images and other tools
 

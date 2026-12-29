@@ -15,14 +15,9 @@ pytestmark = [pytest.mark.polygons]
 
 
 @pytest.fixture
-def store(qapp, monkeypatch):
-    name = ("CanoPie_tests", "claude_connection")
-    monkeypatch.setattr(CAD, "SETTINGS_ID", name)
+def store(qapp, own_settings, monkeypatch):
     monkeypatch.setattr(ca, "find_claude_cli", lambda: "claude-for-tests")
-    s = QtCore.QSettings(*name)
-    s.clear()
-    yield s
-    s.clear()
+    return QtCore.QSettings(*own_settings)
 
 
 def _wait(qapp, until, sec=10):
@@ -84,13 +79,15 @@ def test_open_windows_follow_what_is_set(store, synthetic_project, monkeypatch):
     pt = synthetic_project
     monkeypatch.setattr(CAD.CrownAnnotateDialog, "_project_file", lambda self: None)
     dlg = pt._crown_annotate_dialog = CAD.CrownAnnotateDialog(pt)
+    assert dlg.sec_claude._title == "Claude: Sonnet 5.6, your Claude login"
 
     def paste(self):
         self.key.setText("sk-new"); self._key_edited()
     monkeypatch.setattr(CC.ClaudeConnectionDialog, "exec_", paste)
     try:
-        dlg.setup_btn.click()
-        assert (dlg._backend(), dlg.key_edit.text(), dlg.remember.isChecked()) == ("api", "sk-new", True)
+        dlg.sec_claude.set_open(True)
+        dlg.btn_connect.click()
+        assert dlg.sec_claude._title == "Claude: Sonnet 5.6, API key saved" and CAD.saved_connection(store) == ("api", "sk-new")
         assert "Claude connection" in pt.claudeConnectionAct.text()
     finally:
         dlg.close()

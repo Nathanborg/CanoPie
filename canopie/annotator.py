@@ -53,7 +53,7 @@ import uuid
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from .polygon_manager import PolygonManager
+from .polygon_manager import PolygonManager, follow_keyboard_rows, norm_fp
 
 SCHEMA_VERSION = 2
 
@@ -70,12 +70,6 @@ TAG_SEP = ";"
 MISSING = object()
 
 CHECK = "✓"   # the OK mark shown next to a complete polygon
-
-
-def norm_fp(fp):
-    """One spelling per file: shapefile imports store os.path.normpath
-    (backslashes) while project.json and the viewer use forward slashes."""
-    return os.path.normcase(os.path.normpath(str(fp))) if fp else ""
 
 
 def record_label(group, record):
@@ -1616,6 +1610,10 @@ class Annotator(PolygonManager):
         self.tree.header().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
         self.tree.header().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
         self.tree.itemClicked.connect(self._on_tree_clicked)
+        # as in the Polygon Manager's list: Up / Down go to the row, a right-click opens the same menu
+        self._tree_keys = follow_keyboard_rows(self.tree, lambda it: self._on_tree_clicked(it, 0))
+        self.tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu)
         pl.addWidget(self.tree, 1)
         self.tabs.addTab(poly_page, "Polygons")
 
@@ -2207,7 +2205,7 @@ class Annotator(PolygonManager):
     def _zoom_and_select(self, group, filepath=None):
         try:
             self.zoom_to_groups([group])
-            self._select_group_in_viewers(group, additive=False, center=False)
+            self._select_group_in_viewers(group, center=False)
         except Exception:
             logging.debug("[annotator] zoom to %s failed", group, exc_info=True)
         if filepath is not None:
@@ -2528,7 +2526,9 @@ class Annotator(PolygonManager):
                 return
         if current is not None:
             current.parent().setExpanded(True)
+            blocker = QtCore.QSignalBlocker(self.tree)      # (this polygon is the one open: not a row to go to)
             self.tree.setCurrentItem(current)
+            del blocker
             self.tree.scrollToItem(current, QtWidgets.QAbstractItemView.PositionAtCenter)
 
     def on_viewer_polygon_clicked(self, item, viewer):
@@ -2846,6 +2846,25 @@ class Annotator(PolygonManager):
             return
         group, fp = item.data(0, self.ROLE_KEY)
         self.open_polygon(group, fp, navigate=True)
+
+    def _tree_menu(self, pos):
+        """The Polygon Manager's right-click menu, for the row's crown. The
+        row of one polygon is that crown on ONE image: this image is brought
+        on screen first, as by a click, and "Delete" keeps to it."""
+        item = self.tree.itemAt(pos)
+        kind = item.data(0, self.ROLE_KIND) if item is not None else None
+        groups, files, where = [], None, self.tree.viewport().mapToGlobal(pos)
+        if kind == "label":
+            members = (getattr(self, "_label_members", None) or {}).get(item.data(0, self.ROLE_KEY)) or []
+            groups = list(dict.fromkeys(g for g, _fp, _root in members))
+        elif kind == "polygon":
+            group, fp = item.data(0, self.ROLE_KEY)
+            groups, files = [group], [fp]
+            if self._viewer_for(fp)[1] is None:
+                self.open_polygon(group, fp, navigate=True)
+        pm = getattr(self._project(), "polygon_manager", None)
+        if groups and pm is not None:
+            pm.open_group_menu(groups[0], groups, where, self, files)
 
     def _label_target(self, label):
         """(group, filepath) to open for a click on a crown's row."""

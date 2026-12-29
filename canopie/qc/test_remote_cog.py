@@ -24,6 +24,7 @@ import tifffile
 
 from .. import raster_reader as rr
 from .. import remote_raster as rm
+from .test_viewer_layers_screen import screen  # noqa: F401 (a fixture)
 
 pytestmark = [pytest.mark.io]
 
@@ -588,6 +589,106 @@ def test_project_tab_explains_an_unreachable_pointer(served, synthetic_project, 
     rm.write_pointer(ref, served["srv"].base + "no_such.tif")
     with pytest.raises(RuntimeError, match=r"cannot open the remote image: .*HTTP 404"):
         synthetic_project._imagedata_or_fallback(ref)
+
+
+def test_a_file_the_server_does_not_have_is_remembered(served, tmp_path):
+    ref, root = str(tmp_path / "gone.cogref"), served["root"]
+    rm.write_pointer(ref, served["srv"].base + "later.tif")
+    assert rm.gone(ref) is None                                      # (nobody has asked yet)
+    with pytest.raises(rm.RemoteError) as ei:
+        rm.open_pointer(ref)
+    assert ei.value.status == 404 and "HTTP 404" in rm.gone(ref)
+    rm.write_pointer(ref, served["srv"].base + "forbidden/later.tif")
+    os.utime(ref, (2e9, 2e9))                                        # a pointer written anew is another one
+    assert rm.gone(ref) is None
+    with pytest.raises(rm.RemoteError):
+        rm.open_pointer(ref)
+    assert rm.gone(ref) is None                                      # 403: a key or a permission, not a missing file
+    # and it is forgotten when the file is there
+    rm.write_pointer(ref, served["srv"].base + "later.tif")
+    os.utime(ref, (2.1e9, 2.1e9))
+    with pytest.raises(rm.RemoteError):
+        rm.open_pointer(ref)
+    assert rm.gone(ref)
+    (root / "later.tif").write_bytes(open(served["refs"]["pyr"][0], "rb").read())
+    try:
+        assert rm.open_pointer(ref).size and rm.gone(ref) is None
+    finally:
+        (root / "later.tif").unlink()
+    assert rm.gone(str(tmp_path / "a.tif")) is None and rm.gone(str(tmp_path / "none.cogref")) is None
+
+
+def test_the_web_page_of_an_error_is_not_told(served, monkeypatch):
+    """Google Cloud answers 404 with a page for a browser: its HTML filled the message box."""
+    page = b'<!DOCTYPE html><html lang=en><title>Error 404 (Not Found)!!1</title><style>*{margin:0}</style><p>was not found'
+
+    def do_GET(self):
+        body = page if "paged" in self.path else b"no such object"
+        self.send_response(404)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    monkeypatch.setattr(_RangeHandler, "do_GET", do_GET)
+    for name, says in (("paged.tif", "Error 404 (Not Found)!!1"), ("plain.tif", "no such object")):
+        with pytest.raises(rm.RemoteError) as ei:
+            rm.RangeFile(served["srv"].base + name)
+        assert str(ei.value).endswith(": HTTP 404 Not Found: " + says)
+
+
+def test_a_root_does_not_wait_for_a_dead_link_twice(served, screen, tmp_path, monkeypatch):
+    """One of nine mosaics of a project was gone from its server: every refresh waited for that answer (1 to 6 s) before
+    it showed the others, and then asked for an OK. The first time it is told; the image comes when it is there again."""
+    import time
+    from PyQt5 import QtWidgets
+    from .test_remove_image import photos
+    boxes, waits = [], {"on": False, "asked": 0}
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda *a, **k: boxes.append(a[1:3]))
+    real = _RangeHandler.do_GET
+
+    def do_GET(self):
+        if "back.tif" in self.path:
+            waits["asked"] += 1
+            if waits["on"]:
+                time.sleep(1.5)
+        return real(self)
+    monkeypatch.setattr(_RangeHandler, "do_GET", do_GET)
+    here, = photos(tmp_path / "f", "a.png")
+    dead = str(tmp_path / "f" / "dead.cogref")
+    rm.write_pointer(dead, served["srv"].base + "back.tif")
+    pt = screen.pt
+    pt.open_image_paths([here, dead], 10)
+    screen.loaded("a.png")
+    assert boxes == [("Some Images Failed", "dead.cogref: cannot open the remote image: HTTP 404 Not Found")]
+    waits["on"], asked = True, waits["asked"]
+    t = time.time()
+    pt.refresh_viewer()
+    screen.loaded("a.png")
+    assert time.time() - t < 1.2, "the image that is there waited for the link that is dead"
+    assert len(boxes) == 1
+    # the file is there again: the image comes by itself
+    (served["root"] / "back.tif").write_bytes(open(served["refs"]["pyr"][0], "rb").read())
+    try:
+        waits["on"] = False
+        assert screen.pump(10, lambda: waits["asked"] > asked)
+        screen.pump(1.8)                                             # (the question asked above was answered: no such file)
+        pt.refresh_viewer()
+        screen.pump(0.2)
+        screen.loaded("a.png", "dead.cogref")
+        assert len(boxes) == 1 and rm.gone(dead) is None
+    finally:
+        (served["root"] / "back.tif").unlink()
+
+
+def test_a_layer_with_a_dead_link_says_why(served, screen, tmp_path):
+    from .. import viewer_layers as VL
+    from .test_remove_image import photos
+    here, = photos(tmp_path / "f", "a.png")
+    dead = str(tmp_path / "f" / "dead.cogref")
+    rm.write_pointer(dead, served["srv"].base + "no_such.tif")
+    screen.open(here)
+    screen.add(here, dead)
+    says, on_screen = screen.L.said(here, screen.L.layer(here, VL.norm(dead)))
+    assert "HTTP 404" in says and "not available" not in says and not on_screen
 
 
 @pytest.mark.editor

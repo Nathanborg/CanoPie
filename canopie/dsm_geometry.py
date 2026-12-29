@@ -225,11 +225,12 @@ def raster_role(path):
     return "image", info
 
 
-def partner(path, want):
+def partner(path, want, named=False):
     """The file next to `path` playing the other role (want = "elevation" or
     "image"), e.g. BCI_..._dsm.tif next to BCI_..._orthomosaic_rgb_render.tif:
     the one sharing the longest name prefix, an elevation word breaking ties.
-    None when there is none."""
+    None when there is none. `named`: only files with an elevation word in their
+    name are opened (the folder may hold hundreds of others)."""
     folder = os.path.dirname(os.path.abspath(str(path)))
     base = os.path.basename(str(path)).lower()
     best = None
@@ -239,6 +240,8 @@ def partner(path, want):
         return None
     for nm in names:
         if not nm.lower().endswith((".tif", ".tiff", ".cogref")) or nm.lower() == base:
+            continue
+        if named and not any(w in nm.lower() for w in _ELEV_WORDS):
             continue
         fp = os.path.join(folder, nm)
         role, _i = raster_role(fp)

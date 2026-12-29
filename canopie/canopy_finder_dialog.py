@@ -13,6 +13,7 @@ The search itself is canopie/canopy_finder.py (no Qt). This module only:
   * opens the canopy browser (canopie/canopy_browser.py).
 Images of another project or folder are never written to.
 """
+import functools
 import json
 import logging
 import math
@@ -176,6 +177,26 @@ def qimage_from_u8(a, channels=3):
         raise ValueError(f"picture buffer of {a.nbytes} bytes for {w} x {h} x {channels}")
     fmt = QtGui.QImage.Format_RGBA8888 if channels == 4 else QtGui.QImage.Format_RGB888
     return QtGui.QImage(a.data, w, h, channels * w, fmt).copy()
+
+
+def dsm_key(project_folder):
+    """Where the DSM section of the window is kept for a project (QSettings)."""
+    pf = project_folder or "_no_project"
+    return "canopy_finder/dsm/" + os.path.normcase(os.path.abspath(pf)).replace("\\", "/")
+
+
+def saved_dsm(project_folder):
+    """The DSM section as it was last left for a project, for others that lay raw
+    frames on the ground (viewer_layers_dialog): the cfg of dsm_geometry.
+    frame_shift_cfg / overlay_on, and "ortho". {} when no DSM was chosen."""
+    s, k = QtCore.QSettings(*SETTINGS_ID), dsm_key(project_folder)
+    path = str(s.value(k + "/path", "") or "").strip()
+    if not path:
+        return {}
+    return {"dsm": path, "ortho": str(s.value(k + "/ortho", "") or "").strip(),
+            "dsm_z_offset": float(s.value(k + "/z_offset", 0.0) or 0.0),
+            "dsm_surface_offset": float(s.value(k + "/canopy", 0.0) or 0.0),
+            "frame_align": str(s.value(k + "/frame_align", "true")).lower() != "false"}
 
 
 def live_viewer_for(pt, fp):
@@ -828,6 +849,9 @@ def drop_viewer_group(pt, fp, group):
             v.stop_vertex_editing()
         except Exception:
             pass
+    size = getattr(v, "_size_editor", None)
+    if size is not None and size.anchor in gone:
+        v.stop_size_editing()
     for it in gone:
         try:
             v._remove_polygon_item_safely(it, defer_repaint=True)
@@ -943,6 +967,7 @@ def save_found_record(pt, group, fp, points, ref, shape_type="polygon", replace=
         rec = _carry_over(old, rec)
     if properties:
         rec["properties"] = {**(rec.get("properties") or {}), **properties}
+    rec["found_by"] = "Find canopy"            # not drawn by the user: Annotate crowns follows a tree from one that is
     pt.all_polygons.setdefault(group, {})[store_key] = rec
     try:
         pt._add_to_polygon_index(group, store_key)
@@ -2352,18 +2377,18 @@ class CanopyFindWorker(FinderThread):
 DETAIL_MAX_PX = 8000
 
 
-class RedrawWorker(FinderThread):
-    """Draws the found crowns again with Claude (crown_redraw.run)."""
-    progress = QtCore.pyqtSignal(int, int)
-    drawn = QtCore.pyqtSignal()                      # something new in `got`
+class ClaudeWorker(FinderThread):
+    """Asks Claude about crowns: crown_redraw.run here, crown_series.run in Annotate crowns. ``ask``: that function with
+    all it needs but the stopper, `progress` and `done`."""
+    progress = QtCore.pyqtSignal(int, int, float)    # crown-dates, of all, $ so far
+    answered = QtCore.pyqtSignal()                   # something new in `got`
     ended = QtCore.pyqtSignal(object)                # crown_redraw.Report
 
-    def __init__(self, read, crowns, client, model, cache_dir, parent=None):
+    def __init__(self, ask, parent=None):
         super().__init__(parent)
         from . import crown_outliner as co
-        self.read, self.crowns, self.client, self.model, self.cache_dir = read, crowns, client, model, cache_dir
-        self.stopper = co.Stopper()
-        self.got = []                                # crown_redraw.Redrawn, taken off by the dialog
+        self.ask, self.stopper = ask, co.Stopper()
+        self.got = []                                # the answers, taken off by the window
 
     def cancel(self):
         self.stopper.stop()
@@ -2373,12 +2398,11 @@ class RedrawWorker(FinderThread):
 
         def done(d):
             self.got.append(d)
-            self.drawn.emit()
+            self.answered.emit()
         try:
-            rep = CR.run(self.read, self.crowns, self.client, self.model, cache_dir=self.cache_dir,
-                         stopper=self.stopper, progress=self.progress.emit, done=done)
+            rep = self.ask(stopper=self.stopper, progress=self.progress.emit, done=done)
         except Exception as e:
-            logging.exception("[canopy_finder] the crowns were not drawn again")
+            logging.exception("[ask Claude] the run ended with an error")
             rep = CR.Report(problem=str(e))
         self.ended.emit(rep)
 
@@ -2927,6 +2951,10 @@ class Section(QtWidgets.QGroupBox):
         self.toggled.connect(self._fold)
         self.setToolTip("Click the title to fold / unfold this section")
 
+    def rename(self, title):
+        self._title = title
+        self.setTitle(("▾ " if self.isChecked() else "▸ ") + title)
+
     def _fold(self, open_, save=True):
         self.body.setVisible(bool(open_))
         self.setTitle(("▾ " if open_ else "▸ ") + self._title)
@@ -2995,7 +3023,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.worker = None
         self._finish_pending = None        # the search whose end is not handled yet
         self._finish_seen = None           # when busy() first saw its thread finished
-        self.redraw_worker = None          # RedrawWorker, until its end was handled
+        self.redraw_worker = None          # ClaudeWorker, until its end was handled
         self._redraw = None                # (client, model) of this search when its crowns are drawn again
         self._redraw_note = ""
         self.ctx = None
@@ -3059,22 +3087,17 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.source_combo.currentIndexChanged.connect(lambda _i: self._source_changed())
         sf.addWidget(QtWidgets.QLabel("Source image:"), 0, 0)
         sf.addWidget(self.source_combo, 0, 1, 1, 3)
-        self.group_filter = QtWidgets.QLineEdit()
-        self.group_filter.setPlaceholderText("filter polygons…")
-        self.group_filter.textChanged.connect(self._filter_groups)
-        b_gall = QtWidgets.QPushButton("All"); b_gnone = QtWidgets.QPushButton("None")
-        b_gall.clicked.connect(lambda: self._tick_groups(True))
-        b_gnone.clicked.connect(lambda: self._tick_groups(False))
-        self.group_list = QtWidgets.QListWidget()
-        self.group_list.setMaximumHeight(84)
-        self.group_list.setToolTip("Tick one or several crowns of the source image: each is searched for. "
-                                   "The highlighted one drives the image list below.")
-        self.group_list.itemChanged.connect(lambda _it: self._groups_changed())
-        self.group_list.currentItemChanged.connect(lambda cur, _prev: self._current_group_changed(cur))
-        # a crown picked here (a click, or the arrow keys) is shown at once in
-        # the grid, as the Annotator and the Polygon Manager show the crown
-        # picked in their lists
-        self._pending_crown = None
+        # the rows, the clicks and the right-click menu of the Polygon Manager's
+        # list; the crowns selected are the ones searched for
+        from .polygon_list import PolygonList
+        self.crowns = PolygonList(self.pt, self, "crowns", on_pick=self._crown_picked, on_open=self.show_crown)
+        self.crowns.selection_changed.connect(self._groups_changed)
+        self.group_list = self.crowns.list_widget
+        self.group_list.setFixedHeight(104)
+        self.group_list.setToolTip("Each crown selected is searched for: Ctrl+click or Shift+click for several, Ctrl+A "
+                                   "for all.\nThe images to search, below, are those of the crown clicked last.")
+        self._row_tips = {}                 # crown -> its own tooltip (a mark adds to it)
+        self._pending_crown = None          # (crown, additive) picked in the list
         self._crown_nav = None
         # the crowns already found, marked in this list and in the viewers
         self.marks = {}                     # crown -> {"state", "saved", "missing"} (crown_marks)
@@ -3104,13 +3127,8 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self._crown_timer = QtCore.QTimer(self)
         self._crown_timer.setSingleShot(True)
         self._crown_timer.timeout.connect(self._show_pending_crown)
-        self.group_list.itemClicked.connect(self._crown_picked)
-        self.group_list.currentItemChanged.connect(lambda cur, _prev: self._crown_picked(cur))
-        sf.addWidget(QtWidgets.QLabel("Polygons:"), 1, 0, QtCore.Qt.AlignTop)
-        sf.addWidget(self.group_list, 1, 1, 2, 1)
-        sf.addWidget(self.group_filter, 1, 2, 1, 2)
-        sf.addWidget(b_gall, 2, 2); sf.addWidget(b_gnone, 2, 3)
-        sf.addWidget(self.cb_marks, 3, 1, 1, 3)
+        sf.addWidget(self.crowns, 1, 0, 1, 4)
+        sf.addWidget(self.cb_marks, 2, 0, 1, 4)
         sf.setColumnStretch(1, 1)
         top.addWidget(src_box)
 
@@ -3214,7 +3232,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.overlay_opacity.valueChanged.connect(self._set_overlay_opacity)
         self.btn_overlay_clear = QtWidgets.QPushButton("Clear")
         self.btn_overlay_clear.setToolTip("Remove the frames laid over the orthomosaic")
-        self.btn_overlay_clear.clicked.connect(self.clear_overlays)
+        self.btn_overlay_clear.clicked.connect(lambda: self.clear_overlays())
         # (three columns, the numbers and the overlay on rows of their own: one
         # row of seven was 930 px wide)
         dg.addWidget(QtWidgets.QLabel("DSM:"), 0, 0); dg.addWidget(self.dsm_path, 0, 1); dg.addWidget(b_dsm, 0, 2)
@@ -3715,8 +3733,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.dsm_status.setText(" · ".join(parts) + (f"<br><i>{note}</i>" if note else ""))
 
     def _dsm_key(self):
-        pf = getattr(self.pt, "project_folder", None) or "_no_project"
-        return "canopy_finder/dsm/" + os.path.normcase(os.path.abspath(pf)).replace("\\", "/")
+        return dsm_key(getattr(self.pt, "project_folder", None))
 
     def _load_dsm_settings(self):
         try:
@@ -4069,51 +4086,57 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         return keep
 
     def _overlay_ticks(self, v):
-        """Ticks at the top of the viewer while it has overlays: one per raw
-        frame laid over it (each frame and its crowns on / off) and one for
-        the matched crowns of all of them."""
+        """The lines of the list over the viewer (layers_panel.LayersPanel)
+        while it has overlays: one per raw frame or stitched crown laid over it,
+        the top one first (each with its crowns on / off), and one for the
+        matched crowns of all of them. This window and the Annotator's raw
+        frames can have overlays on the same viewer: the lines are of both."""
         import sip
+        from .layers_panel import LayersPanel, Tick
         box = getattr(v, "_cf_overlay_box", None)
         if box is None or sip.isdeleted(box):
-            box = QtWidgets.QFrame(v)
-            box.setStyleSheet("QFrame { background: rgba(255,255,255,215); border: 1px solid #9e9e9e; "
-                              "border-radius: 3px; } QCheckBox { font-size: 11px; padding: 1px 4px; border: none; }")
-            lay = QtWidgets.QHBoxLayout(box)
-            lay.setContentsMargins(4, 2, 4, 2)
-            lay.setSpacing(6)
-            box.cb_crown = QtWidgets.QCheckBox("Matched crowns")
+            box = LayersPanel.of(v).section("Raw frames", first=True)       # (drawn over the layers)
+            box.cb_crown = Tick("Matched crowns", "Show / hide the crowns matched in these frames, projected "
+                                                  "through the DSM")
             box.cb_crown.setChecked(True)
-            box.cb_crown.setToolTip("Show / hide the crowns matched in these frames, projected through the DSM")
-            box.cb_crown.toggled.connect(lambda _on, v=v: self._apply_overlay_visibility(v))
-            lay.addWidget(box.cb_crown)
+            box.cb_crown.toggled.connect(lambda _on: self._overlays_follow(box, v))
+            box.add(box.cb_crown, counts=False)
             box.frame_cbs = {}
-            box.move(8, 8)
+            box.off = set()                                   # those unticked: laid again, they stay so
+            box.laid = {}                                     # id(whose) -> (whose, its frames, has it crowns)
             v._cf_overlay_box = box
-        frames = []
-        for vv, it in self._live_overlays():
-            f = it.data(0)
-            if vv is v and f and f not in frames:
-                frames.append(f)
-        for f, cb in list(box.frame_cbs.items()):          # frames cleared since
-            if f not in frames:
-                box.layout().removeWidget(cb)
-                cb.deleteLater()
-                del box.frame_cbs[f]
+        mine = [it for vv, it in self._live_overlays() if vv is v]
+        at = {}                                               # a frame -> how high its picture lies
+        for i, it in enumerate(mine):
+            if isinstance(it, QtWidgets.QGraphicsPixmapItem):
+                at.setdefault(it.data(0), (it.zValue(), i))   # (the whole frame comes before its crowns' details)
+        box.laid.pop(id(self), None)
+        if at:
+            box.laid[id(self)] = (self, sorted(at, key=at.get, reverse=True),
+                                  any(isinstance(it, QtWidgets.QGraphicsPolygonItem) for it in mine))
+        frames = list(dict.fromkeys(f for _who, fs, _c in reversed(list(box.laid.values())) for f in fs))
+        for f in [f for f in box.frame_cbs if f not in frames]:                   # frames cleared since
+            box.drop(box.frame_cbs.pop(f))
         for f in frames:
             if f not in box.frame_cbs:
-                cb = QtWidgets.QCheckBox(os.path.splitext(os.path.basename(str(f)))[0])
-                cb.setChecked(True)
-                cb.setToolTip(f"Show / hide {os.path.basename(str(f))} and its crowns")
-                cb.toggled.connect(lambda _on, v=v: self._apply_overlay_visibility(v))
-                box.layout().addWidget(cb)
+                cb = Tick(os.path.splitext(os.path.basename(str(f)))[0],
+                          f"Show / hide {os.path.basename(str(f))} and its crowns")
+                cb.setChecked(f not in box.off)
+                cb.toggled.connect(lambda on, f=f: ((box.off.discard if on else box.off.add)(f),
+                                                    self._overlays_follow(box, v)))
+                box.add(cb)
                 box.frame_cbs[f] = cb
-        box.cb_crown.setVisible(any(vv is v and isinstance(it, QtWidgets.QGraphicsPolygonItem)
-                                    for vv, it in self._live_overlays()))
+        box.order([box.cb_crown] + [box.frame_cbs[f] for f in frames])
+        box.cb_crown.setVisible(any(crowns for _who, _fs, crowns in box.laid.values()))
         self._apply_overlay_visibility(v)                      # a new layer follows its ticks
-        box.adjustSize()
-        box.show()
-        box.raise_()
+        box.setVisible(bool(frames))
         return box
+
+    @staticmethod
+    def _overlays_follow(box, v):
+        """A tick of the list was pressed: the overlays of everyone who has some there."""
+        for who, _frames, _crowns in list(box.laid.values()):
+            who._apply_overlay_visibility(v)
 
     def _apply_overlay_visibility(self, v):
         box = getattr(v, "_cf_overlay_box", None)
@@ -4139,21 +4162,16 @@ class CanopyFinderDialog(QtWidgets.QDialog):
             if isinstance(it, QtWidgets.QGraphicsPixmapItem):         # the outlines stay solid
                 it.setOpacity(value / 100.0)
 
-    def clear_overlays(self):
+    def clear_overlays(self, again=False):
+        """`again`: they are laid again at once, so those unticked stay unticked."""
         for _v, it in self._live_overlays():
             try:
                 it.scene().removeItem(it)
             except Exception:
                 pass
-        import sip
-        for v in {v for v, _it in self._overlays}:
-            box = getattr(v, "_cf_overlay_box", None)
-            try:
-                if box is not None and not sip.isdeleted(box):
-                    box.hide()
-            except RuntimeError:
-                pass
+        was_on = {v for v, _it in self._overlays}
         self._overlays = []
+        self._overlay_lines_again(was_on, forget=not again)
 
     # ---------------- reject ----------------
     def is_rejected(self, row):
@@ -4231,9 +4249,9 @@ class CanopyFinderDialog(QtWidgets.QDialog):
     # ---------------- source / targets ----------------
     def set_source(self, group, source_fp):
         """(Re)aim the dialog at a crown: the source combo lists the images holding
-        its group, the polygon list the crowns of the chosen image (this one ticked)."""
+        its group, the list the crowns of the chosen image (this one selected)."""
         self.group = group
-        self._wanted_groups = {group}
+        self._ask_for({group})
         self._crown_src = {}
         files = []
         gmap = (self.pt.all_polygons or {}).get(group) or {}
@@ -4250,8 +4268,17 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.source_combo.setCurrentIndex(idx)
         self.source_combo.blockSignals(False)
         self.source_combo.setToolTip(str(self.source_fp() or ""))
-        self._fill_groups()
+        self._fill_groups(self._wanted_groups)
+        self.refresh_marks()
         self._refresh_targets()
+
+    def _ask_for(self, groups):
+        """These crowns are asked for: selected, whatever the search box or "Only in view" would hide."""
+        self._wanted_groups = set(groups)
+        self.crowns.always = set(groups)
+        blocker = QtCore.QSignalBlocker(self.crowns)        # (they are selected by the caller)
+        self.crowns.search.clear()
+        del blocker
 
     def source_fp(self):
         return self.source_combo.currentData()
@@ -4265,9 +4292,10 @@ class CanopyFinderDialog(QtWidgets.QDialog):
             return
         self.set_source(crowns[0][0], crowns[0][1])
         sfp = self.source_fp()
-        self._wanted_groups = {g for g, _fp in crowns}
+        self._ask_for({g for g, _fp in crowns})
         self._crown_src = {g: fp for g, fp in crowns if _norm(fp) != _norm(sfp)}
-        self._fill_groups()
+        self._fill_groups(self._wanted_groups)
+        self.refresh_marks()
         if self._crown_src and not self.rb_ext.isChecked():
             self.rb_project.setChecked(True)
         self._refresh_targets()
@@ -4279,104 +4307,98 @@ class CanopyFinderDialog(QtWidgets.QDialog):
     # ---------------- the polygon list ----------------
     def _groups_on(self, fp):
         try:
-            gs = {g for g, _k in self.pt._poly_index_lookup(fp)}
+            return {g for g, _k in self.pt._poly_index_lookup(fp)}
         except Exception:
-            gs = {g for g, m in (self.pt.all_polygons or {}).items() if isinstance(m, dict)
-                  and any(_norm(k) == _norm(fp) for k in m)}
-        return sorted(gs, key=lambda g: (g != self.group, str(g).lower()))
+            return {g for g, m in (self.pt.all_polygons or {}).items() if isinstance(m, dict)
+                    and any(_norm(k) == _norm(fp) for k in m)}
 
-    def _fill_groups(self):
+    def _fill_groups(self, select=None):
+        """The crowns of the source image, and those of other images asked for
+        with them (set_crowns); `select`: the ones to select (None: those that
+        are). The caller sees to what a change of the selection entails."""
         sfp = self.source_fp()
-        self.group_list.blockSignals(True)
-        self.group_list.clear()
-        cur = None
-        here = self._groups_on(sfp) if sfp else []
+        here = self._groups_on(sfp) if sfp else set()
         # an applied Polygon Manager filter: only the crowns it kept (and the
         # crown this window is on)
         from .polygon_manager import polygon_filter
         flt = polygon_filter(self.pt)
-        for g in here + [g for g in self._crown_src if g not in here]:
-            elsewhere = g in self._crown_src and g not in here
-            if flt is not None and g != self.group and not flt.keeps(g, self._crown_src[g] if elsewhere else sfp):
+        rows, left_out, self._row_tips = [], 0, {}
+        for g in here.union(self._crown_src):
+            src = None if g in here else self._crown_src[g]
+            if flt is not None and g != self.group and not flt.keeps(g, src or sfp):
+                left_out += 1
                 continue
-            it = QtWidgets.QListWidgetItem(f"{g}  [{os.path.basename(self._crown_src[g])}]" if elsewhere else str(g))
-            it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
-            it.setCheckState(QtCore.Qt.Checked if g in self._wanted_groups else QtCore.Qt.Unchecked)
-            it.setData(QtCore.Qt.UserRole, g)
-            if elsewhere:
-                it.setToolTip(f"On {self._crown_src[g]}: searched from that image")
-            it.setData(QtCore.Qt.UserRole + 1, it.toolTip())          # (its own tip: a mark adds to it)
-            self.group_list.addItem(it)
-            if g == self.group:
-                cur = it
-        if cur is not None:
-            self.group_list.setCurrentItem(cur)
-        self.group_list.blockSignals(False)
-        self._filter_groups(self.group_filter.text())
+            if src:
+                self._row_tips[g] = f"On {src}: searched from that image"
+            rows.append((g, f"{g}  [{os.path.basename(src)}]" if src else str(g), ""))
+        blocker = QtCore.QSignalBlocker(self.crowns)
+        try:
+            self.crowns.set_rows(rows, select, current=self.group, left_out=left_out)
+        finally:
+            del blocker
         self._mark_list()
-        self.refresh_marks()
 
-    def polygon_filter_changed(self):
-        """The Polygon Manager applied or cleared a filter: the list again."""
+    def refresh_crowns(self):
+        """Polygons were drawn, renamed or deleted, or the Polygon Manager
+        applied or cleared a filter: the list again, if it is another."""
         if self._closed:
             return
-        before = self.selected_groups()
+        names, before = self.crowns.names(), self.selected_groups()
         self._fill_groups()
+        if self.crowns.names() != names:
+            self.refresh_marks()
         if self.selected_groups() != before:
             self._groups_changed()
 
-    def _filter_groups(self, text):
-        t = (text or "").lower()
-        for i in range(self.group_list.count()):
-            it = self.group_list.item(i)
-            it.setHidden(bool(t) and t not in it.text().lower())
-
-    def _tick_groups(self, on):
-        self.group_list.blockSignals(True)
-        for i in range(self.group_list.count()):
-            it = self.group_list.item(i)
-            if not it.isHidden():
-                it.setCheckState(QtCore.Qt.Checked if on else QtCore.Qt.Unchecked)
-        self.group_list.blockSignals(False)
-        self._groups_changed()
-
     def selected_groups(self):
-        out = []
-        for i in range(self.group_list.count()):
-            it = self.group_list.item(i)
-            if it.checkState() == QtCore.Qt.Checked:
-                out.append(it.data(QtCore.Qt.UserRole))
-        return out
+        """The crowns to search for: the rows selected (and listed)."""
+        return self.crowns.selected()
 
     def _groups_changed(self):
+        """Other rows are selected: the crown clicked last is the one whose
+        images are listed below. (While a search runs its list stays: start()
+        catches up.)"""
         sel = self.selected_groups()
         self._wanted_groups = set(sel)
-        if sel and self.group not in sel:
-            self._set_current_group(sel[0])
+        if self.worker is not None and self.worker.isRunning():
+            return
         self.btn_find.setEnabled(bool(sel) and self.src_kind is not None)
+        g = self._crown_of(sel)
+        if g != self.group:
+            self._set_current_group(g)
 
-    def _current_group_changed(self, item):
-        if item is not None and item.data(QtCore.Qt.UserRole) != self.group:
-            self._set_current_group(item.data(QtCore.Qt.UserRole))
+    def _crown_of(self, sel):
+        """The crown of a selection the window is on."""
+        cur = self.crowns.current()
+        return cur if cur in sel else self.group if self.group in sel or not sel else sel[0]
 
     def _set_current_group(self, g):
         self.group = g
         self._refresh_targets()
 
     # ---------------- a crown picked in the list is shown in the grid ----------------
-    def _crown_picked(self, item):
-        if getattr(self, "_following_viewer", False):
-            return                          # the list followed a click in a viewer: the user is there
-        g = item.data(QtCore.Qt.UserRole) if item is not None else None
-        if g is None:
-            return
-        self._pending_crown = g
-        self._crown_timer.start(80)         # a click is also a change of current item: once
+    def _crown_picked(self, g, rows=None):
+        self._pending_crown = (g, rows)
+        self._crown_timer.start(80)         # (an arrow key held down: the crown it stops on)
 
     def _show_pending_crown(self):
-        g, self._pending_crown = self._pending_crown, None
-        if g is not None and self.isVisible():
+        """As in the Polygon Manager, a row picked is selected in the viewers,
+        which go to it at the zoom they have (``rows``: with the others of the
+        rows selected; one Ctrl + click took out is not gone to). When none of
+        them holds the crown, the grid goes to the image it is searched from
+        (show_crown, which a double-click calls: it zooms onto the crown)."""
+        pick, self._pending_crown = self._pending_crown, None
+        if pick is None or not self.isVisible():
+            return
+        g, rows = pick
+        pm = getattr(self.pt, "polygon_manager", None)
+        if (rows is None or rows.get(g)) and (pm is None or not self._viewers_holding(g)):
             self.show_crown(g)
+            return
+        self._crown_nav = None              # (no longer on the way to a crown picked before)
+        if pm is not None:
+            pm._select_group_in_viewers(g, rows=rows)
+        self._mark_viewers_shown()          # these viewers are where the user put them
 
     def _viewers_holding(self, g):
         """(image, viewer) of every viewer on screen whose image holds crown `g`."""
@@ -4410,6 +4432,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         crown is shown; False while a root is loading (it is tried again for up
         to ~15 s, unless another crown is picked meanwhile)."""
         if _nav is None:
+            self._crown_timer.stop()        # (a click of the double-click that asks for it)
             _nav = self._crown_nav = {"group": g, "tries": 0, "until": time.monotonic() + 16.0}
         elif _nav is not self._crown_nav:
             return False                    # another crown was picked since
@@ -4455,38 +4478,19 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self._mark_viewers_shown()          # these viewers are where the user put them
         return True
 
-    def highlight_group(self, group, additive=False):
-        """A polygon was clicked in a viewer: the Polygons list goes to its row,
-        as the Polygon Manager's list does (ProjectTab._on_viewer_polygon_pressed).
-        The crown becomes the highlighted one -- the one that drives the image
-        list -- unless a search is running, when its row is only selected and
-        scrolled to. The viewers are not moved: the user is looking at the crown.
-        Returns the row, or None when the crown is not in the list (it is not
-        on the source image) or the filter hides it."""
-        lw = self.group_list
-        row = None
-        for i in range(lw.count()):
-            it = lw.item(i)
-            if it.data(QtCore.Qt.UserRole) == group:
-                row = it
-                break
-        if row is None or row.isHidden():
-            return None
-        busy = self.worker is not None and self.worker.isRunning()
-        if busy:
-            from .polygon_manager import highlight_list_row
-            return highlight_list_row(lw, group, lambda it: it.data(QtCore.Qt.UserRole), False)
-        self._following_viewer = True
-        try:
-            lw.setCurrentItem(row)          # -> _current_group_changed: the image list follows
-        finally:
-            self._following_viewer = False
-        lw.scrollToItem(row, QtWidgets.QAbstractItemView.PositionAtCenter)
-        return row
+    def highlight_group(self, group, additive=False, on=True, chosen=None):
+        """A polygon was clicked in a viewer, or several taken in a box: their
+        rows are selected, as in every list of polygons
+        (ProjectTab._select_in_lists), and their images are listed below. The
+        viewers are not moved: the user is looking at the crown. Returns the
+        row, or None when the crown is not in the list (it is not on the source
+        image) or the search hides it."""
+        return self.crowns.highlight(group, additive, on, chosen)
 
     def _source_changed(self):
         self.source_combo.setToolTip(str(self.source_fp() or ""))
-        self._fill_groups()
+        self._fill_groups(self._wanted_groups)
+        self.refresh_marks()
         if self.group not in self._groups_on(self.source_fp()):
             sel = self.selected_groups()
             if sel:
@@ -4817,51 +4821,52 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         def _plain(rec):            # a lazy record pages its points in on .get
             return {k: rec.get(k) for k in ("points", "coord_space", "image_ref_size", "type", "name")
                     if rec.get(k) is not None}
-        # The crowns searched are the TICKED ones, each from the image it is on
-        # and with its own outline. The image list is the HIGHLIGHTED crown's
-        # (self.group: a click on a row or on a crown in a viewer moves it): it
-        # is that crown's images only when the crown is one of the ticked; any
-        # other crown chooses its own images in the worker. The first ticked
-        # crown was searched with the highlighted crown's outline and images:
-        # with A ticked and B highlighted, B's outline was saved as "A".
-        groups = self.selected_groups() or [self.group]
-        listed = self.group in groups
+        # The crowns searched are the ones SELECTED, each from the image it is
+        # on and with its own outline. The image list is that of the crown
+        # clicked last (self.group); any other crown chooses its own images in
+        # the worker.
+        groups = self.selected_groups()
+        if not groups:
+            if self.isVisible():
+                self._say("Find canopy", "Select at least one crown to search for.")
+                return
+            groups = [self.group]
+        self.group = self._crown_of(groups)     # (another was selected while a search ran)
         recs = {}
         for g in groups:
             _k, r_ = existing_record(self.pt, g, self.crown_source(g))
             if r_ is not None:
                 recs[g] = _plain(r_)
-        if not recs or (listed and self.group not in recs):
+        if self.group not in recs:
             self._say("Find canopy", "The source polygon was not found.", warn=True)
             return
-        if listed and self._listed_key != self._scope_key():
+        if self._listed_key != self._scope_key():
             # the list was made for other images (the root was changed since)
             # or for the outline as it was: made again first
             self._start_after_scan = True
             self._refresh_targets()
             return
         targets = []
-        if listed:
-            for i in range(self.target_list.count()):
-                it = self.target_list.item(i)
-                if it.checkState() == QtCore.Qt.Checked and it.data(QtCore.Qt.UserRole):
-                    t = dict(it.data(QtCore.Qt.UserRole))
-                    t["ax"] = ax_for(self.pt, t["fp"], t.get("project"), t.get("external"))
-                    targets.append(t)
-            if not targets:
-                self._say("Find canopy", "No image to search: no raw frame of the folder is near this crown."
-                          if self.quiet else "Tick at least one image to search.")
-                return
+        for i in range(self.target_list.count()):
+            it = self.target_list.item(i)
+            if it.checkState() == QtCore.Qt.Checked and it.data(QtCore.Qt.UserRole):
+                t = dict(it.data(QtCore.Qt.UserRole))
+                t["ax"] = ax_for(self.pt, t["fp"], t.get("project"), t.get("external"))
+                targets.append(t)
+        if not targets:
+            self._say("Find canopy", "No image to search: no raw frame of the folder is near this crown."
+                      if self.quiet else "Tick at least one image to search.")
+            return
         src_ax = ax_for(self.pt, sfp)
         cfg = self.cfg()
         CF.set_dsm_hint(cfg)          # raw frames' height from the DSM: no neighbour frames downloaded
         cfg["bands"] = match_bands(src_ax, CF.file_band_count(sfp))
         jobs = []
-        for g in ([self.group] if listed else []) + [g for g in groups if not (listed and g == self.group)]:
+        for g in [self.group] + [g for g in groups if g != self.group]:
             if g not in recs:
                 continue
             gfp = self.crown_source(g)
-            job = {"group": g, "rec": recs[g], "targets": targets if (listed and g == self.group) else None}
+            job = {"group": g, "rec": recs[g], "targets": targets if g == self.group else None}
             if _norm(gfp) != _norm(sfp):
                 gax = ax_for(self.pt, gfp)
                 job.update(source_fp=gfp, source_ax=gax, bands=match_bands(gax, CF.file_band_count(gfp)))
@@ -4913,34 +4918,18 @@ class CanopyFinderDialog(QtWidgets.QDialog):
             self.redraw_worker.cancel()
 
     # ---------------- the crowns drawn again by Claude ----------------
-    @staticmethod
-    def _connection():
-        """(backend, key) as saved by Modules > Claude connection."""
-        from .crown_annotator_dialog import saved_connection
-        backend, key = saved_connection(QtCore.QSettings(*SETTINGS_ID))
-        return backend or "auto", key
-
     def _show_key(self):
-        backend, key = self._connection()
-        api = backend == "api" or (backend == "auto" and bool(key or os.environ.get("ANTHROPIC_API_KEY")))
-        self.btn_key.setText("Claude: API key…" if api else "Claude: my login…")
+        from .crown_annotator_dialog import connection
+        self.btn_key.setText("Claude: API key…" if connection()[0] == "api" else "Claude: my login…")
         self.btn_key.setToolTip("How Claude is reached. Click to give an API key, sign in or test it.")
 
     def _ask_redraw(self, crowns, n):
         """(client, model) when the user agrees to the price, else None."""
         from . import crown_annotator as ca, crown_redraw as CR
-        model = self.redraw_model.currentData()
-        backend, key = self._connection()
-        if backend == "api" and not key and not os.environ.get("ANTHROPIC_API_KEY"):
-            self.pt.show_claude_connection(self)
-            backend, key = self._connection()
-            if backend == "api" and not key:
-                return None
+        from .crown_annotator_dialog import connect
+        model, client = self.redraw_model.currentData(), connect(self.pt, self)
         self._show_key()
-        try:
-            client = ca.make_backend(backend, key or None)
-        except RuntimeError as e:
-            self._say("Find canopy", f"{e}\n\nThe button beside the tick sets this up.", warn=True)
+        if client is None:
             return None
         d = CR.estimate(n, model, crowns)
         login = isinstance(client, ca.CliClient)
@@ -4990,10 +4979,11 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         if not crowns:
             return False
         pf = getattr(self.pt, "project_folder", None)
-        w = self.redraw_worker = RedrawWorker(self.frames.read, list(crowns.values()), client, model,
-                                              os.path.join(pf, "crown_redraw_cache") if pf else "", self)
+        w = self.redraw_worker = ClaudeWorker(functools.partial(
+            CR.run, self.frames.read, list(crowns.values()), client, model,
+            cache_dir=os.path.join(pf, "crown_redraw_cache") if pf else ""), self)
         w.progress.connect(self._redraw_progress)
-        w.drawn.connect(self._take_redrawn)
+        w.answered.connect(self._take_redrawn)
         w.ended.connect(self._redraw_ended)
         self.btn_find.setEnabled(False); self.btn_stop.setEnabled(True)
         w.start()
@@ -5003,10 +4993,10 @@ class CanopyFinderDialog(QtWidgets.QDialog):
     def _frame_of(r, t):
         return r.extra.get("frame") or CF.frame_for(t["fp"], fetch_missing=False, ax=t.get("ax") or {})
 
-    def _redraw_progress(self, i, n):
+    def _redraw_progress(self, i, n, cost):
         self.progress.setRange(0, max(1, n))
         self.progress.setValue(i)
-        self.progress.setFormat(f"Claude draws the crowns again: {i} / {n}")
+        self.progress.setFormat(f"Claude draws the crowns again: {i} / {n}, ${cost:.2f}")
 
     def _take_redrawn(self):
         """What Claude has answered so far, put into its rows."""
@@ -5019,7 +5009,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
             r, t, _s = self.results[row]
             if t.get("rejected") or r.extra.get("moved"):
                 continue                  # the user has decided meanwhile
-            self._apply_redrawn(r, t, d, w.model)
+            self._apply_redrawn(r, t, d, self._redraw[1])
             self._add_row(row, row=row)
             it = self.table.item(row, 3)
             if it is not None:
@@ -5419,7 +5409,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
                     self._overlay_redo = True
                 else:
                     frames = list(self._overlaid_frames)
-                    self.clear_overlays()
+                    self.clear_overlays(again=True)
                     self.overlay_frames(frames)
                 self.progress.setFormat(msg + "; laying the frame over again…")
             else:
@@ -5439,7 +5429,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         if self._overlay_redo:
             self._overlay_redo = False
             frames = list(self._overlaid_frames)
-            QtCore.QTimer.singleShot(0, lambda: (self.clear_overlays(), self.overlay_frames(frames)))
+            QtCore.QTimer.singleShot(0, lambda: (self.clear_overlays(again=True), self.overlay_frames(frames)))
 
     def use_frame(self, row):
         """"Use this frame" (browser / table): the choice (choose_frame), and
@@ -5756,18 +5746,33 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         self.refresh_marks()
 
     def _drop_overlays_of(self, key):
-        """Remove the overlay items (viewer) tagged with `key` (a frame or a stitch)."""
-        keep = []
+        """Remove the overlay items (viewer) tagged with `key` (a frame or a stitch),
+        and its line in the list over the viewer."""
+        keep, was_on = [], []
         for v, it in self._overlays:
             try:
                 if it.data(0) == key:
                     if it.scene() is not None:
                         it.scene().removeItem(it)
+                    if v not in was_on:
+                        was_on.append(v)
                     continue
             except RuntimeError:
                 continue
             keep.append((v, it))
         self._overlays = keep
+        self._overlay_lines_again(was_on)
+
+    def _overlay_lines_again(self, viewers, forget=False):
+        """The list over these viewers, after overlays were taken off them
+        (`forget`: also which of them were unticked)."""
+        import sip
+        for v in viewers:
+            box = None if sip.isdeleted(v) else getattr(v, "_cf_overlay_box", None)
+            if box is not None and not sip.isdeleted(box):
+                if forget and id(self) in box.laid:
+                    box.off.difference_update(box.laid[id(self)][1])
+                self._overlay_ticks(v)
 
     def _stitch_again(self, group):
         if self.stitch_worker is not None and self.stitch_worker.isRunning():
@@ -6573,7 +6578,7 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         or, `whole`, against every image of the project whatever the scope
         (is the crown found EVERYWHERE: the marks, the "Missing crowns" button)."""
         if groups is None:
-            groups = [self.group_list.item(i).data(QtCore.Qt.UserRole) for i in range(self.group_list.count())]
+            groups = self.crowns.names()
         crowns, seen = [], set()
         for g in groups:
             fp = self._src_fps.get(g) or self.crown_source(g)
@@ -6730,18 +6735,12 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         """The dot and the tooltip of every row of the Polygons list."""
         lw = self.group_list
         on = self._marks_on()
-        lw.blockSignals(True)                   # (an icon is a change of the item: not a tick)
-        try:
-            for i in range(lw.count()):
-                it = lw.item(i)
-                g = it.data(QtCore.Qt.UserRole)
-                m = self.marks.get(g) if on else None
-                it.setIcon(mark_icon(m["state"]) if m else QtGui.QIcon())
-                own = it.data(QtCore.Qt.UserRole + 1) or ""
-                tip = self.mark_text(g) if m else ""
-                it.setToolTip("\n".join(x for x in (own, tip) if x))
-        finally:
-            lw.blockSignals(False)
+        for i in range(lw.count()):
+            it = lw.item(i)
+            g = it.data(QtCore.Qt.UserRole)
+            m = self.marks.get(g) if on else None
+            it.setIcon(mark_icon(m["state"]) if m else QtGui.QIcon())
+            it.setToolTip("\n".join(x for x in (self._row_tips.get(g), self.mark_text(g) if m else "") if x))
 
     def _mark_viewers(self, viewers=None):
         """The outline colour of the marked crowns in the viewers on screen
@@ -6766,21 +6765,14 @@ class CanopyFinderDialog(QtWidgets.QDialog):
         if on:
             self.refresh_marks(0)
 
-    def tick_only(self, groups):
-        """Tick exactly these crowns in the Polygons list (the next Find searches
+    def select_only(self, groups):
+        """Select exactly these crowns in the list (the next Find searches
         them). Returns how many of them the list holds."""
-        want = set(groups)
-        lw = self.group_list
-        n = sum(1 for i in range(lw.count()) if lw.item(i).data(QtCore.Qt.UserRole) in want)
-        if not n:
-            return 0
-        lw.blockSignals(True)
-        for i in range(lw.count()):
-            it = lw.item(i)
-            it.setCheckState(QtCore.Qt.Checked if it.data(QtCore.Qt.UserRole) in want else QtCore.Qt.Unchecked)
-        lw.blockSignals(False)
-        self._groups_changed()
-        return n
+        want = set(groups).intersection(self.crowns.names())
+        if want:
+            self._ask_for(want)
+            self.crowns.select(want)
+        return len(want)
 
     def _table_menu(self, pos):
         row = self.table.rowAt(pos.y())

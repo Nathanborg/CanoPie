@@ -194,6 +194,11 @@ class GeoRef:
         return self.kind != "pixel"
 
     @property
+    def crs(self):
+        """Its coordinate system, for pyproj: the EPSG code, else the WKT; None when the file does not say."""
+        return int(self.epsg) if self.epsg else (self.crs_wkt or None)
+
+    @property
     def basis(self):
         return (self.ref_w or self.raw_w), (self.ref_h or self.raw_h)
 
@@ -282,8 +287,8 @@ def georef_known(path):
 
 
 def georef(path):
-    """GeoRef of a GeoTIFF, or None (not a TIFF / no ModelTiepoint+PixelScale /
-    not read: see georef_known)."""
+    """GeoRef of a GeoTIFF, or None (not a TIFF / no georeference / not read:
+    see georef_known)."""
     return georef_known(path)[0]
 
 
@@ -333,15 +338,18 @@ def compose_ax(g, ax):
                   kind=g.kind, note=g.note, ref_w=g.raw_w, ref_h=g.raw_h, frame="export", base=g)
 
 
-def frame_for(path, fetch_missing=True, ax=None):
+def frame_for(path, fetch_missing=True, ax=None, measure=True):
     """The frame of an image: its GeoTIFF georeference, else an EXIF camera-model
     estimate, else its plain pixel frame -- composed with its .ax when `ax` is
-    given (None = the raw file frame). None only for an unreadable image."""
-    g = _base_frame(path, fetch_missing)
+    given (None = the raw file frame). None only for an unreadable image.
+    `measure` off: the ground size of a raw frame with no height above ground is
+    not measured on the frames around it (up to seven files read), only taken
+    from an earlier measurement."""
+    g = _base_frame(path, fetch_missing, measure)
     return compose_ax(g, ax) if (g is not None and ax is not None) else g
 
 
-def _base_frame(path, fetch_missing=True):
+def _base_frame(path, fetch_missing=True, measure=True):
     g = georef(path)
     if g is not None:
         return g
@@ -391,7 +399,10 @@ def _base_frame(path, fetch_missing=True):
             logging.debug("[canopy_finder] no height from the DSM for %s: %s", os.path.basename(str(path)), e)
     if tr is None and meta and meta.get("lat") is not None:
         # GPS but no height above ground / sensor: measure the collection itself
-        calib = calibrate_frame(path) or _borrowed_calibration(path)
+        if measure:
+            calib = calibrate_frame(path) or _borrowed_calibration(path)
+        else:
+            calib = M.get_calibration("frame|" + os.path.normcase(os.path.abspath(path)))
         if calib and calib.get("gsd_m"):
             tr, info = M.exif_transform(meta, w, h, calib=calib)
             if calib.get("borrowed_from"):
@@ -631,15 +642,15 @@ def _calibrate_frame(path, cancel=None, span=3):
 
 
 @functools.lru_cache(maxsize=64)
-def _transformer(src_epsg, dst_epsg):
+def _transformer(src, dst):
+    """From one coordinate system to another, each an EPSG code or a WKT (GeoRef.crs)."""
     from pyproj import Transformer
-    return Transformer.from_crs(int(src_epsg), int(dst_epsg), always_xy=True)
+    return Transformer.from_crs(src, dst, always_xy=True)
 
 
 def _same_crs(a, b):
-    if a.epsg and b.epsg:
-        return int(a.epsg) == int(b.epsg)
-    return True       # unknown on one side: assume the same (logged by the caller)
+    # unknown on one side: assume the same (logged by the caller)
+    return a.crs is None or b.crs is None or a.crs == b.crs
 
 
 def map_px(src, dst, pts):
@@ -651,7 +662,7 @@ def map_px(src, dst, pts):
     if not src.located:
         return dst.world_to_px(w)
     if not _same_crs(src, dst):
-        x, y = _transformer(src.epsg, dst.epsg).transform(w[:, 0], w[:, 1])
+        x, y = _transformer(src.crs, dst.crs).transform(w[:, 0], w[:, 1])
         w = np.column_stack((np.asarray(x, np.float64), np.asarray(y, np.float64)))
     return dst.world_to_px(w)
 
@@ -661,8 +672,8 @@ def crown_latlon(g, pt):
     if not g.located:
         return None
     w = g.px_to_world([pt])[0]
-    if g.epsg and int(g.epsg) != 4326:
-        lon, lat = _transformer(int(g.epsg), 4326).transform(float(w[0]), float(w[1]))
+    if g.crs not in (None, 4326):
+        lon, lat = _transformer(g.crs, 4326).transform(float(w[0]), float(w[1]))
     elif g.epsg or _is_geographic(g):
         lon, lat = float(w[0]), float(w[1])
     else:
@@ -2102,8 +2113,8 @@ def _shift_px(tg, geo_pts, dE, dN):
     ll_t = crown_latlon(tg, c)
     lat2 = ll_t[0] + dN / 110574.0
     lon2 = ll_t[1] + dE / (111320.0 * math.cos(math.radians(ll_t[0])))
-    if tg.epsg and int(tg.epsg) != 4326:
-        x, y = _transformer(4326, int(tg.epsg)).transform(lon2, lat2)
+    if tg.crs not in (None, 4326):
+        x, y = _transformer(4326, tg.crs).transform(lon2, lat2)
     else:
         x, y = lon2, lat2
     q = np.asarray(tg.world_to_px([(float(x), float(y))]), np.float64)[0]
@@ -2277,13 +2288,15 @@ def _find_once(src, target_fp, target_ax=None, cfg=None, cancel=None):
             res.status, res.message = "no_georef", "cannot read this image"
             return res
         kind = pair_kind(src.geo, tg)
+        if kind is None and cfg.get("prior_affine") is not None:
+            kind = "pixel"               # one of them has no place in the world, but where to look is given
         res.extra["pair"] = kind
         if kind is None:
             res.status = "no_georef"
             res.message = ("the source is located but this image is not" if src.geo.located
                            else "this image is located but the source is not")
             return res
-        if (src.geo.epsg is None) != (tg.epsg is None) and kind != "pixel":
+        if (src.geo.crs is None) != (tg.crs is None) and kind != "pixel":
             logging.warning("[canopy_finder] CRS unknown on one side (%s / %s): assumed equal",
                             src.geo.epsg, tg.epsg)
         r0, c0, r1, c1 = src.bbox

@@ -333,87 +333,59 @@ def test_a_crown_moved_on_its_mosaic_is_looked_for_again(raw_setup, qapp, monkey
 
 
 # ════════════════════════════════════════════════════════════════════════
-# The raw frames' flight as a date of the Claude annotator
+# The raw frames' flight as a date of Annotate crowns with Claude
 # ════════════════════════════════════════════════════════════════════════
-def test_the_annotator_engine_takes_a_raw_frame_date_between_mosaic_dates(tmp_path, monkeypatch):
-    """A raw job (no file: its picture from raw_provider, its date given) is
-    annotated in its place in the series: the mosaic before it is its previous
-    image and the first one its reference; the mosaic after it sees it as
-    the previous image."""
+def test_annotate_crowns_takes_the_flight_as_a_date_and_writes_it_on_the_mosaic(raw_setup, own_settings, qapp, monkeypatch):
+    """Its picture is the crown put together from the raw frames it was found in, its values are
+    <property>@<date> on the crown's polygon on the orthomosaic. A crown not prepared yet is left out."""
     import cv2
-    from .. import crown_annotator as ca
-    rng = np.random.default_rng(1)
-    paths = []
-    for name in ("mosaic_2024_11_12.png", "mosaic_2026_06_01.png"):
-        p = str(tmp_path / name)
-        cv2.imwrite(p, rng.integers(0, 255, (200, 200, 3), dtype=np.uint8))
-        paths.append(p)
-    sq = [[50.0, 50.0], [150.0, 50.0], [150.0, 150.0], [50.0, 150.0]]
-    calls = []
-
-    def fake(client, jpg, ctx, model, cache_dir, rubric=None, history=None, current_date=""):
-        if rubric is not None and rubric.focused:      # 'crown present', asked alone
-            return {"crown present": "yes"}, False
-        calls.append((current_date, [lab for lab, _j in ctx], jpg))
-        return {"leaf_cover": 50.0}, False
-    monkeypatch.setattr(ca, "annotate_crown", fake)
-    raw_rgb = np.full((300, 300, 3), 120, np.uint8)
-    raw_rgb[100:200, 100:200] = 200
-    jobs = [{"group": "t1", "filepath": paths[0], "points": sq, "ref_size": {}, "order": 0, "annotate": True},
-            {"group": "t1", "filepath": paths[0], "points": [], "ref_size": {}, "order": 1, "annotate": True,
-             "date": "2026-02-10", "raw": {"source_fp": paths[0]}},
-            {"group": "t1", "filepath": paths[1], "points": sq, "ref_size": {}, "order": 2, "annotate": True}]
-    provided = []
-
-    def provider(j):
-        provided.append(j["group"])
-        return raw_rgb, np.array([[100, 100], [200, 100], [200, 200], [100, 200]], np.float64)
-    done, bad = ca.annotate_jobs(jobs, None, ca.Rubric(), match_colours=False, raw_provider=provider)
-    assert (done, bad) == (3, 0) and provided == ["t1"]
-    assert [c[0] for c in calls] == ["2024-11-12", "2026-02-10", "2026-06-01"]
-    assert any("2024-11-12" in lab for lab in calls[1][1])                   # the mosaic before: context
-    assert any("PREVIOUS" in lab and "2026-02-10" in lab for lab in calls[2][1])
-    # no provider: the raw job fails alone, the mosaics are still annotated
-    calls.clear()
-    done, bad = ca.annotate_jobs(jobs, None, ca.Rubric(), match_colours=False)
-    assert (done, bad) == (2, 1)
-
-
-def test_the_claude_annotator_adds_the_flight_and_writes_its_answers_on_the_mosaic(raw_setup, qapp, monkeypatch):
+    from PyQt5 import QtCore, QtWidgets
     from .. import crown_annotator as ca
     from .. import crown_annotator_dialog as CAD
-    pt, ortho, key, ext, annot, rf = raw_setup
+    from .. import crown_outliner as co
+    from .test_crown_annotator import Claude, _values
+    pt, _ortho, key, _ext, annot, rf = raw_setup
     annot.open_polygon("crown", key, navigate=False)                    # its placements
     _settled(qapp, rf)
     _pump(qapp, 60, lambda: not rf.engine.busy())
-    dlg = CAD.CrownAnnotateDialog(pt)
-    assert not dlg.raw_check.isEnabled()                                 # the frame has no EXIF date
-    rf.set_settings(dict(rf.settings, flight_date="2026-02-10"))
-    dlg._fill_roots()
-    assert dlg.raw_check.isEnabled() and "2026-02-10" in dlg.raw_check.text()
-    dlg.raw_check.setChecked(True)
-    keys = [dlg.image_list.item(i).data(0x0100) for i in range(dlg.image_list.count())]
-    assert CAD.RAW_KEY in keys
-    used = [f for f in dlg._fields(validate=False) if f.get("use")]
-    jobs, _odd = dlg._build_jobs(used)
-    raw = [j for j in jobs if j.get("raw")]
-    assert len(raw) == 1 and raw[0]["group"] == "crown" and raw[0]["date"] == "2026-02-10"
-    assert "crown2" not in {j["group"] for j in raw}                     # not prepared: left out, logged
-    assert "not prepared" in dlg.log.toPlainText()
-    # the picture: the crown stitched from its frames, at the crop's size
-    rgb, pts = RF.stitch_for_annotator(pt, rf.settings, "crown", key, raw[0]["raw"]["frames"])
-    assert rgb.ndim == 3 and max(rgb.shape[:2]) <= 2 * 1024
-    inside = np.zeros(rgb.shape[:2], np.uint8)
-    import cv2
-    cv2.fillPoly(inside, [np.round(pts).astype(np.int32)], 1)
-    assert (rgb[inside > 0].max(axis=1) > 0).mean() > 0.95               # the crown is covered
-    # its answers: <field>@<date> on the mosaic polygon
-    dlg.pairs, dlg.conf_pid, dlg._touched, dlg._applied = [(f, None) for f in used], None, set(), 0
-    res = {f["name"]: (True if f["kind"] == ca.KIND_BOOL else 42.0 if f["kind"] == ca.KIND_NUMBER
-                       else (f.get("choices") or ["x"])[0]) for f in used}
-    dlg._apply(raw[0], res, False)
-    props = pt.all_polygons["crown"][key].get("properties") or {}
-    assert all("%s@2026-02-10" % f["name"] in props for f in used)
-    jobs2, _ = dlg._build_jobs(used)                                     # filled: skipped next time
-    assert not next(j for j in jobs2 if j.get("raw"))["annotate"]
-    dlg.close()
+    s = QtCore.QSettings(*own_settings)
+    s.setValue(CAD.BACKEND_SETTING, "api"); s.setValue(CAD.KEY_SETTING, "not-a-key"); s.sync()
+    claude, pictures, said = Claude(lambda d: {"status": "alive", "leaf_cover": 90 if d == "2026-02-10" else 60}), [], []
+
+    def ask(client, text, images, opt, stopper):
+        pictures.append((text, dict(images)))
+        return claude(client, text, images, opt, stopper)
+    monkeypatch.setattr(co, "_ask_api", ask)
+    monkeypatch.setattr(ca, "make_backend", lambda *_a: object())
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a, **_k: (said.append(a[2]), QtWidgets.QMessageBox.Yes)[1])
+
+    def opened():
+        """The window, reading the project again, and its row of the flight."""
+        dlg = pt.show_crown_annotator()
+        dlg.crowns.select(["crown", "crown2"])
+        return dlg, next(it for it in (dlg.image_list.item(i) for i in range(dlg.image_list.count()))
+                         if it.data(QtCore.Qt.UserRole) == CAD.RAW_KEY)
+    dlg, row = opened()
+    try:
+        assert not row.flags() & QtCore.Qt.ItemIsEnabled                # the frame has no EXIF date
+        dlg.close()
+        rf.set_settings(dict(rf.settings, flight_date="2026-02-10"))
+        dlg, row = opened()
+        assert row.flags() & QtCore.Qt.ItemIsEnabled and "2026-02-10" in row.text() and not row.checkState()
+        dlg._show_price()
+        assert "<b>2 crown-dates" in dlg.price.text()
+        row.setCheckState(QtCore.Qt.Checked); dlg._show_price()
+        assert "<b>3 crown-dates" in dlg.price.text()
+        dlg.start()
+        assert _pump(qapp, 60, lambda: dlg.worker is None)
+        assert "3 crown-dates of 2 crowns" in said[0] and sorted(claude.dates()) == ["2026-02-10"] + ["date unknown"] * 2
+        assert _values(pt, "crown", "leaf cover") == [60.0] and _values(pt, "crown", "leaf cover@2026-02-10") == [90.0]
+        assert _values(pt, "crown", "status@2026-02-10") == ["alive"] and _values(pt, "crown2", "status@2026-02-10") == [""]
+        # the picture Claude was shown of that day: filled up to its edges
+        text, images = next((t, i) for t, i in pictures if "2026-02-10" in t)
+        im = cv2.imdecode(np.frombuffer(images[text.split(", 2026-02-10")[0].split(": ")[-1]], np.uint8), cv2.IMREAD_COLOR)
+        assert im.shape[0] == im.shape[1] and (im.max(axis=2) > 12).mean() > 0.95
+        dlg._show_price()
+        assert dlg.price.text() == "Every value is there already."
+    finally:
+        dlg.close()

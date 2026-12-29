@@ -34,6 +34,7 @@ are tested here because either one failing corrupts scientific output
 """
 import json
 import os
+import time
 
 import numpy as np
 import pytest
@@ -220,10 +221,97 @@ def test_display_points_survive_materialisation(tmp_path):
         "have to re-decimate on every paint")
 
 
+def test_the_coarse_copy_holds_until_the_outline_is_another(tmp_path):
+    """A crown zoomed on has been read whole; the next refresh draws its coarse outline again, without making it anew. One
+    whose points were changed since is drawn from those."""
+    poly_dir, _ = _write_polygon(tmp_path, "crown_1", _ring())
+    src = os.path.join(poly_dir, f"crown_1_{os.path.splitext(os.path.basename(IMG))[0]}_polygons.json")
+    rec = L.LazyPolygonRecord({'name': 'crown_1', 'display_points': [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]}, src)
+    assert rec.display_holds and not rec.is_materialised
+    whole = rec['points']
+    assert rec.is_materialised and rec.display_holds
+    rec['properties'] = {'species': 'oleifera'}
+    assert rec.display_holds
+    rec.update({'points': [list(p) for p in whole]})
+    assert not rec.display_holds
+    # a file that cannot be read now: the coarse outline is all there is to draw
+    lost = L.LazyPolygonRecord({'name': 'x', 'display_points': [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]}, str(tmp_path / "nope"))
+    assert lost.get('points') is None and lost.unread and lost.display_holds
+
+
+def test_a_file_that_says_the_same_is_left_alone(tmp_path):
+    path = str(tmp_path / "c_a_polygons.json")
+    data = {'name': 'c', 'points': [(1.5, 2.0), (3.0, 4.25), (0.1, 9.0)], 'properties': {'species': 'Tachigali versicolor'}}
+    assert L.dump_sidecar(path, data, if_changed=True) is True
+    os.utime(path, (1e9, 1e9))
+    assert L.dump_sidecar(path, data, if_changed=True) is False and os.path.getmtime(path) == 1e9
+    data['points'][1] = (3.0, 4.250000001)
+    assert L.dump_sidecar(path, data, if_changed=True) is True and os.path.getmtime(path) > 1e9
+    assert json.load(open(path, encoding="utf-8"))['points'][1] == [3.0, 4.250000001]
+    os.utime(path, (1e9, 1e9))
+    assert L.dump_sidecar(path, data) is True and os.path.getmtime(path) > 1e9       # (not asked: written as before)
+
+
+def test_an_overview_written_late_does_not_replace_a_newer_one(tmp_path):
+    folder = str(tmp_path)
+    rec = lambda x: [("c", IMG, {'name': 'c', 'points': [[x, 0.0], [9.0, 0.0], [9.0, 9.0]], 'type': 'polygon'})]
+    names = lambda: L.read_overview(folder)[1][0]['p'][0][0]
+    taken = L.folder_time(folder)
+    time.sleep(0.05)
+    L.write_overview(folder, rec(2.0))                       # (a save of the project meanwhile)
+    L.write_overview(folder, rec(1.0), taken=taken)
+    assert names() == 2.0 and not os.path.exists(L.overview_path(folder) + ".tmp")
+    time.sleep(0.05)
+    L.write_overview(folder, rec(3.0), taken=L.folder_time(folder))
+    assert names() == 3.0
+
+
 def test_unreadable_source_does_not_loop_or_raise(tmp_path):
     rec = L.LazyPolygonRecord({'name': 'x'}, str(tmp_path / "nope.json"))
     assert rec.get('points') is None
     assert rec.is_materialised, "a failed load left the record retrying forever"
+
+
+@pytest.mark.parametrize("save", ["flush", "incremental", "all", "root", "one"])
+def test_a_polygon_whose_file_could_not_be_read_is_not_saved_over_it(qapp, fixtures_ready, tmp_path, monkeypatch, save):
+    """A file held by a sync program for a moment: the record had no outline then, and any save wrote it like that. The
+    change is kept, and saved when the file can be read again."""
+    from .project_builder import build_project_tab
+    pt = build_project_tab(str(tmp_path))
+    fp, root = pt.multispectral_image_data_groups[pt.multispectral_root_names[0]][0], pt.multispectral_root_names[0]
+    pt.image_data_groups = pt.multispectral_image_data_groups
+    payload = {"name": "c", "type": "polygon", "coord_space": "image", "image_ref_size": {"w": 60, "h": 60}, "root": "1",
+               "points": [[5.0, 5.0], [25.0, 5.0], [25.0, 30.0]], "properties": {"species": "Dipteryx"}}
+    path = os.path.join(pt.polygons_folder(), "c_%s_polygons.json" % os.path.splitext(os.path.basename(fp))[0])
+    L.dump_sidecar(path, payload)
+    rec = L.LazyPolygonRecord({"name": "c", "display_points": [[5, 5], [25, 5], [25, 30]]}, path)
+    pt.all_polygons = {"c": {fp: rec}}
+    pt._poly_norm_index_invalid = True
+    before, read = open(path, encoding="utf-8").read(), L.read_sidecar
+    writers = {"flush": pt._flush_dirty_polygons, "incremental": lambda: pt.save_incremental(update_project_json=False),
+               "all": pt.save_polygons_to_json, "root": lambda: pt.save_polygons_to_json(root),
+               "one": lambda: pt._save_specific_polygon_file("c", fp)}
+    monkeypatch.setattr(L, "read_sidecar", lambda _path: None)
+    rec["properties"] = {**(rec.get("properties") or {}), "status": "dead"}         # as "Edit properties" does
+    assert rec.unread and rec.get("points") is None
+    pt._mark_polygon_dirty("c", fp)
+    pt._dirty_polygon_roots = {root}
+    writers[save]()
+    assert open(path, encoding="utf-8").read() == before
+    monkeypatch.setattr(L, "read_sidecar", read)
+    pt.save_incremental(update_project_json=False)
+    after = json.load(open(path, encoding="utf-8"))
+    assert after["points"] == payload["points"] and after["properties"] == {"species": "Dipteryx", "status": "dead"}
+    assert not rec.unread
+
+
+def test_a_polygon_without_an_outline_never_replaces_a_file(tmp_path):
+    path = str(tmp_path / "c_polygons.json")
+    L.dump_sidecar(path, {"name": "c", "points": [[1, 1], [2, 1], [2, 2]]})
+    for empty in ({"name": "c", "points": []}, {"name": "c"}):
+        with pytest.raises(OSError, match="without an outline"):
+            L.dump_sidecar(path, empty)
+    assert len(json.load(open(path, encoding="utf-8"))["points"]) == 3
 
 
 # ---------------------------------------------------------------------------

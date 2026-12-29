@@ -24,21 +24,8 @@ pytestmark = [pytest.mark.polygons]
 
 
 @pytest.fixture(autouse=True)
-def _private_dialog_settings(monkeypatch):
-    """Folded sections are remembered in the user's settings; tests neither
-    read nor change them. The store is cleared by its own name, not as
-    D.SETTINGS_ID: a test that calls monkeypatch.undo() has put the user's
-    settings back there, and the clean-up then erased them, API key included
-    (2026-12-25)."""
-    from PyQt5 import QtCore
-    from .. import canopy_finder_dialog as D
-    store = ("CanoPie_tests", "canopy_finder")
-    monkeypatch.setattr(D, "SETTINGS_ID", store)
-    from .. import crown_annotator_dialog as CAD
-    monkeypatch.setattr(CAD, "SETTINGS_ID", store)
-    QtCore.QSettings(*store).clear()
-    yield
-    QtCore.QSettings(*store).clear()
+def _private_dialog_settings(own_settings):
+    """Every test of this file has its own settings (conftest.own_settings)."""
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -49,6 +36,16 @@ def _private_exif_cache(tmp_path_factory):
     M.set_shared_cache_dir(str(tmp_path_factory.mktemp("exif_cache")))
     yield
     M.set_shared_cache_dir(old)
+
+
+def test_the_tests_cannot_reach_the_users_settings():
+    """conftest._RunSettings stands for QSettings, also where a module took the class by name."""
+    import sys
+    from PyQt5 import QtCore
+    from ..random_shapes_dialog import QSettings as by_name
+    for cls in (QtCore.QSettings, by_name, sys.modules["canopie.project_tab"].QSettings):
+        path = cls("CanoPie", "CanoPie").fileName()
+        assert path.endswith("CanoPie - CanoPie.ini") and "canopie_qc_settings_" in path
 
 
 def test_no_test_clears_settings_it_did_not_name():
@@ -1072,9 +1069,7 @@ def test_several_crowns_in_one_run(geo_project, qapp, scene):
     _wait_scan(qapp, dlg)
     names = [dlg.group_list.item(i).data(0x0100) for i in range(dlg.group_list.count())]
     assert set(names) >= {"crown", "crown2"} and names[0] == "crown", names
-    for i in range(dlg.group_list.count()):
-        if dlg.group_list.item(i).data(0x0100) == "crown2":
-            dlg.group_list.item(i).setCheckState(2)
+    dlg.crowns.item("crown2").setSelected(True)             # (as a Ctrl+click does)
     assert set(dlg.selected_groups()) == {"crown", "crown2"}
     _run(qapp, dlg)
     by = {}
@@ -2925,8 +2920,9 @@ def test_saving_from_the_browser_opens_no_window_and_keeps_its_size(geo_project,
 def test_a_crown_picked_in_the_list_is_shown_in_the_grid(geo_project, qapp, scene):
     """The finder's polygon list did nothing in the grid: to see which crown a
     row was, the user had to find it by hand. A crown picked there -- a click,
-    or the arrow keys -- is shown at once, as in the Annotator's list: every
-    viewer holding it is zoomed onto it and has it, and only it, selected."""
+    or the arrow keys -- is shown at once, as in the Polygon Manager's list:
+    every viewer holding it goes to it at the zoom it has, with it, and only
+    it, selected; a double-click zooms onto it."""
     from PyQt5 import QtCore, QtTest
     from ..canopy_finder_dialog import existing_record, live_viewer_for
     pt, imgs = geo_project
@@ -2955,34 +2951,44 @@ def test_a_crown_picked_in_the_list_is_shown_in_the_grid(geo_project, qapp, scen
             it.setSelected(False)
         _pump(qapp, 0.2)
         assert not _on_crown(v, recs["crown"]) and not _on_crown(v, recs["crown2"])
+        v.scale(3.0, 3.0)
+        v.centerOn(0, 0)
 
     def selected():
         return sorted(it.name for it in v.get_all_polygons() if it.isSelected())
+
+    def there(g):
+        return selected() == [g] and _on_crown(v, recs[g])
     # opening the window moved nothing
     _pump(qapp, 0.4)
     away()
-    # a click
-    it = dlg.group_list.item(rows["crown2"])
-    dlg.group_list.scrollToItem(it)
-    QtTest.QTest.mouseClick(dlg.group_list.viewport(), QtCore.Qt.LeftButton,
-                            pos=dlg.group_list.visualItemRect(it).center())
-    assert _pump(qapp, 4.0, lambda: _on_crown(v, recs["crown2"]) and selected() == ["crown2"]), selected()
-    # the arrow keys / the current row
-    away()
-    dlg.group_list.setCurrentRow(rows["crown"])
-    assert _pump(qapp, 4.0, lambda: _on_crown(v, recs["crown"]) and selected() == ["crown"]), selected()
+    zoom = v.transform().m11()
+
+    def mouse(action, g):
+        it = dlg.group_list.item(rows[g])
+        dlg.group_list.scrollToItem(it)
+        action(dlg.group_list.viewport(), QtCore.Qt.LeftButton, pos=dlg.group_list.visualItemRect(it).center())
+    # a click: there, at the zoom the viewer has; the crown clicked is the one to search
+    mouse(QtTest.QTest.mouseClick, "crown2")
+    assert _pump(qapp, 4.0, lambda: there("crown2")), selected()
+    assert v.transform().m11() == pytest.approx(zoom) and dlg.selected_groups() == ["crown2"]
+    # the arrow keys
+    v.centerOn(0, 0)
+    QtTest.QTest.keyClick(dlg.group_list, QtCore.Qt.Key_Up)
+    assert _pump(qapp, 4.0, lambda: there("crown")), selected()
+    assert v.transform().m11() == pytest.approx(zoom) and dlg.selected_groups() == ["crown"]
     # the same row clicked again: shown again
     away()
-    it = dlg.group_list.item(rows["crown"])
-    QtTest.QTest.mouseClick(dlg.group_list.viewport(), QtCore.Qt.LeftButton,
-                            pos=dlg.group_list.visualItemRect(it).center())
-    assert _pump(qapp, 4.0, lambda: _on_crown(v, recs["crown"]) and selected() == ["crown"]), selected()
-    # ticking stays what it was: the crown is still one of those to search
-    assert "crown" in dlg.selected_groups()
+    mouse(QtTest.QTest.mouseClick, "crown")
+    assert _pump(qapp, 4.0, lambda: there("crown")), selected()
+    # a double-click: zoomed onto it
+    mouse(QtTest.QTest.mouseClick, "crown2")
+    mouse(QtTest.QTest.mouseDClick, "crown2")
+    assert _pump(qapp, 4.0, lambda: there("crown2") and v.transform().m11() > 1.2 * zoom), v.transform().m11()
     # the window closed: its list no longer moves the grid
     away()
     dlg.close()
-    dlg._crown_picked(dlg.group_list.item(rows["crown2"]))
+    dlg._crown_picked("crown2")
     _pump(qapp, 0.6)
     assert not _on_crown(v, recs["crown2"]) and selected() == []
 
@@ -3073,7 +3079,11 @@ def test_a_polygon_clicked_in_a_viewer_is_found_in_the_finders_list(geo_project,
     assert dlg.group == "crown2", "the crown clicked drives the image list, as a click on its row does"
     assert dlg.group_list.viewport().rect().intersects(dlg.group_list.visualItemRect(cur))
     assert view() == before, "the viewers were moved: the user is already looking at the crown"
-    assert "crown" in dlg.selected_groups(), "the ticks are the user's"
+    assert dlg.selected_groups() == ["crown2"], "as in the Polygon Manager: the row clicked, and no other"
+    # with Ctrl it joins the others
+    assert dlg.highlight_group("crown", additive=True) is not None
+    assert dlg.selected_groups() == ["crown", "crown2"] and dlg.group == "crown"
+    dlg.highlight_group("crown2")
     # a crown that is not in the list (not on the source image): nothing changes
     assert dlg.highlight_group("other") is None
     assert dlg.group == "crown2"
@@ -3088,10 +3098,10 @@ def test_a_polygon_clicked_in_a_viewer_is_found_in_the_finders_list(geo_project,
         assert dlg.group == "crown2"
     finally:
         dlg.worker = worker
-    # hidden by the filter: left hidden
-    dlg.group_filter.setText("crown2")
+    # hidden by the search: left hidden
+    dlg.crowns.search.setText("crown2")
     assert dlg.highlight_group("crown") is None
-    dlg.group_filter.setText("")
+    dlg.crowns.search.setText("")
     # the window closed: a click in a viewer no longer reaches it
     dlg.highlight_group("crown2")
     dlg.close()
@@ -3134,13 +3144,15 @@ def test_a_browser_tile_is_edited_with_the_viewers_tools(geo_project, qapp, monk
     assert abs(a0 - g0) / a0 < 0.02
     assert box._b_minus.isEnabled() and box._b_plus.isEnabled() and box._b_draw.isEnabled()
 
-    # - : the viewer's own geometry and step
-    want = pt.shrink_or_swell_shapely_polygon([(float(x), float(y)) for x, y in e["pts"]],
-                                              factor=pt.polygon_resize_step, swell=False)
+    # - : one step smaller, the shape kept, as the key does on a polygon in a viewer
+    p0 = np.asarray(e["pts"], float).copy()
     box._b_minus.click()
-    a1 = _area(e["pts"])
+    p1 = np.asarray(e["pts"], float)
+    a1 = _area(p1)
     assert a1 < 0.95 * a0
-    assert abs(a1 - _area(want)) < 1e-6 * a0
+    assert p1.shape == p0.shape
+    mid = (p0.min(axis=0) + p0.max(axis=0)) / 2
+    assert np.allclose(p1, mid + (p0 - mid) / (1 + pt.polygon_resize_step), atol=1e-6)
     assert abs(grid_area() - a1) / a1 < 0.02, "the dashed outline in the grid did not follow"
     assert np.allclose(dlg.results[row][0].raw_pts, e["pts"])
     # + key on the tile
@@ -3154,8 +3166,8 @@ def test_a_browser_tile_is_edited_with_the_viewers_tools(geo_project, qapp, monk
     assert abs(_area(e["pts"]) - a0) < 1e-6 * a0 and abs(grid_area() - a0) / a0 < 0.02
     assert not tile.can_undo() and tile.undo() is False
 
-    # an outline of hundreds of vertices (shrunk or grown a few times: the
-    # buffer's round corners) gets a handle every few of them, as in a viewer
+    # an outline of hundreds of vertices (Smart Canopy's, a shapefile's) gets
+    # a handle every few of them, as in a viewer
     ang = np.linspace(0, 2 * math.pi, 301)[:-1]
     ctr = np.asarray(e["pts"]).mean(axis=0)
     assert tile.set_points(np.column_stack((ctr[0] + 20 * np.cos(ang), ctr[1] + 20 * np.sin(ang))))
@@ -3245,30 +3257,43 @@ def test_a_browser_tile_is_edited_with_the_viewers_tools(geo_project, qapp, monk
 
 
 # ─────────────────── what a review of the Find canopy module found ───────────────────
-def test_a_ticked_crown_is_searched_with_its_own_outline(geo_project, qapp, scene):
-    """Crown A ticked, crown B highlighted (a click on B in a viewer or on its
-    row moves the highlight, and with it the image list): A is searched, with
-    A's outline. The first ticked crown was given the HIGHLIGHTED crown's
-    outline and images -- B's outline was saved on every image as "A"."""
+def test_the_crown_selected_is_searched_with_its_own_outline(geo_project, qapp, scene, monkeypatch):
+    """The crown searched is the one selected, whatever the image list was
+    last made for: a crown clicked in a viewer while a search runs leaves that
+    search's list alone, and the next Find is of that crown, with its outline.
+    (With a tick per crown, crown A ticked was once saved with the outline of
+    crown B, highlighted.) With no row selected nothing is searched."""
     from ..canopy_finder_dialog import existing_record
     pt, imgs = geo_project
     _second_crown(pt, imgs, scene, qapp)
-    dlg = pt.open_canopy_finder("crown", imgs[0])
+    dlg = pt.open_canopy_finder("crown2", imgs[0])
     dlg.cb_browser.setChecked(False)
     _wait_scan(qapp, dlg)
-    assert dlg.selected_groups() == ["crown"]
-    assert dlg.highlight_group("crown2") is not None
-    _wait_scan(qapp, dlg)
+    assert dlg.selected_groups() == ["crown2"]
+
+    class Busy:
+        def isRunning(self):
+            return True
+    worker, dlg.worker = dlg.worker, Busy()
+    assert dlg.highlight_group("crown") is not None
+    dlg.worker = worker
     assert dlg.group == "crown2" and dlg.selected_groups() == ["crown"]
-    _run(qapp, dlg)
-    assert {t["group"] for _r, t, _s in dlg.results} == {"crown"}
+    dlg.start()                             # (its images are looked for first)
+    assert _pump(qapp, 60, lambda: dlg.worker is not None and not dlg.worker.isRunning() and bool(dlg.results))
+    _pump(qapp, 0.6)
+    assert dlg.group == "crown" and {t["group"] for _r, t, _s in dlg.results} == {"crown"}
     assert [r.status for r, _t, _s in dlg.results] == ["found", "found"]
     for fp in imgs[1:]:
         _k, rec = existing_record(pt, "crown", fp)
         assert rec is not None and np.abs(np.asarray(rec["points"]) - scene.truth()).max() < 1.0, \
-            "the ticked crown was saved with another crown's outline"
-        assert existing_record(pt, "crown2", fp)[1] is None, "a crown not ticked was searched"
-    assert dlg.group == "crown2", "the highlight is the user's: a search does not move it"
+            "the crown selected was saved with another crown's outline"
+        assert existing_record(pt, "crown2", fp)[1] is None, "a crown not selected was searched"
+    said, found = [], list(dlg.results)
+    monkeypatch.setattr(dlg, "_say", lambda title, text, warn=False: said.append(text))
+    dlg.group_list.clearSelection()
+    assert not dlg.btn_find.isEnabled()
+    dlg.start()
+    assert said == ["Select at least one crown to search for."] and dlg.results == found
 
 
 def test_a_search_after_a_root_change_is_of_the_root_now_shown(cube_project, qapp, monkeypatch):
@@ -3983,11 +4008,13 @@ def test_save_all_shows_the_crowns_still_missing(geo_project, qapp, scene, monke
     win.show_box.setCurrentIndex(win.show_box.findData("missing"))
     assert win.shown_groups() == ["crown2"]
     assert [m.text_of(0, c) for c in range(m.columnCount())] == ["crown2", "2", "not searched", "not searched"]
-    # "Tick these crowns": the next Find searches them alone
+    # "Select these crowns": the next Find searches them alone, whatever the search box hid
     assert dlg.selected_groups() == ["crown"]
-    win.tick_btn.click()
-    assert dlg.selected_groups() == ["crown2"]
-    _wait_scan(qapp, dlg)                 # (the image list follows the crown now ticked)
+    dlg.crowns.search.setText("no such crown")
+    win.select_btn.click()
+    assert dlg.selected_groups() == ["crown2"] and dlg.crowns.search.text() == ""
+    _wait_scan(qapp, dlg)                 # (the image list follows the crown now selected)
+    assert dlg.group == "crown2"
     # a double-click: a saved crown on that image, any other on the image it was drawn on
     shown, crowned = [], []
     monkeypatch.setattr(D, "show_in_grid", lambda pt_, fp, pts, ref: shown.append((os.path.basename(fp), len(pts))))
@@ -3999,7 +4026,7 @@ def test_save_all_shows_the_crowns_still_missing(geo_project, qapp, scene, monke
     win._open(m.index(0, 3))
     assert shown and shown[0][0] == "c_tgt.tif" and crowned == ["crown2"]
     win.find.setText("no such crown")
-    assert win.shown_groups() == [] and not win.tick_btn.isEnabled()
+    assert win.shown_groups() == [] and not win.select_btn.isEnabled()
     win.find.setText("")
     # nothing left to save, nothing missing: no window
     win.close()
@@ -4158,7 +4185,7 @@ def test_the_crowns_already_found_are_marked_in_the_list_and_the_viewers(geo_pro
     assert dlg.btn_missing.text().endswith("(2)")
     assert _crown_items(pt)[0].status_color is None and _outline(_crown_items(pt)[0]) == usual
     assert [lw.item(i).text() for i in range(lw.count())] == ["crown", "crown2"], "a mark is not in the name"
-    assert dlg.selected_groups() == ["crown"], "marking a row ticked or unticked it"
+    assert dlg.selected_groups() == ["crown"], "marking a row changed the selection"
     # found on one image of two: amber, and the tooltip names the one missing
     _run(qapp, dlg)
     b_row = next(i for i, (_r, t, _s) in enumerate(dlg.results) if t["fp"].endswith("b_tgt.tif"))
@@ -4235,7 +4262,7 @@ def test_the_marks_of_a_crown_say_where_it_stands():
 
 def test_a_polygon_manager_filter_leaves_its_crowns_out_of_the_list(geo_project, qapp, scene):
     """A crown an applied Polygon Manager filter left out is not in the
-    Polygons list (nor ticked); the crown the window is on stays; Clear
+    Polygons list (nor selected); the crown the window is on stays; Clear
     Filters brings it back."""
     from PyQt5 import QtCore
     pt, imgs = geo_project
@@ -4246,12 +4273,13 @@ def test_a_polygon_manager_filter_leaves_its_crowns_out_of_the_list(geo_project,
     def names():
         return [lw.item(i).data(QtCore.Qt.UserRole) for i in range(lw.count())]
     assert names() == ["crown", "crown2"]
-    dlg.tick_only(["crown", "crown2"])
+    assert dlg.select_only(["crown", "crown2", "no such crown"]) == 2
     _wait_scan(qapp, dlg)
     pm = pt.polygon_manager
     pm._on_filter_finished({("crown", imgs[0]): {"visible": True, "color": None},
                             ("crown2", imgs[0]): {"visible": False, "color": None}}, {}, [])
     assert names() == ["crown"] and dlg.selected_groups() == ["crown"]
+    assert "1 left out" in dlg.crowns.count.text()
     # the crown the window is on is kept even when the filter drops it
     pm._on_filter_finished({("crown", imgs[0]): {"visible": False, "color": None},
                             ("crown2", imgs[0]): {"visible": True, "color": None}}, {}, [])
