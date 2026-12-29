@@ -4034,6 +4034,8 @@ class DeletePolygonCommand(QUndoCommand):
                 # CRITICAL: Update the polygon index for O(1) lookup in load_polygons
                 if hasattr(self.tab, '_add_to_polygon_index'):
                     self.tab._add_to_polygon_index(self.group_name, self.filepath)
+                # (the number in its file can be that of a former root)
+                self.tab._number_polygons_by_image({self.group_name: {self.filepath: poly_data}})
             else:
                 logging.warning(f"[UndoStack] Undo: No content or points to restore for {self.label}")
 
@@ -8348,7 +8350,9 @@ class ProjectTab(QtWidgets.QWidget):
             pixmaps = [QtGui.QPixmap.fromImage(qi) for qi in qimages]
             thumbnails[idx] = pixmaps
 
-        def _on_thumb_finished():
+        def _on_thumb_finished(_keep=_ThumbWorker):
+            # (_keep: Python frees a class made here when its worker is done, and the messages that are
+            # still on their way to the window then crash it)
             self._thumb_gen_running = False
 
         worker.signals.result.connect(_on_thumb_result, QtCore.Qt.QueuedConnection)
@@ -8760,11 +8764,15 @@ class ProjectTab(QtWidgets.QWidget):
                     # Use a specific glob to minimize file system scanning
                     pattern = f"*_{os.path.splitext(filename)[0]}_polygons.json"
                     group_files = glob.glob(os.path.join(polygons_dir, pattern))
+                    images_of = self._images_of_polygon_files(group_files)
                     
                     for poly_file in group_files:
                         try:
                             with open(poly_file, 'r', encoding='utf-8') as f:
                                 p_data = json.load(f)
+                            # The number in the file can be that of a former root
+                            if poly_file in images_of and isinstance(p_data, dict):
+                                p_data['root'] = self._sidecar_root_id(images_of[poly_file])
 
                             # Determine the group name WITHOUT splitting on "_".
                             # Filename format: {group}_{base}_polygons.json, but group
@@ -25484,6 +25492,27 @@ class ProjectTab(QtWidgets.QWidget):
                 if str(old) != str(numbers[fp]):
                     rec['root'] = str(numbers[fp])
 
+    def _images_of_polygon_files(self, files):
+        """
+        {polygon file: its image}, by the name <group>_<image>_polygons.json. Both parts can have underscores, so the
+        longest image name that fits counts: "oak_IMG_1" is of IMG_1, not of an image "1". Of two images of one name
+        it is the one that has this polygon, else the last (as in _load_polygons_from_dir).
+        """
+        by_name, images = defaultdict(list), {}
+        for groups in (self.multispectral_image_data_groups, self.thermal_rgb_image_data_groups) if files else ():
+            for paths in groups.values():
+                for p in paths:
+                    by_name[os.path.splitext(os.path.basename(p))[0]].append(p)
+        for path in files:
+            parts = os.path.basename(path)[:-len('_polygons.json')].split('_')
+            for i in range(1, len(parts)):
+                named = by_name.get('_'.join(parts[i:]))
+                if named:
+                    has_it = self.all_polygons.get('_'.join(parts[:i])) or {}
+                    images[path] = next((p for p in named if p in has_it), named[-1])
+                    break
+        return images
+
     def _polygons_by_image(self, polygons):
         """
         The polygons, filed under the images the project has now. Those of an
@@ -35015,8 +35044,7 @@ class ProjectTab(QtWidgets.QWidget):
         logging.info(f"[SAFE] Grouped {total_images} images into {num_roots} roots from {folder_path}.")
 
         # Kick off background thumbnail generation for slider preview
-        if scan_folder:
-            self._thumb_gen_running = False         # (one that still runs is for the former images)
+        self._thumb_gen_running = False             # (one that still runs is for the former roots)
         try:
             self._generate_thumbnail_cache()
         except Exception:
@@ -35027,131 +35055,22 @@ class ProjectTab(QtWidgets.QWidget):
     def _setup_roots_from_single_folder_with_batch(self, folder_path: str):
         return self._setup_roots_from_single_folder_with_batch_SAFE(folder_path)
 
-    def _fast_update_polygon_roots_on_disk(self, basename_to_new_root: dict):
-        """
-        FAST polygon root update: Only updates the "root" field in polygon JSON files.
-        
-        Args:
-            basename_to_new_root: dict mapping image basename (without extension) -> new root ID string
-                                  e.g. {"IMG_0001": "1", "IMG_0002": "1", "IMG_0003": "2", ...}
-        
-        This is O(P) where P = number of polygon files, with minimal JSON parsing.
-        """
-        import os, json, logging
-        
-        project_folder = getattr(self, "project_folder", None)
-        if not project_folder:
-            logging.debug("_fast_update_polygon_roots_on_disk: no project_folder")
-            return 0
-        
-        polygons_dir = os.path.join(project_folder, "polygons")
-        if not os.path.isdir(polygons_dir):
-            logging.debug("_fast_update_polygon_roots_on_disk: no polygons directory")
-            return 0
-        
-        updated_count = 0
-        
-        # Scan all polygon JSON files
-        try:
-            for filename in os.listdir(polygons_dir):
-                if not filename.endswith("_polygons.json"):
-                    continue
-                
-                # Extract image base from filename pattern: {group}_{imageBase}_polygons.json
-                # e.g. "ad_IMG_0001_polygons.json" -> "IMG_0001"
-                base_part = filename[:-len("_polygons.json")]  # Remove "_polygons.json"
-
-                # Group names may contain underscores (e.g. "random_shape_5"), so the
-                # image base is NOT simply "everything after the first underscore".
-                # Fast heuristic first; if that isn't a known basename, match the known
-                # image basename that is a suffix of base_part (longest wins).
-                underscore_idx = base_part.find("_")
-                image_base = base_part if underscore_idx == -1 else base_part[underscore_idx + 1:]
-                if image_base not in basename_to_new_root:
-                    best = None
-                    for bn in basename_to_new_root.keys():
-                        if base_part == bn or base_part.endswith("_" + bn):
-                            if best is None or len(bn) > len(best):
-                                best = bn
-                    if best is not None:
-                        image_base = best
-                
-                # Look up new root for this image
-                new_root_id = basename_to_new_root.get(image_base)
-                if new_root_id is None:
-                    # Try without extension variations
-                    for bn, rid in basename_to_new_root.items():
-                        if bn.startswith(image_base) or image_base.startswith(bn):
-                            new_root_id = rid
-                            break
-                
-                if new_root_id is None:
-                    continue  # Image not in current batch, skip
-                
-                filepath = os.path.join(polygons_dir, filename)
-                
-                try:
-                    # Read, update root, write back
-                    with open(filepath, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                    
-                    old_root = data.get("root")
-                    if old_root != new_root_id:
-                        data["root"] = new_root_id
-                        polygon_lod.dump_sidecar(filepath, data)  # C-encoder JSON, atomic
-                        updated_count += 1
-                        
-                except Exception as e:
-                    logging.warning(f"Failed to update polygon file {filename}: {e}")
-                    continue
-        
-        except Exception as e:
-            logging.error(f"_fast_update_polygon_roots_on_disk failed: {e}")
-        
-        logging.info(f"_fast_update_polygon_roots_on_disk: updated {updated_count} polygon files")
-        return updated_count
-
-    def _build_basename_to_root_mapping(self, all_images: list, batch_size: int) -> dict:
-        """
-        Build a fast lookup dictionary: image basename (no ext) -> root ID string.
-        
-        Args:
-            all_images: List of full image paths in order
-            batch_size: Images per root
-            
-        Returns:
-            dict like {"IMG_0001": "1", "IMG_0002": "1", "IMG_0003": "2", ...}
-        """
-        import os
-        mapping = {}
-        for idx, fp in enumerate(all_images):
-            # Get basename without extension
-            basename = os.path.basename(fp)
-            name_no_ext = os.path.splitext(basename)[0]
-            
-            # Calculate root ID (1-indexed)
-            root_id = str((idx // batch_size) + 1)
-            mapping[name_no_ext] = root_id
-        
-        return mapping
-
     def change_batch_size(self):
         """
         Ask user for new batch size and update project data immediately.
         
         Flow:
         1. User enters new batch size
-        2. Collect all images in order
-        3. Build basename -> new root ID mapping  
-        4. Re-group images into new roots
-        5. Remap polygons in memory (update "root" field, keep polygon names)
-        6. Update polygon JSON files on disk (fast - only "root" field)
-        7. Reload current root in viewer
-        8. Update polygon manager
-        9. Save project
+        2. Re-group images into new roots; the polygons in memory get the numbers of these
+        3. Reload current root in viewer
+        4. Update polygon manager
+        5. Save project
+
+        The polygon files stay as they are. The number in one is that of the time it was written, and whoever reads it
+        takes the number of its image (_number_polygons_by_image). Writing the new one into 32,000 files took 14
+        minutes, with the window frozen: Windows' virus scanner checks a file when it is first opened (about 20 ms).
         """
         from PyQt5.QtWidgets import QInputDialog, QMessageBox
-        import os
 
         # Default to 4 as per user request if not set, or existing value
         current_val = int(getattr(self, "batch_size", 4) or 4)
@@ -35167,42 +35086,11 @@ class ProjectTab(QtWidgets.QWidget):
             
         logging.info(f"User changing batch_size from {current_val} to {new_val}")
         
-        # STEP 1: Collect all images BEFORE re-grouping
-        all_images = []
-        if hasattr(self, "current_folder_path") and self.current_folder_path:
-            # Try from existing groups first (faster)
-            if (hasattr(self, "multispectral_root_names") and 
-                hasattr(self, "multispectral_image_data_groups") and
-                self.multispectral_root_names):
-                try:
-                    for r in sorted(self.multispectral_root_names, 
-                                   key=lambda x: int(x.replace("Root", "")) if x.startswith("Root") else 0):
-                        all_images.extend(self.multispectral_image_data_groups.get(r, []))
-                except Exception:
-                    all_images = []
-            
-            # Fallback to disk scan
-            if not all_images:
-                image_extensions = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.cogref',
-                                   '.PNG', '.JPG', '.JPEG', '.BMP', '.TIF', '.TIFF', '.COGREF')
-                try:
-                    all_images = [
-                        os.path.join(self.current_folder_path, f)
-                        for f in sorted(os.listdir(self.current_folder_path))
-                        if any(f.endswith(ext) for ext in image_extensions)
-                    ]
-                except Exception:
-                    pass
-        
-        if not all_images:
+        if not self.current_folder_path:
             QMessageBox.warning(self, "Error", "No images found to re-group.")
             return
         
-        # STEP 2: Build basename -> new root ID mapping for disk update
-        basename_to_root = self._build_basename_to_root_mapping(all_images, new_val)
-        logging.info(f"Built mapping for {len(basename_to_root)} images")
-        
-        # STEP 3: Re-group images (this also remaps polygons in memory)
+        # STEP 1: Re-group images (this also numbers the polygons in memory)
         success = self._setup_roots_from_single_folder_with_batch_SAFE(
             self.current_folder_path, 
             override_batch_size=new_val
@@ -35211,11 +35099,7 @@ class ProjectTab(QtWidgets.QWidget):
             QMessageBox.warning(self, "Update Failed", "Failed to re-group images with new batch size.")
             return
         
-        # STEP 4: Update polygon JSON files on disk (fast - only "root" field)
-        updated = self._fast_update_polygon_roots_on_disk(basename_to_root)
-        logging.info(f"Updated {updated} polygon files with new root IDs")
-        
-        # STEP 5: Reload current root in viewer
+        # STEP 2: Reload current root in viewer
         try:
             if self.multispectral_root_names and self.current_root_index >= 0:
                 current_root = self.multispectral_root_names[min(self.current_root_index, 
@@ -35230,21 +35114,20 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception as e:
             logging.warning(f"Failed to reload viewer: {e}")
         
-        # STEP 6: Update polygon manager
+        # STEP 3: Update polygon manager
         try:
             if hasattr(self, "update_polygon_manager"):
                 self.update_polygon_manager()
         except Exception as e:
             logging.warning(f"Failed to update polygon manager: {e}")
         
-        # STEP 7: Save project
+        # STEP 4: Save project
         if hasattr(self, "save_project_quick"):
             try:
                 self.save_project_quick(skip_polygon_files=True)
                 QMessageBox.information(self, "Saved", 
                     f"Batch size updated to {new_val}.\n"
-                    f"Images re-grouped into {len(self.multispectral_root_names)} roots.\n"
-                    f"{updated} polygon files updated.")
+                    f"Images re-grouped into {len(self.multispectral_root_names)} roots.")
             except Exception as e:
                 logging.error(f"Failed to quick-save: {e}")
                 QMessageBox.critical(self, "Save Error", f"Failed to save changes:\n{e}")

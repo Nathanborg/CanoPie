@@ -370,9 +370,12 @@ What it decides when a project is opened (`ProjectTab._restore_saved_roots`):
 - Mappings of the first versions (no `folder1`/`folder2`) say nothing about images: groups or folders do.
 
 A polygon's `root` is that number too, and `load_polygons` hides a polygon whose number is not its
-image's. The number in a file can be out of date, so it is set from the image when a project is opened,
-and when the filter, a batch size or a folder changes the roots (`_number_polygons_by_image`; lazy
-records pin it).
+image's. The number in a file, and in `_overview.json`, is that of the day it was written: no file is
+written when the filter, a batch size or a folder changes the roots (32,000 files took 14 minutes; the
+virus scanner of Windows checks each one when it is first opened). The numbers in memory are set from the
+images then, and when a project is opened (`_number_polygons_by_image`; lazy records pin it). So **what
+reads a polygon file takes the number of its image, never the one in the file** (`_sidecar_root_id`;
+`_images_of_polygon_files` says which image a file is of).
 
 Polygons are filed under the whole path of their image. Those in a folder that is not the project's any
 more go to its image of the same file name (`_polygons_by_image`): after "Change Folders Path", and at

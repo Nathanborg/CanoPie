@@ -140,6 +140,15 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 - **Crowns no longer vanish after Filter Similar Images took out a whole root.** The later roots have
   another number then, but the file of a crown brought its old one back, and from the second visit on
   the crown was not drawn until the project was opened again.
+- **Change Batch Size takes seconds, not minutes, with tens of thousands of crowns.** It wrote the new
+  root number into every polygon file, and the window did not answer until that was done: 14 minutes for
+  32,000 files, most of it Windows' virus scanner, which checks a file when it is first opened. The files
+  stay as they are now, and CanoPie takes the root of a crown from its image. Two crowns that could stay
+  hidden are drawn now: one deleted before the change, when the delete is undone after it, and one of a
+  filtered-out image, when the image is back (the crowns of IMG_10 were given the root of IMG_1).
+- **CanoPie no longer crashes now and then just after a project was opened or its batch size changed.** The
+  small pictures over the root slider are made in the background. When Python freed memory between the
+  last of them and its arrival in the window, the program went down.
 - **The quick Save no longer deletes the crowns of an older project whose folder was not found.** Such a
   project can have its crowns in project.json only, and *Save* in the toolbar of its empty tab, or the
   autosave, wrote the empty tab over them. Nothing is written now, and *Save* says so.

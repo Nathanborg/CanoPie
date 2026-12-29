@@ -123,6 +123,9 @@ FEATURE_MAP = {
     "test_root_mapping": (
         "A project opens with the images, roots and pairs it was saved with",
         "several folders in a root, batch size, offset, filter, missing files, first formats, crowns shown"),
+    "test_batch_size": (
+        "Change Batch Size leaves the polygon files alone",
+        "no polygon file opened, crowns numbered by their image, undo, closed half way, late thumbnails"),
     "test_jpeg_compressed_tiff": (
         "JPEG-compressed TIFF / COG decoding",
         "shared JPEGTables forwarding, tile decode, real GDAL COG regression"),
