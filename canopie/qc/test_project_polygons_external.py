@@ -334,3 +334,49 @@ def test_an_old_overview_with_collapsed_rings_is_repaired_on_load(tmp_path):
     again = _tab(tmp_path)._load_polygons_from_dir()
     assert all(len(dict.get(again[g][IMG], 'display_points') or []) == 30 for g in rings)
 
+
+# ---------------------------------------------------------------------------
+# A project with its polygons inside project.json only
+# ---------------------------------------------------------------------------
+def _pairs(pt):
+    return {(g, os.path.basename(fp)) for g, m in pt.all_polygons.items() for fp in m}
+
+
+@pytest.mark.parametrize("how", ["moved", "drawn", "saved alone", "deleted"])
+def test_the_first_polygon_written_is_not_the_only_one_left(qapp, tmp_path, how):
+    """Once the polygons folder holds a file, it is all that is read: in an older project the first polygon drawn there was
+    the only one left of all of them at the next opening."""
+    import time
+    from PyQt5 import QtGui, QtWidgets
+    from ..image_viewer import EditablePolygonItem
+    from ..project_tab import ProjectTab
+    from .project_builder import build_project_tab
+
+    folder = tmp_path / "old"
+    pt = build_project_tab(str(folder))
+    before = _pairs(pt)
+    assert len(before) > 5 and not (folder / "polygons").exists()       # opening it writes nothing
+
+    t0 = time.monotonic()
+    while not pt.viewer_widgets and time.monotonic() - t0 < 10:
+        qapp.processEvents()
+    v = pt.viewer_widgets[0]["viewer"]
+    pt.load_polygons(v, v.image_data)
+    item = next(i for i in v._scene.items() if isinstance(i, EditablePolygonItem) and i.polygon.count() > 2)
+    fp = v.image_data.filepath
+    one = next(g for g, m in pt.all_polygons.items() if fp in m and g == item.name)
+    if how == "moved":
+        old = QtGui.QPolygonF(item.polygon)
+        pt.modify_polygon_command(item, old, old.translated(2, 2), v)
+    elif how == "drawn":
+        pt._mark_polygon_dirty(one, fp)
+        pt._flush_dirty_polygons()
+    elif how == "saved alone":
+        pt.save_polygon_group_to_file(one, fp, pt.all_polygons[one][fp])
+    else:
+        v.delete_items([item])
+        before.discard((one, os.path.basename(fp)))
+
+    again = ProjectTab("again", QtWidgets.QTabWidget())
+    again.load_project(str(folder))
+    assert _pairs(again) == before

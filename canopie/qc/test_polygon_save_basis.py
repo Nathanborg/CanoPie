@@ -196,31 +196,47 @@ def test_import_does_not_use_a_post_ax_size(qapp):
         "ProjectTab.polygon_basis_hw")
 
 
-def test_saving_refreshes_the_overview(setup, tmp_path):
+def test_a_saved_polygon_is_in_its_place_at_the_next_opening(setup, tmp_path):
     """A dragged polygon must not reappear at its old position after reopening.
 
     The overview caches each polygon's DECIMATED display points and the fast
-    load path reads them INSTEAD of the sidecars. save_incremental refreshed
-    it; save_polygons_to_json (the path a refresh takes) did not -- so a
-    polygon could be dragged, written correctly to its sidecar, and still come
-    back at its old position on the next open.
+    load path reads them INSTEAD of the sidecars. A save that left it as it was
+    once made a polygon come back at its old position. The save of one root
+    (a refresh, the way to another root) now leaves the overview to a quiet
+    moment: until then the sidecar is newer than it, and is read itself.
     """
     tab, fp, viewer, true_h, true_w = setup
-    tab.all_polygons["crown_0"] = {fp: {
-        "points": [(1000.0, 2000.0), (1200.0, 2000.0), (1200.0, 2300.0)],
-        "coord_space": "image",
-        "image_ref_size": {"w": true_w, "h": true_h},
-        "name": "crown_0", "root": "", "type": "polygon",
-    }}
-    tab._poly_exact_index = {fp: {"crown_0"}}
+
+    def save(x):
+        tab.all_polygons["crown_0"] = {fp: {
+            "points": [(x, 2000.0), (x + 200.0, 2000.0), (x + 200.0, 2300.0)],
+            "coord_space": "image",
+            "image_ref_size": {"w": true_w, "h": true_h},
+            "name": "crown_0", "root": "", "type": "polygon",
+        }}
+        tab._poly_exact_index = {fp: {"crown_0"}}
+        tab._dirty_polygon_roots = {"Root1"}                      # (as a drag marks it)
+        tab.save_polygons_to_json(root_name="Root1")
+        assert _saved(tmp_path, "crown_0", fp)["points"][0][0] == x
+
+    def left_edge_when_opened():
+        rec = _tab(tmp_path, fp, viewer)._load_polygons_from_dir()["crown_0"][fp]
+        drawn = dict.get(rec, "display_points") or rec["points"]
+        assert min(q[0] for q in drawn) == min(q[0] for q in rec["points"])
+        return min(q[0] for q in drawn)
+
     tab._ensure_polygon_index = lambda *a, **k: None
-
-    calls = []
-    tab._write_polygon_overview = lambda *a, **k: calls.append(1)
-
-    tab.save_polygons_to_json(root_name="Root1")
-
-    assert calls, (
-        "save_polygons_to_json wrote sidecars without refreshing the overview; "
-        "the stale display points it leaves behind are what the fast load path "
-        "reads, so a moved polygon reverts on the next open")
+    save(1000.0)
+    tab._write_polygon_overview()
+    overview = tmp_path / "polygons" / "_overview.json"
+    assert left_edge_when_opened() == 1000.0
+    old = overview.read_bytes()
+    save(1500.0)
+    assert overview.read_bytes() == old and tab._overview_timer.isActive()
+    tab._overview_if_quiet()                                      # (its time has come)
+    tab._overview_future.result(10)
+    assert overview.read_bytes() != old
+    assert left_edge_when_opened() == 1500.0
+    overview.write_bytes(old)                                     # (CanoPie closed before that)
+    os.utime(overview, (os.path.getmtime(overview) - 5,) * 2)
+    assert left_edge_when_opened() == 1500.0

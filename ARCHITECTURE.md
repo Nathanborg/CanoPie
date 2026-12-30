@@ -28,21 +28,35 @@ main.py
   └── canopie/main_window.py      MainWindow (QMainWindow) — menus, toolbar, tabs, global actions
         └── project_tab.py        ProjectTab (QWidget) — THE central controller (~26k lines)
               ├── image_viewer.py         ImageViewer (QGraphicsView) + EditablePolygonItem / EditablePointItem
+              │     ├── size_editor.py    Edit size (the box and its handles) and what + / - do: the shape stays
+              │     ├── layers_panel.py   the list on a viewer: what is laid over its image, one line each
               │     ├── canopy_tracer.py  Smart Canopy brush: strokes on a crown -> its outline (graph cut, no Qt)
               │     └── canopy_auto.py    Auto Canopy engine: offline only, not wired into the app (no Qt)
               ├── image_editor_dialog.py  ImageEditorDialog (QDialog) — per-image non-destructive edits (.ax files)
               ├── polygon_manager.py      PolygonManager (QDialog) — polygon-group tree, import/visibility
+              │     ├── polygon_list.py   PolygonList: the same list in the ML manager, Find canopy, Annotate crowns
               │     └── annotator.py      Annotator (PolygonManager subclass) — custom per-polygon properties
               ├── polygon_bulk.py         bulk crown copies (replicate, copy to roots, import) off the GUI thread
               ├── project_import.py       places another project's polygons by image (same raster / same ground), no Qt
+              ├── dropped_images.py       the question when images are dropped on a tab: root, inside a viewer, or open
+              ├── viewer_layers_dialog.py layers over an image: reading and drawing them, View > Image Layers…
+              │     ├── viewer_layers.py  what a project keeps of them, and where a layer's pixels go (no Qt)
+              │     ├── layer_look.py     the stretch and the bands of one layer, as a viewer's bars set them
+              │     ├── layer_align.py    a layer aligned to the image under it: by its spots, or dragged into place
+              │     └── layer_values.py   the polygons and the mouse on a layer's own pixels: CSV, tables, Inspect (no Qt)
+              ├── remove_image.py         an image taken out of CanoPie, its file kept; undoable
+              ├── own_window.py           a project in a window of its own, a tab per image; the grid of a root
               ├── canopy_finder_dialog.py Find canopy in other images (dialog, worker, saved records, overlay)
               │     ├── canopy_finder.py  the search: georeference -> geo prior -> registration (no Qt)
               │     ├── canopy_finder_meta.py  EXIF/XMP camera fields, flat EXIF footprint, shared EXIF cache
+              │     ├── crown_redraw.py   Claude draws the crowns found again, date by date (no Qt)
               │     └── dsm_geometry.py   raw frames as cameras over a DSM: ray cast, prior, overlay (no Qt, no GDAL)
               ├── crown_outliner_dialog.py  Modules > Outline crowns with Claude (window, worker, the new polygons)
               │     └── crown_outliner.py  pictures of an area -> Claude marks the trees -> Smart Canopy edges (no Qt)
-              ├── crown_annotator_dialog.py  Modules > Annotate crowns with Claude (window, worker)
-              │     └── crown_annotator.py  the scoring, and the connection to Claude both modules use (no Qt)
+              ├── crown_annotator_dialog.py  Modules > Annotate crowns with Claude (the window, and where the key is kept)
+              │     ├── crown_series.py   a crown on all its dates -> Claude -> status, leaf cover, date of death (no Qt)
+              │     └── crown_annotator.py  the fields, the dates in image names, the connection to Claude (no Qt)
+              ├── claude_connection.py    Modules > Claude connection: the key or login, set up and tested
               ├── machine_learning_manager.py  MachineLearningManager + RootOffsetDialog + AnalysisOptionsDialog
               ├── loaders.py              async image loading (QThreadPool/QRunnable), EXIF batch, ImageProcessor
               ├── image_data.py           ImageData — reads one image file, classifies rgb/thermal/multispectral
@@ -65,7 +79,7 @@ fast functions (wrapped in try/except — the app runs without NumExpr/Numba ins
 
 ## The control flow (how a session works)
 
-1. **MainWindow** owns a `QTabWidget`. Each tab is a **ProjectTab** (one "project").
+1. **MainWindow** owns a `QTabWidget` (`own_window.Projects`). Each tab is a **ProjectTab** (one "project").
    Menus/toolbar actions in MainWindow almost always just delegate to
    `self.get_current_tab().<method>()` — MainWindow is a thin router; the real logic
    lives in ProjectTab.
@@ -85,9 +99,11 @@ fast functions (wrapped in try/except — the app runs without NumExpr/Numba ins
    The Polygon Properties panel is the left half of the Annotator window, which moves off the
    polygon a list click zooms to. Per property, "Draw" turns on a plain brush (PatchBrush, an
    event filter on that viewer's viewport): painted areas are clipped to the crown
-   (PatchCanvas, OpenCV mask) and saved as polygons in record["annotator_patches"][name] --
-   written to the sidecar by _sidecar_payload / save_polygons_to_json and lazy-loaded like
-   `properties` (polygon_lod._EXACT_KEYS). Finishing can set a numeric value to the % drawn.
+   (PatchCanvas, OpenCV mask) and saved as polygons in record["annotator_patches"][name], which is
+   lazy-loaded like `properties` (polygon_lod._EXACT_KEYS) and written with the outline: three functions
+   write a sidecar (ProjectTab.save_polygons_to_json, ProjectTab._sidecar_payload,
+   polygon_bulk.sidecar_payload), and a record's further keys reach the file only when they are in
+   polygon_lod.KEPT_KEYS. Finishing can set a numeric value to the % drawn.
    While the Annotator is open, ←/→/A/D mean previous/next polygon to fill (the project
    window's root-stepping shortcuts are borrowed and restored on close), the marked viewer's
    strip is red while anything is pending and green when complete, and "From previous image"
@@ -141,6 +157,12 @@ Examples: 10 consecutive multispectral bands from one capture, or one phenocam t
 - `root_id_mapping` / `root_id` — stable numeric IDs per root, persisted so CSV rows are joinable.
 Navigation (`next_group`/`prev_group`/`_jump_to_index` → `load_image_group`) swaps which
 images are shown and reloads that root's polygons.
+
+**Fix** (`_ZoomBar`, on by default) takes the zoom and the place from root to root. `_jump_to_index` reads the place from a viewer
+before each new root, so read it with `ImageViewer.middle()`, never from the screen: that is the exact place `centerOn` was
+given, as long as the view stands there. Qt puts a view on whole pixels, and shows or hides its scroll bars a moment *after* the
+picture is in its place. A viewer therefore keeps its middle when its size changes (`AnchorViewCenter`). To keep another point in
+place, as the wheel does, send it a `LayoutRequest` first: its scroll bars come or go at once.
 
 ### Two loading modes
 - **`dual_folder`** — two synchronized folders (e.g. multispectral + thermal/RGB) aligned via `root_offset`.
@@ -207,7 +229,101 @@ Stored hierarchically: `all_polygons[group_name][image_filepath] = [ {points, im
 - `image_ref_size` records the image dimensions when drawn, so polygons remap correctly onto
   cropped/resized/rotated versions.
 - `group_name` = a label/category (e.g. "canopy_mask", a species); `class` = optional per-polygon label.
-On disk they are mirrored as `*_polygons.json` sidecars, and embedded in `project.json`.
+- `found_by` = "Find canopy" marks an outline the search placed (`canopy_finder_dialog.save_found_record`); the
+  user's own have none.
+On disk each is a `*_polygons.json` sidecar in `<project>/polygons`. That folder, once it holds a file, is all that is
+read when the project is opened; only without one are the polygons embedded in `project.json` used (projects of older
+versions). So a writer takes the folder from `ProjectTab.polygons_folder()`, never from its own `os.makedirs`: in such a
+project it first gives every polygon its file, or the first one written would be the only one left.
+
+**The polygon files are read when needed and written a little later.**
+- Opening a project reads `_overview.json` (coarse outlines) and makes a `polygon_lod.LazyPolygonRecord` of each polygon.
+  Its file is read when something asks for the outline or the properties (for many: `polygon_lod.materialise_many`). A
+  file that cannot be read just then (`rec.unread`: a sync program holds it) is tried again the next time. Who writes an
+  outline asks `polygon_lod.need_outline(rec)` first, and `dump_sidecar` refuses to replace a file by a polygon without
+  one: a save once emptied such files.
+- The overview is a cache. A sidecar newer than it is read itself at opening (`_load_polygons_from_dir`). So an overview
+  written in the background gets the time at which its records were taken: `write_overview(taken=folder_time(folder))`,
+  and it never replaces a later one.
+- It is more than a cache when two images of the project have one file name, in two folders. The file of a polygon has
+  that name, not the folder, so only the overview says which of the two it is on. A file newer than the overview goes to
+  the image the overview names, and in such a project a save writes it at once (`_names_twice`).
+- A save (`save_polygons_to_json`) leaves the polygons alone that are as their files say (`rec.unchanged`: never read, or
+  the same as when they were read, and the file too). They are neither read nor compared: that was 9 to 20 ms for each. So
+  a change need not be marked to be saved, but read a record before you change it: the file is read over it otherwise. In
+  another folder they get a copy of their file (`rec.copy_to`).
+- A root marked as changed (`_dirty_polygon_roots`) is saved on the way to another root and at a refresh:
+  `save_polygons_to_json(root)`. The overview then waits until nothing is loaded or drawn (`_overview_soon`): 35 MB and 5 s of work for 32,770 polygons.
+  It is dropped when the tab has another project by then, whose polygons may not be read yet.
+  The set of marked roots does not exist before the first change, and the save then takes every root for changed. Callers
+  that save what they changed themselves rely on that, so do not create the set earlier.
+- A change is marked (`_mark_polygon_dirty`) and written by the quick save, from 200 ms later and a tenth of a second at
+  a time (`_flush_some_dirty_polygons`). Who reads, moves or leaves the files calls `_flush_dirty_polygons()` first: the
+  undo of a bulk copy, saving to another folder, the backup before a crop, closing the project, quitting. A save that
+  failed stays marked. No threads for these small files: on Windows they are no faster to write, and far slower to rename.
+- Compare the paths of images with `polygon_manager.norm_fp`, never as text: a shapefile import stores `C:\a\b.tif`,
+  `project.json` and the viewers have `C:/a/b.tif`.
+
+**Drawing them.** The outlines of an image with 1,000 or more are drawn by `_draw_groups_chunked(hold_paint=True)`, 400 in
+a turn of the event loop, and shown together at the end. Such draws take turns (`_draws_waiting`), the window under the
+mouse first. `load_polygons(part=n)` is slice *n* of one: what holds for the whole viewer is set by slice 0 and the
+filter's colours at the end. An `EditablePolygonItem` is made 15,000 times in a refresh, so nothing in its `__init__` and
+`itemChange` (8 calls for a new item) may ask Qt for more than it needs, and `shape()` makes its path when first asked.
+A record that was read keeps its coarse outline for this until its points are replaced (`rec.display_holds`): replace the
+list of points, never change it in place.
+
+**Painting them.** One item, `image_viewer.PolygonOutlines`, paints all polygons of a viewer in one call; an
+`EditablePolygonItem` in a viewer paints nothing (`ItemHasNoContents`). In a hyperspectral scene all 1,300 crowns are in
+view at any zoom, and an item that paints itself costs ~45 us a frame. So Qt does not repaint a polygon by itself any
+more: whatever changes how one looks must go through `update()`, `prepareGeometryChange()` or `itemChange`, which tell the
+painter. Set `_pen_base = None` before `update()` when the colour changes. `boundingRect()` is the outline alone, for the
+mouse; what is painted again is `_box()`, with the label. A name is drawn as text once, and its picture used from then on
+(`_label_picture`); the names come after all outlines. A view that is moved paints only the crowns in the two strips that
+came into it (`ImageViewer._to_paint`). After adding or removing many items without an index call `index_scene(scene)`,
+never `setItemIndexMethod` alone: a new index does not know how large the scene is, and every move of the mouse then asks
+every crown.
+
+A refine pass (`_refine_visible_polygon_lod`, 15 ms) looks at all crowns in view once; the next passes take what it left
+(`viewer._lod_left`), and stop when the view has moved on.
+
+**What is drawn is not what may be saved.** With `is_lod_geometry` an item holds a simplified outline. Whoever stores or
+copies the outline of an item calls `ImageViewer.ensure_full_geometry(item)` first (for many, `read_outlines(items)` before
+that) and leaves the item out when it says False. That goes for those that only move along with the one under the mouse
+too (`handle_undoable_move_batch`).
+
+**Many polygons at once.** What changes many outlines does it in `ProjectTab._outlines_together()` (drawn and saved
+together, at its end), what deletes many in `_bulk_polygon_delete()`, and what selects many in
+`ImageViewer.bulk_selection()` (one `selectionChanged`, whose handler looks at every crown). Undo and redo go through
+`ProjectTab.undo()` / `redo()`, which open the first two; `undo_stack.redo()` itself took 18 s for 3,500 crowns, not 1.
+
+**Lists of polygons.** `polygon_list.PolygonList` is the Polygon Manager's list for the other windows (ML manager, Find
+canopy, Annotate crowns). A double-click zooms, and a right-click opens the manager's own menu
+(`PolygonManager.open_group_menu`). A window works on `selected()`: the rows selected and listed. One that the search or
+*Only in view* hides is not among them. The window fills it with `set_rows`, without what a filter of the Polygon Manager
+left out (`polygon_manager.polygon_filter`), and again whenever `ProjectTab.update_polygon_manager` runs. Find canopy
+passes `on_pick` / `on_open`, as it goes to a crown its own way.
+
+**A list and the viewers hold the same selection.** One rule for every list, in `polygon_manager.py` (the Annotator's
+table takes one row at a time and needs none of it):
+- *List to viewers.* `rows_picked(list)` is None when the current row is the only one selected: the viewers select that
+  polygon alone and go to it. Otherwise it is `{name: selected}` of the rows listed, and
+  `_select_group_in_viewers(rows=...)` selects just these; polygons that are not listed stay as they are. A click comes
+  from `itemClicked`, the rest from `follow_keyboard_rows`, which acts only while a key or the mouse button is down: a
+  list just filled makes its first row the current one when it gets the focus, and the image must not move for that.
+  Ctrl+A is not carried to the image (thousands selected make it slow).
+- *Viewers to lists.* A press, `ImageViewer._ctrl_release` or a box (`tell_selection`) goes to
+  `ProjectTab._select_in_lists`, `highlight_group` of each open window and `highlight_rows`. Ctrl is passed along
+  (`additive`), never asked of the keyboard: it may be let go before the mouse. A list with every row selected, as it
+  opens, takes what the viewers have selected (`chosen`).
+- The polygons *in view* are looked for again when a viewer moved (`views_key`) or `look_again(project_tab)` was called:
+  by what draws, hides or reshapes polygons.
+
+**Selecting several on the image** (Ctrl) is the viewer's work, not the polygons': `EditablePolygonItem` and
+`EditablePointItem` ignore a press with Ctrl, and `ImageViewer._ctrl_release` adds the polygon clicked or takes it out,
+or adds what the box touched, also where the zoomed-out tiles draw the crowns. An item that accepts a press must get its
+release: `mouseReleaseEvent` once returned before Qt saw it, so the item stayed the scene's mouse grabber and took every
+next click. The release of a drag of the image is not handed to `QGraphicsView`, which takes a short, quick one for a
+click beside the polygons and drops the selection.
 
 **Drawing modes** (`ProjectTab.toggle_drawing_mode`, Alt+D): polygon, point, rectangle, circle,
 smart_canopy, random_points. Every non-point mode MUST be listed in
@@ -230,12 +346,21 @@ name dialog opens then, and it is saved, undone and exported like a hand-drawn p
 vertex within `VERTEX_SOFT_RADIUS_SCREEN_PX` (`[`/`]` while editing) along with a smooth falloff —
 `_vertex_drag_begin` fixes the weights at the press, `_apply_vertex_update` moves the vertices in
 place (`EditablePolygonItem._set_vertex_points`) and the handles with them; Shift+drag moves one
-vertex. **Grow/shrink** (`+`/`-`, `ProjectTab.resize_selected_polygons`) buffers the record's exact
-points in the FULL-raster basis, maps them with `image_to_scene_coords` (never via the preview size —
-on a COG that double-scaled the outline into the image corner) and records the change with
-`ModifyPolygonCommand`, so it is undoable and keeps the record's other fields;
+vertex.
+
+**Edit size** (`size_editor.py`; right-click > *Edit size*, `ImageViewer.start_size_editing`) and the `+` / `-` keys
+make a polygon larger or smaller and keep its shape: `ProjectTab.scale_polygons` scales the record's exact points about
+the middle of their box, in the FULL-raster basis (`polygon_basis_hw`), and draws the item from them with
+`image_points_to_scene` — never by way of the preview's size: on a COG that once put the outline in the image's corner.
+(The keys used shapely's buffer before: a margin of one width all round makes a crown round, closes its bays and gives
+it other vertices at each press.) One `ModifyPolygonCommand` per polygon, one undo step per press or drag;
 `ModifyPolygonCommand._apply_state` loads a lazy crown before writing its points and drops its stale
-`lod`/`display_points`.
+`lod`/`display_points`. The item gets a copy of the outline, not the command's: a vertex is dragged in place. During a
+drag the item is only *drawn* larger (`QGraphicsItem.setScale`) and carries `size_preview`: nothing may store its
+outline then (`ProjectTab.update_all_polygons`, the autosave). Enter or a click beside the polygon keeps the size. Esc
+(`SizeEditor.cancel`) undoes the editor's own steps (`note_step`) while the last thing done is one of them, and takes one
+under something else, such as a move, back by its factor. It never compares sizes on screen: the outlines drawn when
+zoomed out are simplified ones, up to 1.3 % smaller.
 
 **Auto Canopy** (`canopy_auto.py`, every crown in a region found automatically) is **not wired into
 the app** — it was removed from the toolbar after testing (held-out BCI crown F1 ~0.57–0.60 against
@@ -249,13 +374,37 @@ limit.
 
 **Claude connection** (`claude_connection.py`, opened by `ProjectTab.show_claude_connection`): the API key or
 login for all that asks Claude, kept by `crown_annotator_dialog.save_connection`. `check` tests a key with
-the list of models (free) and a login with one short question.
+the list of models (free) and a login with one short question. A window gets it with
+`crown_annotator_dialog.connect(pt, parent)`, which opens the connection window when nothing is set up.
+`canopy_finder_dialog.ClaudeWorker(ask)` is the thread both Find canopy and Annotate crowns ask on; its engine tells it
+`progress(done, total, $ so far)`.
 
 **Crowns drawn again after Find canopy** (`crown_redraw.py`, no Qt; the tick in `canopy_finder_dialog.py`).
-`_on_result` leaves the saving of these rows to `_save_waiting`; `_start_redraw` hands them to `RedrawWorker`
+`_on_result` leaves the saving of these rows to `_save_waiting`; `_start_redraw` hands them to `ClaudeWorker`
 (`crown_redraw.run`, five dates per question, answers kept in `<project>/crown_redraw_cache`), `_apply_redrawn`
 puts an answer into its `Result` (the registered outline stays in `extra["before_redraw"]`), and `_after_search`
 goes on as without the tick. The tests (`canopie/qc/test_crown_redraw.py`) call no model.
+
+**Annotate crowns with Claude** (`crown_series.py`, no Qt; window `crown_annotator_dialog.py`; Modules menu): the status
+and leaf cover of crowns on every date, and the project's own fields. It asks the way that worked for the redraw.
+1. The window makes a `Tree` for each row selected in its list, with a `Shot` for each image ticked, in the order
+   listed. `_plan` leaves out the dates that have every value ticked (*Ask again* takes them too), and what Claude said
+   of a crown in Find canopy (`<project>/crown_redraw.csv`) is taken over without asking.
+2. `run` asks about a crown on up to `GROUP` (5) dates at a time: the outline to follow in yellow (`ref.jpg`), a
+   close-up per date at the same ground size, the last picture of the question before, and the answers so far. The
+   questions of a crown follow each other, those of several crowns run side by side. Answers are kept in
+   `<project>/crown_annotator_cache`, by picture and text.
+3. When a tree died is not asked: `death` reads it from the series (dead or gone on the last dates without a break), and
+   `derive` works out the days dead and the leaf age. An answer the series contradicts is marked (`Answer.check`).
+4. The answers are written as they come, as Annotator values of each polygon. A value that is there, typed or imported,
+   is not asked for and never overwritten unless *Ask again* is ticked, also one the Annotator cannot read ("felled
+   2019", "~40%"; `_text`). A status typed there counts in `death`. A property of 0 to 1 gets fractions (`as_fraction`);
+   for any other range that the answers do not fit in, the window asks (`_widen`, `_to_slider`).
+The outline followed is the one on the image the user picks, else the one followed before, else the one drawn first by
+hand (the oldest `last_modified` without `found_by` or a "redraw status"). `estimate` gives the price before anything is sent (`PICTURE_TOKENS`, `ANSWER_TOKENS`… are from real answers).
+The fields are in `crown_annotator.DEFAULT_FIELDS`; `<project>/crown_annotator.json` (version 3) keeps what is set in the
+window. A flight of raw frames can be a date: `raw_frames.stitch_for_annotator` puts the crown together. The tests
+(`canopie/qc/test_crown_series.py`, `test_crown_annotator.py`) call no model.
 
 **Outline crowns with Claude** (`crown_outliner.py`, no Qt; window `crown_outliner_dialog.py`; Modules
 menu): a vision model finds the trees, Smart Canopy draws their edges. The engine works in raw file px.
@@ -265,7 +414,7 @@ menu): a vision model finds the trees, Smart Canopy draws their edges. The engin
    pixels. `look_of` / `make_photo` stretch the colours and even out the light. The example picture is
    the spot with the most crowns drawn by hand (6 or more); from 20 on, their widths are told too.
 2. `ask_claude` sends each picture once, over HTTPS (`_ask_api`) or through `claude -p` and its Read tool
-   (`_ask_cli`), which compresses a picture to about 500 KB first. Key and login are `crown_annotator`'s.
+   (`_ask_cli`), which compresses a picture to about 500 KB first. Key and login: *Claude connection* above.
    Answers are kept in `<project>/crown_outliner_cache`, by picture, text, model and effort.
 3. `trace_clicks` runs `canopy_tracer.select_canopy` for each tree, with a brush of 0.6 x a user's and the
    clicks of the trees around it erased. `merge_seams` keeps a tree marked in two pictures once,
@@ -370,14 +519,18 @@ What it decides when a project is opened (`ProjectTab._restore_saved_roots`):
 - Mappings of the first versions (no `folder1`/`folder2`) say nothing about images: groups or folders do.
 
 A polygon's `root` is that number too, and `load_polygons` hides a polygon whose number is not its
-image's. The number in a file can be out of date, so it is set from the image when a project is opened,
-and when the filter, a batch size or a folder changes the roots (`_number_polygons_by_image`; lazy
-records pin it).
+image's. The number in a file, and in `_overview.json`, is that of the day it was written: no file is
+written when the filter, a batch size or a folder changes the roots (32,000 files took 14 minutes; the
+virus scanner of Windows checks each one when it is first opened). The numbers in memory are set from the
+images then, and when a project is opened (`_number_polygons_by_image`; lazy records pin it). So **what
+reads a polygon file takes the number of its image, never the one in the file** (`_sidecar_root_id`;
+`_images_of_polygon_files` says which image a file is of).
 
 Polygons are filed under the whole path of their image. Those in a folder that is not the project's any
 more go to its image of the same file name (`_polygons_by_image`): after "Change Folders Path", and at
 opening, because `_overview.json` can name another folder than `project.json` does (Ctrl+Q writes the
-first, but the folder only a save of the project).
+first, but the folder only a save of the project). Layers and viewer alignments are filed under whole
+paths too: `_images_moved` takes them along when the folder is changed.
 
 ## Threading model
 
@@ -400,6 +553,21 @@ first, but the folder only a save of the project).
 - **Cross-thread safety**: polygons are deep-copied (`_snapshot_polygons_by_group`) before
   export; all Qt widget updates are marshaled to the main thread via signals (see the
   status-bar logging handler in `main_window.py`).
+- **A worker's class, and the QObject with its signals, belong at module level**, not inside the function that starts
+  the worker. A class made there is garbage as soon as its worker is done; when Python cleans up before a queued
+  message of it was delivered, the delivery is an access violation, with nothing but `processEvents` in the trace (the
+  slider's thumbnails: `_ThumbWorker`, `test_remove_image.py`).
+- **A loader says `done_one` once.** The progress window of a project that opens handles events while it is counted
+  (`QProgressDialog.setValue()` of a modal window does that), so a second one of the same loader is answered inside the
+  first, and with it the end of the loader's signals object, whose thread is already gone. PyQt then frees the hidden
+  receiver of the signal twice: `abort()` in `QObject::~QObject`, no Python line, no message. Holds for any object that
+  ends in another thread and sends one signal more than once to a slot that runs the event loop.
+  After a cancel (`stop_event`) the first `done_one` ends the load, so the next root does not wait for images the
+  cancelled one still reads (`load_image_group`, `test_root_slider.py`).
+- **An image loader does not ask pyproj itself** (`shapefile_io._asked_by_python`). A thread of Qt's pool loses Python's
+  side of it after every job. pyproj 3.7, the newest for Python 3.10 and 3.11, frees its context with that and keeps the
+  pointer for the thread: the next question from there is an access violation. What runs in a `QRunnable` asks through
+  `wkt_for_epsg` or `_crs_by_name`, or wraps its question the same way. A `QThread` that runs once may ask by itself.
 
 ## Performance & caching
 
@@ -570,6 +738,10 @@ remote profile never uses memmap and always loads as a viewer/editor preview
 Size, transform and EPSG come from the remote header too (`shapefile_io._tiff_open_target`
 inside `_raw_image_dims` / `get_geotiff_transform` / `epsg_from_geotiff`), so the polygon basis
 is the full raster, never the preview, and the canopy finder reads `.cogref` window by window.
+A pointer whose server answered that the file is not there (404, 410) is remembered (`remote_raster.gone(path)`, by the
+pointer's path and time): `load_image_group` shows the other images without waiting for it and asks again beside them.
+For `GONE_S` (a minute) `open_pointer` gives that answer without asking, whoever wants the image; `gone(path,
+ask_again=True)` and `forget_outages()`, for what the user does to try again, end that.
 Data portals: `remote_portal.py` (no Qt, no GDAL) finds a Hub site's org, searches it and classifies
 items as stream / download / vector, downloads (zip-slip safe) and turns feature services (GeoJSON
 pages), GeoPackages (sqlite3 + Shapely WKB) and GeoJSON into shapefiles; `portal_finder_dialog.py` is
@@ -649,9 +821,10 @@ distortions) are aligned for DISPLAY and POLYGON PLACEMENT only: nothing is resa
 reprojected.
 
 - **UI:** the tiny ⌖ button beside **Fix** on the zoom bar (`_ZoomBar._btn_align`, menu built
-  by `_build_align_menu`): *Align viewers to this image…*, Use alignment, Show matches, Clear.
-  `AlignmentDialog` has the options and starts on **Match**:
-  - images: this root or all roots (`ProjectTab._view_align_target_fps`);
+  by `_build_align_menu`): *Align viewers to this image…*, *Align the layers of this viewer…*, Use
+  alignment, Show matches, Clear. `AlignmentDialog` has the options and starts on **Match**:
+  - images: this root or all roots (`ProjectTab._view_align_target_fps`), or the layers of the viewer:
+    `layer_align.LayerAlignment`, a subclass, then takes the window's place (`take_over`);
   - spots: automatic (`view_alignment.pick_spots` on the in-memory preview, inside the overlap
     of the target footprints; a grid of cells for many spots), clicked
     (`view_alignment_dialog.ClickSpotsMode`), or the user's polygons on the reference
@@ -687,6 +860,10 @@ reprojected.
     the post-.ax frame and anisotropic after a crop, while raw pixels survive later .ax edits.
   - Any two members map through the reference (`AlignmentSets.chain` → `chain_apply`).
   - An image belongs to one alignment: a new one replaces older sets holding its images.
+  - `ProjectTab._alignment_sets()` reads them once and writes them all back at each change, so `load_project` and
+    `reset_data_structures` forget them first: with those of another project in the tab, the file would lose its own.
+    `save_project` takes them to the new folder (`_alignments_saved_as`). An unsaved tab's `global.ax` is the one in the
+    working directory, which all of them share, so from there only those of the project's images go along.
   - Records ↔ raw: `record_to_raw_pts` / `raw_to_record_pts` through each file's `.ax`
     (`ax_geometry`).
 - **Views:** an ANCHOR on the ProjectTab (`_view_align_anchor`: the view centre in reference
@@ -712,6 +889,93 @@ reprojected.
 - **Not done:** a coarse pre-pass for misregistration beyond the search radius (use a larger
   radius, or correct a few spots by hand and *Re-match with this fit*).
 
+### Layers over an image
+
+A viewer shows one image; `viewer_layers_dialog.ViewerLayers` (one per tab, `ProjectTab.viewer_layers()`, made when
+first asked for) draws others over it. The image under them stays the viewer's image: polygons, `.ax` and the rows of an
+export go by `viewer.image_data.filepath`, and no layer changes them. A layer adds a stretch and bands of its own, and
+values measured on its own pixels.
+
+- **Kept** in `<project>/viewer_layers.json` (`LayerStore`): per image its layers, top first, with path, shown and
+  opacity, and what the user set: `bands`, `stretch` (one for each choice of bands), `align`. Not in `global.ax`: that
+  file is also read as the `.ax` of an image that has none. A tab without a project folder has them in memory until its
+  first save (`saved_as`). Closing the tab writes what waits.
+- **Where a layer goes** (`viewer_layers.place`, a `Placement`), the first that holds:
+  1. its own alignment on this image (`layer["align"]`, a warp of `view_alignment.py`; `layer_align.py`);
+  2. an enabled viewer alignment of the two images;
+  3. both georeferences, any two CRS (pyproj);
+  4. for a raw frame, the DSM (`dsm_geometry.overlay_on` with `frame_shift_cfg`: Find canopy's DSM, the Annotator's, or
+     one beside the mosaic, see `dsm_for`), else its GPS footprint (`how` "gps": approximate);
+  5. when one of the two has no place in the world, the frame: pixel on pixel, or stretched to an image of the same
+     shape ("frame"); else in the middle, to be aligned from there ("loose": seen, never measured).
+
+  Two georeferences that cannot be related give a `LayerError`: the layer is listed with the reason, and not drawn
+  somewhere by guess. Everything is worked out in the frame after the `.ax` of the image under it, so a crop or a
+  rotation carries the layers along.
+- **Where a file says it is**: `raster_reader.geo_transform` (tie point and scale, or the matrix of a rotated GeoTIFF;
+  coordinates of a pixel's corner or of its middle) and `shapefile_io.geotiff_crs` (by code, else by the name or the
+  definition in the file). Find canopy, the shapefile, the map, the random shapes and the layers all read it there.
+- **Aligned** by `layer_align.LayerAlignment`, for one layer or all of them, shown or not. `ViewerLayers.whereabouts` says
+  where each lies (`Laid`), the hidden ones by their headers only. One without a place is looked for by the features of
+  the two pictures first (`first_guess`), and from `PARTS` shared parts on it is laid by these. Layers over the same part
+  of the image have their spots in common, others their own (`_together`; a spot's `only` names the files it is searched
+  in), and each has its own search radius (`_cfg_of`). The result is `layer["align"]`: the viewers' sets are not touched.
+- **On screen**: a name pressed in a list shows that layer alone (`select`), its box adds it (`set_visible`), and `add`
+  puts new ones hidden in the list and selects the first. Nothing is read of a hidden layer: `told` and
+  `projection(read=False)` say what is known. One seen before is put back from `_kept` in the same turn (`_at_once`),
+  while a thread looks whether its file is still the same.
+- **Drawn** as items at Z 0.55-0.74 (`LayerItem`): over the image and its sharp tile, under Find canopy's frames (0.75)
+  and the polygons (1). Read in two threads, from the coarsest overview that is fine enough: `MAX_PIXELS` for all of a
+  layer, and beyond `FULL` = 8 shown layers they share the memory of eight (`pixels_each`). Zoomed in, the part on screen
+  is read again as fine as the screen (`_sharpen`). The last pictures are kept, each with its last fine part
+  (`_Drawn.last_part`), so a root shown again has its layers at once; the values last read are kept as well, so another
+  stretch needs no file.
+- **Look**: the bands and stretch of the file's own window when it is an image of the project, else those a window opening
+  it would have, until the user sets others. One layer of an image is the active one (`ViewerLayers.active`: the one
+  pressed, else the top one shown). `ImageViewer.bar_target` then holds its `layer_look.LayerLook`, on which the stretch
+  bar, the band buttons, "stretch to view" and the Stretch window act; None is the image itself. Edits of the layer's
+  `.ax` are not drawn.
+- **Measured** (`layer_values.py`). `jobs()` carries each polygon through the `Placement` to the layer's own pixels and
+  hands (group, layer's file, record) to `process_polygon`, like any other image: nothing is resampled. `label_rows` signs
+  the rows with the polygon's own File Name, Object ID and centroid, and with `Layer`, `Layer Folder`, `Layer Placement`;
+  the image's own rows have these empty. Tables with one row for a polygon or a pixel have the layers in columns `L1_...`:
+  the shapefile (`into_shapes`) and the ML manager's CSV (`Beside`). All layers in the list are measured, hidden ones too,
+  except "loose" ones and missing files, which the message after the export names. A layer that is an image of the project
+  is read with its `.ax`; another file has none, whatever `.ax` its name would find (`ProjectTab._read_as_layer`).
+- **Inspect** (`ViewerLayers.inspected`): under a moving mouse the values come from the pictures in memory; after a click
+  the files are read in a thread, at the exact pixel.
+- **The list on the viewer** (`layers_panel.LayersPanel.of(viewer)`): one `LayerLine` (box, name, opacity) per layer in
+  a scrolling list, a `Section` for each owner. Find canopy and the Annotator fill *Raw frames*
+  (`CanopyFinderDialog._overlay_ticks`; those overlays are not saved), `ViewerLayers` fills *Added layers*. Anything else
+  laid over a viewer should get a section there, not widgets of its own.
+- **Not done:** band math between an image and its layers, training on the bands of a layer, drawing polygons on a layer,
+  layers in the thumbnails and in *Export Project Images*.
+  World files (`.tfw`) and GeoTIFFs with ground control points only are not read as georeferences.
+
+**Images dropped on a tab.** Viewers take no drops (`setAcceptDrops(False)`), so Qt hands them to the `ProjectTab`, which
+finds the viewer under the pointer. `ProjectTab._open_dropped` asks with `DroppedImagesDialog`: add to the root
+(`add_images_to_root`), inside a viewer (`ViewerLayers.add_and_tell`), or open in place of what is there.
+
+**An image taken out** (`remove_image.remove`, from the ✕ over a window or its menu, always after a question;
+`ProjectTab.remove_viewer`) leaves the lists of its root, and its window goes while the others stay as they are. One undo step brings it back. After any change
+of the roots or their images call `remove_image.changed(tab, images)`: it renews what is derived from the lists,
+`root_mapping.json` too (a project opens with what that file lists), and gives the polygons the number their root has now.
+`load_polygons` hides a polygon whose number is not that of its image's root.
+
+**A project in its own window** (`own_window.py`; F11, or ❐ beside the name of an image). The ProjectTab itself moves into
+an `OwnWindow`, with its toolbar, its keys and its viewers, and each image of the root becomes a tab (`Pages`). In the main
+window a `StandIn` keeps its place.
+- `MainWindow.tab_widget` gives out the project in the place of its stand-in (`widget`, `currentWidget`, `indexOf`). Go over
+  the projects with these, not over the children of the tab widget.
+- After a change of `viewer_widgets` call `own_window.place(project)`: it puts the images into the grid or into the tabs.
+- The images lie on top of each other, each as large as the window, so what fits, aligns or shares the views works on them as
+  in the grid. To Qt the covered ones are visible as well. They are disabled: the image the user looks at is
+  `isVisible() and isEnabled()`, and a covered one reads its sharp detail when it comes to the front. Where something begins
+  on a viewer, or is to be seen on some, call `own_window.to_front(*viewers)`: the first of them comes to the front, unless
+  one of them is there already.
+- `_ZoomBar._fixed_zoom` stays the zoom of the grid. A viewer there shows `viewer.fix_scale` times that, so that a project in
+  the main window beside it shows the same part of its images.
+
 ## Where to start for common tasks
 
 | Task | Start here |
@@ -720,6 +984,15 @@ reprojected.
 | Change how images are grouped into roots | `ProjectTab.open_folder` / `load_*_images_from_folder`, root offset logic |
 | Change polygon drawing/editing UX | `image_viewer.py` (`EditablePolygonItem`, `start_drawing_with_group_name`, mouse events) |
 | Change what Claude is told or shown when it outlines crowns | `crown_outliner.instructions` / `picture_image` / `example_image`; compare on hand-drawn crowns before and after (see "Outline crowns with Claude" under Polygons) |
+| Change what Claude is asked about a crown on its dates (Annotate crowns) | `crown_series.question_text`, `crown_annotator.DEFAULT_FIELDS`; compare with hand-checked crowns before and after (the results are in the docstring of `crown_series.py`) |
+| Lay something over the image of a viewer, or change how that is listed | `layers_panel.LayersPanel` / `LayerLine` (the list), `viewer_layers_dialog.ViewerLayers` (layers kept in the project), `viewer_layers.place` (where the pixels go); see "Layers over an image" |
+| Change what is measured on layers, or how an export names them | `layer_values.py` (`jobs`, `label_rows`, `into_shapes`, `Beside`), called from `ProjectTab._layer_jobs`; compare with the pixels of the layer's own file, as `test_layer_values.py` does |
+| Change how a layer is stretched, or aligned to its image | `layer_look.LayerLook`; `layer_align.LayerAlignment` (by its spots), `layer_align.PlaceByHand` |
+| Read the georeference of a GeoTIFF | `raster_reader.geo_transform`, `shapefile_io.geotiff_crs`; `canopy_finder.georef` has both |
+| Take an image or a root out of a project | `remove_image.py`; after changing the lists of roots yourself, `remove_image.changed` |
+| Put the images of a root on screen in another way | `own_window.py`: `place` (the grid or the tabs), `Pages` (the tabs) |
+| Change what dropping images does | `ProjectTab._open_dropped`, `dropped_images.DroppedImagesDialog` |
+| Change how the lists of polygons behave | `polygon_list.PolygonList` (every window but the Polygon Manager and the Annotator); what is selected with what: `rows_picked`, `highlight_rows` in `polygon_manager.py` |
 | Add/adjust an image edit | `image_editor_dialog.py` + `ProjectTab.apply_aux_modifications` / `_apply_ax_to_raw` + `.ax` schema |
 | Add a vegetation index / band function | `utils.py` (add helper + expose in `__all__`) and/or `performance.FastBandMathEngine` |
 | Change CSV/EXIF/thumbnail export | export worker classes + `save_polygons_to_csv` / `extract_exif_to_csv` / `save_all_thumbnails` in `project_tab.py` |
@@ -731,4 +1004,4 @@ reprojected.
 | Find canopy: where a crown starts the search in another image | `canopy_finder.find_in_target` (the `A0` / `geo_pts` prior); with a DSM, `dsm_geometry.dsm_prior` replaces it when either side is a raw EXIF frame (falls back to the flat footprint on any failure, noted in the result message) |
 | A raw frame's GPS error vs an orthomosaic | `dsm_geometry.frame_correction` (whole-frame StackReg + exhaustive on the overlay; trusted when both agree) → `frame_shift_cfg` puts it in `cfg["camera_shift"]`, which `camera_for` applies; `find_in_target` calls it for raw↔GeoTIFF pairs when `frame_align` is on. A shift at the edge of the window is searched again with twice `frame_align_margin_m`. `dsm_prior` projects the crown as one surface at `crown_height` (median DSM inside the outline; `cfg["dsm_rigid"]`). `find_in_target` keeps both outlines (`extra["registered_pts"]`, `geo_pts`); with `cfg["dsm_aligned_projection"]` (off) `_aligned_projection` makes an aligned frame's projection the outline. `_dsm_search` narrows angle / scale / radius for a DSM camera; on an aligned frame a registration further than `dsm_aligned_max_move_m` from the projection is replaced by it. `frame_shift_cfg` falls back to `cfg["frame_align_ortho2"]` (the DSM section's mosaic) moved by `ortho_offset`; `view_angle` (`extra["view_deg"]`) ranks frames in `CanopyFinderDialog._frame_rank` (aligned, share inside, kind, view, score). Low-score crowns keep the DSM projection (`extra["dsm_kept"]`); `CanopyFinderDialog._anchor_results` then moves them by agreeing votes of the same frame (never an aligned projection); `use_outline` switches a row between the two outlines |
 | Lay a raw frame over an orthomosaic | `dsm_geometry.overlay_on` (backward mapping ortho px -> DSM z -> camera, z-buffer occlusion mask) + `CanopyFinderDialog.overlay_row` / `_on_overlay` (pixmap item parented to the ortho viewer's `_image`, else a GeoTIFF) |
-| Verify a change touching pixel values/export | `canopie/qc/` — the one permanent regression suite here, see the skill's "QC test suite" section and `python -m canopie.qc.which_tests <files>` |
+| Verify a change touching pixel values/export | `canopie/qc/` — the one permanent regression suite here, see the skill's "QC test suite" section and `python -m canopie.qc.which_tests <files>`. The tests never see the user's settings: `conftest._RunSettings` stands for `QSettings`, in files of the run |

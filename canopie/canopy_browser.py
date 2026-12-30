@@ -33,7 +33,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import canopy_finder as CF
 from . import canopy_finder_dialog as D
-from . import remote_raster
+from . import remote_raster, size_editor
 
 
 def _qpixmap(u8):
@@ -144,8 +144,8 @@ class CanopyTile(QtWidgets.QGraphicsView):
     The outline is edited here with the tools of a grid viewer, under the same
     names and keys:
       * drag inside it to move it (outside: pan);
-      * - / + shrink / grow it one step (ProjectTab.resize_selected_polygons'
-        own step and geometry -- CanopyBrowser._resize_outline);
+      * - / + make it one step smaller / larger, its shape kept, as they do in
+        a viewer (CanopyBrowser._resize_outline);
       * "Edit this polygon": draw it again -- click to place vertices or drag
         to trace, double-click or Enter ends, Backspace takes the last vertex
         back, Esc keeps the old outline. Shift + click starts it, as in a viewer;
@@ -1386,27 +1386,16 @@ class CanopyBrowser(QtWidgets.QWidget):
         return next((w for t, w in self.tiles if t is tile), None)
 
     def _resize_outline(self, tile, sign):
-        """- / + : shrink or grow a tile's outline one step, as the keys do on
-        a selected polygon in a viewer (ProjectTab.resize_selected_polygons):
-        the same step (polygon_resize_step) and the same geometry
-        (shrink_or_swell_shapely_polygon). True if the outline changed."""
-        e = tile.entry
-        pts = [(float(x), float(y)) for x, y in np.asarray(e["pts"], np.float64).reshape(-1, 2)]
+        """- / + : a tile's outline one step smaller or larger, its shape kept:
+        what the keys do on a selected polygon in a viewer
+        (ProjectTab.resize_selected_polygons). True if the outline changed."""
+        pts = np.asarray(tile.entry["pts"], np.float64).reshape(-1, 2)
         if len(pts) < 3 or tile.drawing() or not self.outline_tools:
-            return False                    # (a grown outline has other vertices: see outline_tools)
-        step = float(getattr(self.pt, "polygon_resize_step", 0.07) or 0.07)
-        fn = getattr(self.pt, "shrink_or_swell_shapely_polygon", None)
-        if fn is None:
-            from .project_tab import ProjectTab
-            fn = lambda p, factor, swell: ProjectTab.shrink_or_swell_shapely_polygon(  # noqa: E731
-                None, p, factor=factor, swell=swell)
-        new = fn(pts, factor=step, swell=sign > 0)
-        new = [(float(x), float(y)) for x, y in (new or [])]
-        if len(new) > 3 and new[0] == new[-1]:
-            new = new[:-1]                  # shapely closes the ring; outlines here are open
-        if len(new) < 3 or new == pts:
             return False
-        return tile.set_points(new)
+        factor = size_editor.step_factor(sign, getattr(self.pt, "polygon_resize_step", size_editor.STEP))
+        if factor < 1 and float(np.ptp(pts, axis=0).max()) * factor < 1.0:
+            return False                    # smaller than a pixel
+        return tile.set_points([(float(x), float(y)) for x, y in size_editor.scaled(pts, factor)])
 
     def _on_drawing_changed(self, tile):
         box = self._tile_box(tile)
@@ -1708,10 +1697,10 @@ class CoverageWindow(QtWidgets.QDialog):
         self.view.doubleClicked.connect(self._open)
         lay.addWidget(self.view, 1)
         bar = QtWidgets.QHBoxLayout()
-        self.tick_btn = QtWidgets.QPushButton("Tick these crowns")
-        self.tick_btn.setToolTip("Tick the crowns listed here in the Find canopy window and untick the "
-                                 "others: Find then searches only them")
-        self.tick_btn.clicked.connect(self._tick)
+        self.select_btn = QtWidgets.QPushButton("Select these crowns")
+        self.select_btn.setToolTip("Select the crowns listed here, and no others, in the Find canopy window: "
+                                   "Find then searches only them")
+        self.select_btn.clicked.connect(self._select)
         self.again_btn = QtWidgets.QPushButton("Check again")
         self.again_btn.setToolTip("Look again at what the project holds now")
         self.again_btn.clicked.connect(self._again)
@@ -1720,7 +1709,7 @@ class CoverageWindow(QtWidgets.QDialog):
         self.copy_btn.clicked.connect(self.copy_rows)
         close = QtWidgets.QPushButton("Close")
         close.clicked.connect(self.close)
-        bar.addWidget(self.tick_btn); bar.addWidget(self.again_btn); bar.addWidget(self.copy_btn)
+        bar.addWidget(self.select_btn); bar.addWidget(self.again_btn); bar.addWidget(self.copy_btn)
         bar.addStretch(1); bar.addWidget(close)
         lay.addLayout(bar)
 
@@ -1756,12 +1745,12 @@ class CoverageWindow(QtWidgets.QDialog):
         if self.cov and len(rows) != len(cov["rows"]):
             text += f"  Showing {len(rows):,} of {len(cov['rows']):,}."
         self.summary.setText(text)
-        self.tick_btn.setEnabled(bool(rows))
+        self.select_btn.setEnabled(bool(rows))
         self.copy_btn.setEnabled(bool(rows))
 
-    def _tick(self):
-        if hasattr(self.dlg, "tick_only"):
-            self.dlg.tick_only(self.shown_groups())
+    def _select(self):
+        if hasattr(self.dlg, "select_only"):
+            self.dlg.select_only(self.shown_groups())
 
     def _again(self):
         if hasattr(self.dlg, "check_coverage"):

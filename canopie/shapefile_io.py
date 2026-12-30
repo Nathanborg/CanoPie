@@ -6,6 +6,8 @@ import math
 import json
 import hashlib
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from collections import OrderedDict
 import functools
@@ -25,7 +27,22 @@ _WGS84_GEOGCS = ('GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",'
                  'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]')
 
 
+def _asked_by_python(ask):
+    """An image loader has its questions to pyproj asked by a thread of Python's own.
+
+    A thread of Qt's pool loses Python's side of it after every job. pyproj 3.7 frees its data for the thread with that,
+    but keeps the pointer: the next question from the same thread ended the program. (3.8 does not.)"""
+    @functools.wraps(ask)
+    def asked(*args):
+        if threading.current_thread() is threading.main_thread():
+            return ask(*args)
+        with ThreadPoolExecutor(1) as one:
+            return one.submit(ask, *args).result()
+    return asked
+
+
 @functools.lru_cache(maxsize=128)
+@_asked_by_python
 def wkt_for_epsg(code):
     """
     Best-effort WKT for an EPSG code, for writing the ``.prj`` sidecar.
@@ -102,6 +119,64 @@ def _tiff_open_target(filepath):
     return open_pointer(filepath) if is_cogref(filepath) else filepath
 
 
+def geotiff_crs(keys):
+    """(EPSG code or None, WKT or None) of the coordinate system the keys of a GeoTIFF name (raster_reader.geo_keys).
+
+    A projected one wins over the geographic one it is made on; that one is never given in its place, its coordinates
+    are degrees. One without a code (32767, "user defined") is looked for by what the file calls it."""
+    names = lambda projected, *which: next(
+        (c for c in (_crs_by_name(str(keys.get(k) or ""), projected) for k in which) if c[1]), (None, None))
+    code = keys.get(3072)                                   # ProjectedCSTypeGeoKey
+    if code and code != 32767:
+        return int(code), wkt_for_epsg(code)
+    if code or keys.get(1024) == 1 or keys.get(3073):       # projected (GTModelTypeGeoKey, its citation)
+        return names(True, 3073, 1026)
+    code = keys.get(2048)                                   # GeographicTypeGeoKey
+    if code and code != 32767:
+        return int(code), wkt_for_epsg(code)
+    return names(False, 2049, 1026) if code else (None, None)
+
+
+@functools.lru_cache(maxsize=64)
+@_asked_by_python
+def _crs_by_name(text, projected):
+    """(EPSG code or None, WKT or None) of what a GeoTIFF calls its coordinate system: "WGS 84 / UTM zone 17N", ArcGIS's
+    "PCS Name = WGS_1984_UTM_Zone_17N", or a whole definition ("ESRI PE String = PROJCS[...]", "+proj=...")."""
+    plain = lambda s: re.sub(r"[^a-z0-9]", "", str(s).lower())
+    for part in text.split("|"):
+        part = part.split(" = ", 1)[-1].strip()
+        if not part:
+            continue
+        try:
+            import pyproj
+            crs = pyproj.CRS.from_user_input(part)
+            if bool(crs.is_projected) != projected:
+                continue
+            wkt = crs.to_wkt("WKT1_ESRI") or crs.to_wkt("WKT1_GDAL") or crs.to_wkt()
+            # a name has to be the very one: pyproj also finds similar ones
+            if "[" in part or part.startswith("+proj") or plain(part) in (plain(crs.name), plain(wkt.split('"')[1])):
+                code = crs.to_epsg()
+                return code, (wkt_for_epsg(code) if code else None) or wkt
+        except Exception:
+            continue
+    return None, None
+
+
+@functools.lru_cache(maxsize=128)
+def crs_name(crs):
+    """What to call a coordinate system, an EPSG code or a WKT: "WGS 84 / UTM zone 17N (EPSG:32617)"."""
+    if not crs:
+        return ""
+    try:
+        import pyproj
+        name = pyproj.CRS.from_user_input(crs).name
+    except Exception:
+        name = ""
+    if isinstance(crs, str):
+        return name if name.lower() not in ("", "unknown", "unnamed") else "a projection of its own, without a name"
+    return f"{name} (EPSG:{crs})" if name else f"EPSG:{crs}"
+
+
 def epsg_from_geotiff(filepath):
     """Return the EPSG code declared in a GeoTIFF's GeoKeyDirectory, or None."""
     from .remote_tiles import is_tile_pointer, georef
@@ -111,20 +186,9 @@ def epsg_from_geotiff(filepath):
         except Exception:
             return None
     try:
+        from .raster_reader import geo_keys
         with tifffile.TiffFile(_tiff_open_target(filepath)) as tif:
-            gk = tif.pages[0].tags.get('GeoKeyDirectoryTag')
-            if not gk:
-                return None
-            keys = gk.value
-            # ProjectedCSTypeGeoKey (3072) wins over GeographicTypeGeoKey (2048).
-            found = None
-            for i in range(4, len(keys), 4):
-                key_id, _loc, _count, value_offset = keys[i:i + 4]
-                if key_id == 3072 and value_offset:
-                    return int(value_offset)
-                if key_id == 2048 and value_offset and found is None:
-                    found = int(value_offset)
-            return found
+            return geotiff_crs(geo_keys(tif.pages[0].tags))[0]
     except Exception:
         return None
 
@@ -439,7 +503,7 @@ def write_shapefile(features, output_path, crs_wkt=None, shape_type=5, legend_pa
 
 def get_geotiff_transform(filepath, strict=False):
     """
-    Extract affine transform from GeoTIFF using tifffile.TiffFile.
+    Extract affine transform (raster_reader.geo_transform) and CRS WKT from GeoTIFF using tifffile.TiffFile.
 
     (None, None) for a file without a georeference -- and, unless `strict`,
     also for a file that could not be read. `strict`: a file that could not
@@ -457,44 +521,16 @@ def get_geotiff_transform(filepath, strict=False):
                 raise
             return None, None
     try:
+        from .raster_reader import geo_keys, geo_transform
         with tifffile.TiffFile(_tiff_open_target(filepath)) as tif:
             tags = tif.pages[0].tags
-            
-            model_tiepoint = tags.get('ModelTiepointTag')
-            model_pixel_scale = tags.get('ModelPixelScaleTag')
-            
-            if model_tiepoint and model_pixel_scale:
-                tp = model_tiepoint.value
-                scale = model_pixel_scale.value
-                
-                I, J, K, X, Y, Z = tp[0], tp[1], tp[2], tp[3], tp[4], tp[5]
-                scale_X, scale_Y, scale_Z = scale[0], scale[1], scale[2]
-                
-                origin_x = X - I * scale_X
-                origin_y = Y + J * scale_Y
-                
-                transform_list = [origin_x, scale_X, 0, origin_y, 0, -scale_Y]
-                
+            keys = geo_keys(tags)
+            transform = geo_transform(tags, keys)
+            if transform:
                 # Resolve the CRS through wkt_for_epsg (pyproj / table / UTM formula)
                 # instead of the old EPSG:4326-only lookup, which left every
                 # projected raster without a .prj sidecar.
-                crs_wkt = None
-                geo_key_dir = tags.get('GeoKeyDirectoryTag')
-                if geo_key_dir:
-                    keys = geo_key_dir.value
-                    epsg_geog = None
-                    for i in range(4, len(keys), 4):
-                        key_id, tiff_tag_location, count, value_offset = keys[i:i+4]
-                        if key_id == 3072 and value_offset:      # ProjectedCSTypeGeoKey
-                            crs_wkt = wkt_for_epsg(value_offset)
-                            if crs_wkt:
-                                break
-                        elif key_id == 2048 and value_offset and epsg_geog is None:
-                            epsg_geog = value_offset             # GeographicTypeGeoKey
-                    if crs_wkt is None and epsg_geog is not None:
-                        crs_wkt = wkt_for_epsg(epsg_geog)
-
-                return transform_list, crs_wkt
+                return transform, geotiff_crs(keys)[1]
     except Exception as e:
         logging.warning(f"Failed to read GeoTIFF transform for {filepath}: {e}")
         if strict:
@@ -897,9 +933,18 @@ def _raw_image_dims_cached(filepath, _version):
             pass
     if ext == '.cogref':
         raise _RemoteDimsUnread(filepath)
+    if ext not in ('.tif', '.tiff'):
+        # A photo tells its size in its header: decoding it for that took 4 s for a 128 MP JPEG, in the interface.
+        # (Its pixels as they are stored: the rotation some cameras ask for in the EXIF is not applied to any image here.)
+        try:
+            from PIL import Image
+            with Image.open(filepath) as im:
+                return int(im.size[1]), int(im.size[0])
+        except Exception:
+            pass
     try:
         import cv2
-        img = cv2.imread(filepath)
+        img = cv2.imread(filepath, cv2.IMREAD_UNCHANGED)
         if img is not None:
             return int(img.shape[0]), int(img.shape[1])
     except Exception:

@@ -423,7 +423,7 @@ def test_select_group_in_viewers_is_always_pan_only_even_for_a_real_polygon(view
     pm.list_widget = None  # not touched by center=False path below
 
     before = v.transform().m11()
-    pm._select_group_in_viewers("g0", additive=False, center=True)
+    pm._select_group_in_viewers("g0", center=True)
 
     assert v.transform().m11() == before, (
         "clicking a group in the list changed zoom -- it must only pan")
@@ -505,7 +505,7 @@ def test_multi_viewer_fanout_pans_every_viewer(viewer_factory, monkeypatch):
 
     m11_a_before, m11_b_before = v_a.transform().m11(), v_b.transform().m11()
 
-    pm._select_group_in_viewers("g0", additive=False, center=True)
+    pm._select_group_in_viewers("g0", center=True)
 
     # Loose tolerance deliberately: scrollbar/viewport rounding near a
     # boundary can land centerOn a little off pixel-perfect center (same

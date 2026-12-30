@@ -25,6 +25,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import canopy_finder as CF
 from . import canopy_finder_dialog as D
+from . import own_window
 from . import view_alignment as VA
 
 __all__ = ["AlignmentDialog", "PolygonRefitDialog", "ClickSpotsMode"]
@@ -72,6 +73,8 @@ class AlignmentDialog(QtWidgets.QDialog):
     #: a spot is its four corners, matched one for one (refit): the browser
     #: does not offer the tools that give an outline other vertices
     browser_outline_tools = False
+    #: what is aligned
+    OF = "image"
 
     def __init__(self, pt, ref_viewer, target_fps=None, spot_scene_pts=None, cfg=None):
         super().__init__(pt, QtCore.Qt.Window)
@@ -118,6 +121,31 @@ class AlignmentDialog(QtWidgets.QDialog):
             return [t["fp"] for t in self.targets]
         return self.pt._view_align_target_fps(self.ref_fp, all_roots=self.scope.currentData() == "all")
 
+    def _layers_there(self):
+        """The layers over this image, to be chosen like the other images: [(text, "layer:" + key, or "layer:" for
+        all of them)]."""
+        pt = self.pt
+        return pt.viewer_layers().choices(self.ref_viewer) if hasattr(pt, "_has_layers") and pt._has_layers() else []
+
+    def _on_scope(self):
+        what = str(self.scope.currentData())
+        if not what.startswith("layer:"):
+            self._update_info()
+        elif not self.pt.viewer_layers().align(self.ref_viewer, self.ref_fp, what[6:] or None, start=False, like=self):
+            self.scope.setCurrentIndex(0)        # (they were taken off meanwhile)
+
+    def take_over(self, other):
+        """The place on screen and the settings of `other`, a window this one takes the place of (viewers are aligned
+        in one, layers in another: layer_align.LayerAlignment)."""
+        for name in ("scope", "source", "fit_mode", "method"):
+            box = getattr(self, name)
+            i = box.findData(getattr(other, name).currentData())
+            if i >= 0:
+                box.setCurrentIndex(i)
+        for name in ("n_spots", "radius"):
+            getattr(self, name).setValue(getattr(other, name).value())
+        self.setGeometry(other.geometry())
+
     def set_source(self, kind):
         i = self.source.findData(kind)
         if i >= 0:
@@ -135,7 +163,9 @@ class AlignmentDialog(QtWidgets.QDialog):
         except Exception:
             n = len(self.targets)
         self.info.setText(f"Reference: <b>{os.path.basename(self.ref_fp)}</b> — {n} image(s) to align. "
-                          "Choose the spots and press <b>Match</b>.")
+                          "Choose the spots and press <b>Match</b>."
+                          + (" The layers of this viewer can be chosen under <b>Images</b>."
+                             if not n and self.scope.count() > 2 else ""))
 
     # ---------------- UI ----------------
     def _build_ui(self):
@@ -147,8 +177,11 @@ class AlignmentDialog(QtWidgets.QDialog):
         self.scope = QtWidgets.QComboBox()
         self.scope.addItem("This root", "root")
         self.scope.addItem("All roots", "all")
-        self.scope.setToolTip("Align the other images of this root, or every image of the project, "
-                              "to this image")
+        for text, what in self._layers_there():
+            self.scope.addItem(self.fontMetrics().elidedText(text, QtCore.Qt.ElideMiddle, 280), what)
+            self.scope.setItemData(self.scope.count() - 1, text, QtCore.Qt.ToolTipRole)
+        self.scope.setToolTip("Align the other images of this root, every image of the project, or the layers "
+                              "of this viewer, to this image")
         self.source = QtWidgets.QComboBox()
         self.source.addItem("Automatic", "auto")
         self.source.addItem("Click them on the image", "click")
@@ -171,7 +204,7 @@ class AlignmentDialog(QtWidgets.QDialog):
         row0.addWidget(QtWidgets.QLabel("Fit")); row0.addWidget(self.fit_mode)
         row0.addStretch(1)
         lay.addLayout(row0)
-        self.scope.currentIndexChanged.connect(lambda _i: self._update_info())
+        self.scope.currentIndexChanged.connect(lambda _i: self._on_scope())
         self.fit_mode.currentIndexChanged.connect(lambda _i: self.fits and self.refit())
         row = QtWidgets.QHBoxLayout()
         self.radius = QtWidgets.QDoubleSpinBox()
@@ -274,9 +307,10 @@ class AlignmentDialog(QtWidgets.QDialog):
             return inter
         return np.logical_or.reduce(masks)
 
-    def _polygon_spots(self, n):
+    def _polygon_spots(self, n, here=None):
         """Spots from the polygons drawn on the reference: the canopy finder's
-        own use (a crown matched in another image), up to `n`, spread out."""
+        own use (a crown matched in another image), up to `n`, spread out.
+        `here`: only those whose centre it says yes to."""
         recs = self.pt._view_align_polygon_records(self.ref_fp)
         items = []
         for g, rec in recs:
@@ -288,7 +322,7 @@ class AlignmentDialog(QtWidgets.QDialog):
                 c = np.asarray(self.ref_geo.from_record(r), np.float64).reshape(-1, 2).mean(0)
             except Exception:
                 continue
-            if np.all(np.isfinite(c)):
+            if np.all(np.isfinite(c)) and (here is None or here(c)):
                 items.append((g, r, c))
         if not items:
             return []
@@ -300,6 +334,15 @@ class AlignmentDialog(QtWidgets.QDialog):
             pick.append(int(np.argmax(d)))
         return [{"group": f"spot {k + 1}: {items[i][0]}", "center": tuple(items[i][2]), "rec": items[i][1]}
                 for k, i in enumerate(pick)]
+
+    def _spot_side(self, n):
+        """The side of a spot, for `n` of them, in pixels of the reference."""
+        W, H = self._export_wh()
+        side = VA.spot_side_px(W, H, self._gsd())
+        if n > 8:
+            # many spots: smaller squares, so neighbours stay apart
+            side = max(VA.SPOT_MIN_PX, min(side, 0.5 * min(W, H) / (n ** 0.5)))
+        return side
 
     def _make_spots(self):
         W, H = self._export_wh()
@@ -317,11 +360,12 @@ class AlignmentDialog(QtWidgets.QDialog):
             prev = getattr(self.ref_viewer.image_data, "image", None)
             if prev is None:
                 return []
+            if prev.shape[0] * prev.shape[1] > 16e6:
+                # a photo is held with all its pixels: the spots of a 128 MP one took 13 s, in the interface
+                every = int(math.sqrt(prev.shape[0] * prev.shape[1] / 4e6))
+                prev = prev[::every, ::every]
             ph, pw = prev.shape[:2]
-            region = self._overlap_region(prev.shape)
-            if n > 8:
-                # many spots: smaller squares, so neighbours stay apart
-                side = max(VA.SPOT_MIN_PX, min(side, 0.5 * min(W, H) / (n ** 0.5)))
+            region, side = self._overlap_region(prev.shape), self._spot_side(n)
             cp = VA.pick_spots(prev, None, n=n, side=side * pw / float(W), region=region)
             centers = [(x * W / float(pw), y * H / float(ph)) for x, y in cp]
         spots = []
@@ -352,6 +396,15 @@ class AlignmentDialog(QtWidgets.QDialog):
         cfg.update(self.extra_cfg)
         return cfg
 
+    @staticmethod
+    def _is_for(spot, t):
+        """Is a spot searched in this image? (A layer has none beside it.)"""
+        return t["fp"] in (spot.get("only") or [t["fp"]])
+
+    def _cfg_of(self, t):
+        """What the search in one image has otherwise than _cfg()."""
+        return {}
+
     def _fit_prior(self, fp, center=None):
         """export ref -> export target, from the current fit (or None): the
         fit's local affine around `center` (export px of the reference) when
@@ -361,6 +414,8 @@ class AlignmentDialog(QtWidgets.QDialog):
         if not f or t is None:
             return None
         tg = CF.frame_for(fp, ax=t["ax"])
+        if tg is None:
+            return None
         W, H = self._export_wh()
         if center is not None:
             d = max(8.0, 0.05 * min(W, H))
@@ -434,15 +489,19 @@ class AlignmentDialog(QtWidgets.QDialog):
         for s in self.spots:
             ts = []
             for t in self.targets:
-                tt = dict(t)
+                if not self._is_for(s, t):
+                    continue
+                tt, own = dict(t), self._cfg_of(t)
                 if t["fp"] in prior:
                     A = self._fit_prior(t["fp"], center=s.get("center"))
                     if A is not None:
-                        tt["cfg"] = {"prior_affine": A.tolist()}
+                        own["prior_affine"] = A.tolist()
+                if own:
+                    tt["cfg"] = own
                 ts.append(tt)
             jobs.append({"group": s["group"], "rec": s["rec"], "targets": ts})
         self.info.setText(f"Reference: <b>{os.path.basename(self.ref_fp)}</b> — matching "
-                          f"{len(self.spots)} spots in {len(self.targets)} image(s)"
+                          f"{len(self.spots)} spots in {len({t['fp'] for j in jobs for t in j['targets']})} {self.OF}(s)"
                           + (" from the current fit" if prior else "") + "…")
         self.progress.setRange(0, max(1, len(jobs) * len(self.targets)))
         self.progress.setValue(0)
@@ -495,12 +554,16 @@ class AlignmentDialog(QtWidgets.QDialog):
         return None
 
     def _spot_pairs(self, t):
-        """Matched spots of one target, in raw file pixels."""
+        """Matched spots of one target, in raw file pixels, and its frame (None when the image cannot be read)."""
         tg = CF.frame_for(t["fp"], ax=t["ax"])
+        if tg is None:
+            return [], None
         rw, rh = self._raw_wh(self.ref_geo)
         tw, th = self._raw_wh(tg)
         out = []
         for s in self.spots:
+            if not self._is_for(s, t):
+                continue
             ctx = self.ctxs.get(s["group"])
             i = self._row(s["group"], t["fp"])
             entry = {"group": s["group"], "src": None, "dst": None, "status": "missing", "score": None}
@@ -538,7 +601,8 @@ class AlignmentDialog(QtWidgets.QDialog):
             self.table.setItem(row, 0, name)
             n_ok = sum(1 for p in pairs if p["dst"] is not None)
             if fit is None:
-                for c, txt in enumerate(["0 / %d" % len(pairs), "", "", "", "", "not enough spots found"], 1):
+                for c, txt in enumerate(["0 / %d" % len(pairs), "", "", "", "", "not enough spots found"] if tg is not None
+                                        else ["", "", "", "", "", "this image cannot be read"], 1):
                     self.table.setItem(row, c, QtWidgets.QTableWidgetItem(txt))
                 continue
             s, ang, _tx, _ty = VA.similarity_params(fit["M"])
@@ -581,6 +645,8 @@ class AlignmentDialog(QtWidgets.QDialog):
         browser. They count in the fit only once moved."""
         for t in self.targets:
             tg = CF.frame_for(t["fp"], ax=t["ax"])
+            if tg is None:
+                continue
             rw, rh = self._raw_wh(self.ref_geo)
             tw, th = self._raw_wh(tg)
             fit = self.fits.get(t["fp"])
@@ -636,13 +702,18 @@ class AlignmentDialog(QtWidgets.QDialog):
         pass
 
     # ---------------- apply ----------------
+    def _wanted(self):
+        """The fits to be applied: {file: fit}."""
+        return self.fits
+
     def apply(self):
         if self.browser is not None and self.browser.isVisible():
             self.refit()
-        if not self.fits:
+        fits = self._wanted()
+        if not fits:
             return
         targets = {}
-        for fp, f in self.fits.items():
+        for fp, f in fits.items():
             spots = []
             for p in f.get("pairs") or []:
                 spots.append({"group": p["group"], "status": p["status"], "score": p["score"],
@@ -662,11 +733,15 @@ class AlignmentDialog(QtWidgets.QDialog):
         root = self.pt.get_root_by_filepath(self.ref_fp) if hasattr(self.pt, "get_root_by_filepath") else None
         if not self._explicit_targets and self.scope.currentData() == "all":
             root = "all roots"
-        self.pt.apply_view_alignment(self.ref_fp, targets, root=root)
-        msg = f"Aligned {len(targets)} image(s) to {os.path.basename(self.ref_fp)}."
+        self._store(targets, root)
+        msg = f"Aligned {len(targets)} {self.OF}(s) to {os.path.basename(self.ref_fp)}."
         if missing:
-            msg += "\nNot aligned (too few spots): " + ", ".join(missing)
+            msg += "\nNot aligned (the list says why): " + ", ".join(missing)
         self.info.setText(msg.replace("\n", "<br>"))
+
+    def _store(self, targets, root):
+        """Keep the alignment and pose the viewers with it (a layer's is kept with the layer: layer_align.py)."""
+        self.pt.apply_view_alignment(self.ref_fp, targets, root=root)
 
     def closeEvent(self, ev):
         if self._clicker is not None:
@@ -956,6 +1031,7 @@ class ClickSpotsMode(QtCore.QObject):
         self.label.show()
         viewer.viewport().installEventFilter(self)
         viewer.installEventFilter(self)
+        own_window.to_front(viewer)
         viewer.setFocus()
 
     def _update_label(self):

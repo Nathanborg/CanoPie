@@ -209,15 +209,13 @@ def flight_date(settings, store=None):
     return ""
 
 
-def stitch_for_annotator(pt, settings, group, source_fp, frames, max_side=1024, crop_pad=0.25,
-                         context_pad=0.75, cancel=None):
+def stitch_for_annotator(pt, settings, group, source_fp, frames, px=840, room=2.2, cancel=None):
     """The crown `group` drawn on `source_fp`, stitched from its stored
     placements (`frames`, PlacementStore) for the Claude annotator: (rgb uint8,
-    crown outline in rgb px), or None. Made only at the pixel the crop sent to
-    Claude needs (its ~1.5x crown box over `max_side` px; never finer than the
-    frames' own), on a window wide enough (`context_pad`) to match its colours
-    to the mosaic dates. Frames rejected in the canopy browser, or placed only
-    by GPS, are left out; the best-ranked frame lies on top."""
+    crown outline in rgb px), or None. It holds the close-up sent to Claude:
+    `room` times the crown's longer side over `px` pixels, never finer than the
+    frames' own. Frames rejected in the canopy browser, or placed only by GPS,
+    are left out; the best-ranked frame lies on top."""
     import numpy as np
     from . import canopy_finder as CF
     from . import dsm_geometry as DG
@@ -282,13 +280,13 @@ def stitch_for_annotator(pt, settings, group, source_fp, frames, max_side=1024, 
         return None
     crown_px = DG.crown_on_mosaic(geo, src_geo, src_pts)
     gsd = float(min(CF.gsd_m(geo, *crown_px.mean(axis=0))))
-    span_m = float(np.ptp(crown_px, axis=0).max()) * gsd
-    res = DG.stitch_crown(geo, crown_px, got[0], dsm, res_m=(1 + 2 * crop_pad) * span_m / float(max_side),
-                          order="given", pad=context_pad, cancel=cancel)
+    size = np.ptp(crown_px, axis=0)
+    res = DG.stitch_crown(geo, crown_px, got[0], dsm, res_m=room * float(size.max()) * gsd / px, order="given",
+                          pad=(room - size.min() / size.max()) / 2, cancel=cancel)     # the whole square of the close-up
     if res is None or not res["used"]:
         return None
     rgb = np.ascontiguousarray(res["rgba"][..., :3])
-    rgb[res["rgba"][..., 3] == 0] = 0                 # unseen ground: no data (left out of the colour match)
+    rgb[res["rgba"][..., 3] == 0] = 0                 # unseen ground: no data
     return rgb, (np.asarray(res["crown_px"]) - res["xy"]) / res["step"]
 
 

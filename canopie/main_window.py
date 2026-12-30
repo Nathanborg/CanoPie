@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
 import csv  # NEW
 
 # --- your modules
+from . import own_window
 from .project_tab import ProjectTab
 
 # (optional) keep this: prevent basicConfig from adding FileHandlers
@@ -151,7 +152,7 @@ class MainWindow(QMainWindow):
         self.setGeometry(100, 100, 1200, 800)
 
         # Create the QTabWidget for managing tabs
-        self.tab_widget = QTabWidget()
+        self.tab_widget = own_window.Projects()
         self.setCentralWidget(self.tab_widget)
 
         # Add a default tab
@@ -382,6 +383,13 @@ class MainWindow(QMainWindow):
         display_bands_action.triggered.connect(self.choose_display_bands)
         view_menu.addAction(display_bands_action)
 
+        # Other images drawn over the one of a viewer, on the same ground.
+        layers_action = QAction("Image Layers…", self)
+        layers_action.setStatusTip(
+            "Lay other images over the one of a viewer: which, their order, opacity and place")
+        layers_action.triggered.connect(self.open_layers)
+        view_menu.addAction(layers_action)
+
         # Configuration: app-wide look of polygons and their labels
         config_menu = menu_bar.addMenu("Configuration")
         self.polygonAppearanceAct = QAction("Polygon && Label Appearance…", self)
@@ -389,14 +397,14 @@ class MainWindow(QMainWindow):
             "Label size (fixed on screen or growing with zoom), colours, outline width")
         self.polygonAppearanceAct.triggered.connect(self.open_polygon_appearance)
         config_menu.addAction(self.polygonAppearanceAct)
-        # the Polygon Manager's list: every polygon, or only those in view
+        # the lists of polygons (Polygon Manager, ML Manager, Annotate crowns, Find canopy): all, or only those in view
         from .polygon_manager import list_in_view_only_setting
-        self.listInViewOnlyAct = QAction("Polygon Manager: List Only the Polygons in View", self)
+        self.listInViewOnlyAct = QAction("Polygon Lists: Only the Polygons in View", self)
         self.listInViewOnlyAct.setCheckable(True)
         self.listInViewOnlyAct.setChecked(list_in_view_only_setting())
         self.listInViewOnlyAct.setStatusTip(
-            "The Polygon Manager lists only the polygons drawn in the part of a viewer on screen, "
-            "following pan and zoom")
+            "The Polygon Manager and the other lists of polygons hold only those drawn in the part of a viewer "
+            "on screen, following pan and zoom")
         self.listInViewOnlyAct.toggled.connect(self.set_list_in_view_only)
         config_menu.addAction(self.listInViewOnlyAct)
         config_menu.aboutToShow.connect(self._sync_configuration_menu)
@@ -410,10 +418,12 @@ class MainWindow(QMainWindow):
         act.blockSignals(False)
 
     def set_list_in_view_only(self, on):
-        """Configuration > Polygon Manager: List Only the Polygons in View, for
-        every open project."""
+        """Configuration > Polygon Lists: Only the Polygons in View, for every
+        open project."""
+        from .polygon_list import list_only_in_view
         from .polygon_manager import set_list_in_view_only_setting
         set_list_in_view_only_setting(on)
+        list_only_in_view(on)
         for index in range(self.tab_widget.count()):
             pm = getattr(self.tab_widget.widget(index), "polygon_manager", None)
             if pm is not None and hasattr(pm, "set_list_in_view_only"):
@@ -425,6 +435,12 @@ class MainWindow(QMainWindow):
     def open_polygon_appearance(self):
         from .image_viewer import open_polygon_appearance
         return open_polygon_appearance(self)
+
+    def open_layers(self):
+        """View > Image Layers: the Layers window of the current tab."""
+        tab = self.get_current_tab()
+        if tab is not None:
+            tab.open_layers_window()
 
     def choose_display_bands(self):
         current_tab = self.get_current_tab()
@@ -694,8 +710,19 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(self, "Save Not Available", f"Save functionality is not available for project '{project_name}'.")
             elif reply == QMessageBox.Cancel:
                 return
+            if hasattr(tab, "_flush_dirty_polygons"):
+                tab._flush_dirty_polygons()     # (edits wait a moment for their file; the project may be opened again at once)
+            if getattr(tab, "_viewer_layers", None) is not None:
+                tab._viewer_layers.close()      # (so do its layers)
+            own_window.bring_back(tab)
             self.tab_widget.removeTab(current_index)
             logging.info(f"Closed tab: {project_name}")
+
+    def closeEvent(self, event):
+        """The projects in windows of their own close with this one."""
+        for index in range(self.tab_widget.count()):
+            own_window.bring_back(self.tab_widget.widget(index))
+        super().closeEvent(event)
 
     def get_current_tab(self):
         current_widget = self.tab_widget.currentWidget()
@@ -785,6 +812,8 @@ class MainWindow(QMainWindow):
                 left_out = int(getattr(current_tab, "_csv_filter_left_out", 0) or 0)
                 note = (f"\n\n{left_out} polygon(s) left out by the Polygon Manager's filter "
                         f"(Clear Filters there to export them too)." if left_out else "")
+                layers = str(getattr(current_tab, "_layers_note", "") or "")
+                note += "\n\n" + layers.replace("; ", "\n") if layers else ""
                 QMessageBox.information(self, "Save Successful",
                                         f"CSV saved for project '{current_tab.project_name}'.\n\n{saved_path}{note}")
                 logging.info(f"CSV saved for project '{current_tab.project_name}' at: {saved_path}")
@@ -849,7 +878,8 @@ class MainWindow(QMainWindow):
                 
                 if saved_path:
                     # Foreground export completed successfully
-                    success_projects.append((tab.project_name, saved_path))
+                    layers = str(getattr(tab, "_layers_note", "") or "")
+                    success_projects.append((tab.project_name, saved_path + (f"\n    ({layers})" if layers else "")))
                     logging.info(f"CSV saved for project '{tab.project_name}' at: {saved_path}")
                 else:
                     # None means either user cancelled (not possible here since we passed options) 

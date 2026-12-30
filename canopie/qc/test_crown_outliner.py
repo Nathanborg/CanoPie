@@ -973,27 +973,21 @@ EDITS = {"crop_rect": {"x": 100, "y": 60, "width": 1100, "height": 860}, "crop_r
 
 
 @pytest.fixture(params=["as it is", "cropped and turned"])
-def project(request, tmp_path, qapp, forest, fake, monkeypatch):
+def project(request, tmp_path, qapp, forest, fake, own_settings, monkeypatch):
     """(tab, window, path, edits): a real project showing the forest, with the user's 16 crowns of its last two
     rows and a plot named "here" over six trees; the window is connected to FakeClaude."""
     yield from _project(tmp_path, qapp, forest, fake, monkeypatch, {} if request.param == "as it is" else EDITS)
 
 
 @pytest.fixture
-def plain_project(tmp_path, qapp, forest, fake, monkeypatch):
+def plain_project(tmp_path, qapp, forest, fake, own_settings, monkeypatch):
     yield from _project(tmp_path, qapp, forest, fake, monkeypatch, {})
 
 
 def _project(tmp_path, qapp, forest, fake, monkeypatch, ax):
-    from PyQt5 import QtCore, QtWidgets
-    from .. import crown_outliner_dialog as COD
+    from PyQt5 import QtWidgets
     from .. import view_alignment as VA
     from ..project_tab import ProjectTab
-    store = ("CanoPie_tests", "crown_outliner")
-    from .. import crown_annotator_dialog as CAD
-    monkeypatch.setattr(CAD, "SETTINGS_ID", store)
-    monkeypatch.setattr(COD, "SETTINGS_ID", store)      # never the user's settings or key
-    QtCore.QSettings(*store).clear()
     monkeypatch.setattr(ca, "find_claude_cli", lambda: None)                          # nor their Claude login
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     img, trees = forest
@@ -1033,7 +1027,6 @@ def _project(tmp_path, qapp, forest, fake, monkeypatch, ax):
             fake.open.set()
             _pump(qapp, lambda: dlg.worker is None)
         dlg.close()
-        QtCore.QSettings(*store).clear()
         _settle(qapp, pt)
         tabs.close()
         pt.deleteLater()
@@ -1407,28 +1400,26 @@ def test_the_settings_are_kept_for_each_project(plain_project, qapp):
         other.close()
 
 
-@pytest.mark.parametrize("window", ["outline", "annotate"])
-def test_the_key_is_kept_as_soon_as_it_is_given(plain_project, qapp, monkeypatch, window):
+def test_the_key_is_kept_as_soon_as_it_is_given(plain_project, qapp):
     """2026-12-25: it was saved only when a run started; pasted, ticked and closed, it was lost without a word."""
     from PyQt5 import QtCore, QtTest
     from .. import crown_annotator_dialog as CAD
     from .. import crown_outliner_dialog as COD
     pt = plain_project[0]
-    make = (lambda: COD.CrownOutlineDialog(pt)) if window == "outline" else (lambda: CAD.CrownAnnotateDialog(pt))
     s = QtCore.QSettings(*COD.SETTINGS_ID)
     s.clear()
 
     def stored():
         s.sync()
         return s.value(COD.KEY_SETTING, "", type=str)
-    dlg = make()
+    dlg = COD.CrownOutlineDialog(pt)
     dlg.backend_combo.setCurrentIndex(dlg.backend_combo.findData("api"))
     QtTest.QTest.keyClicks(dlg.key_edit, "sk-one")
     assert not stored() and "NOT SAVED" in dlg.backend_note.text()
     dlg.remember.click()
     assert stored() == "sk-one" and dlg.backend_note.text().startswith("The key is saved")
     dlg.close()
-    again = make()
+    again = COD.CrownOutlineDialog(pt)
     assert (again.key_edit.text(), again.remember.isChecked(), again._backend()) == ("sk-one", True, "api")
     CAD.save_connection("api", "", False, s)                 # a window that never had the key takes nothing away
     assert stored() == "sk-one"

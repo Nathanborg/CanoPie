@@ -159,10 +159,7 @@ def sidecar_payload(rec, group, root_id, fallback_coords=None):
     }
     if rec.get("is_mask_polygon"):
         data["is_mask_polygon"] = True
-    if rec.get("annotator_patches"):
-        data["annotator_patches"] = rec["annotator_patches"]
-    if rec.get("last_modified"):
-        data["last_modified"] = rec["last_modified"]
+    data.update(polygon_lod.kept(rec))
     return data
 
 

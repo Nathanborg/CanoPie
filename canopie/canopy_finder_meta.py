@@ -42,7 +42,7 @@ CACHE_VERSION = 3
 _LOCK = threading.RLock()
 _MEM = {}                 # normcase path -> meta dict
 _CALIB = {}               # collection key -> {"gsd_m", "yaw_offset", ...} or {"failed": reason}
-_GEO = {}                 # normcase path -> [stamp, has a GeoTIFF georeference]
+_GEO = {}                 # normcase path -> [stamp, has a GeoTIFF georeference, the rules it was read with]
 _CACHE_PATH = None
 _EXIFTOOL = None
 _FLAGS = 0x08000000 if os.name == "nt" else 0       # CREATE_NO_WINDOW
@@ -254,8 +254,11 @@ def georef_flag(path):
     _ensure_loaded(os.path.dirname(k))
     with _LOCK:
         v = _GEO.get(k)
+        gps = (_MEM.get(k) or {}).get("lat")
     if v and v[0] is not None and v[0] == _stamp(path):
-        return bool(v[1])
+        # "none" from before the matrix of a rotated GeoTIFF was read: looked at
+        # once more, but for a raw frame (it has a GPS position)
+        return bool(v[1]) if v[1] or len(v) > 2 or gps is not None else None
     return None
 
 
@@ -265,8 +268,8 @@ def put_georef_flag(path, has_georef):
     _ensure_loaded(nd)
     st = _stamp(path)
     with _LOCK:
-        if _GEO.get(k) != [st, bool(has_georef)]:
-            _GEO[k] = [st, bool(has_georef)]
+        if _GEO.get(k) != [st, bool(has_georef), 2]:
+            _GEO[k] = [st, bool(has_georef), 2]      # 2: the matrix of a rotated one is read too
             _DIRTY_DIRS.add(nd)
 
 

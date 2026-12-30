@@ -35,7 +35,7 @@ def _poly(pt):
     fp = fixture_image_path(NAME)
     group = polygon_group_name(NAME, spec["polygon"]["name"])
     d = dict(pt.all_polygons[group][fp])
-    d["points"] = [list(p) for p in SQUARE]
+    d.update(points=[list(p) for p in SQUARE], image_ref_size={"w": 40, "h": 40})   # (a save changes the frame of the record)
     return group, fp, d
 
 

@@ -107,10 +107,14 @@ QUICK_FAILURE_S = 2.0
 HTTP_TRIES = 3
 #: After a server could not be reached, reads from it fail at once for this long.
 OUTAGE_S = 30.0
+#: After a server said that it has no such file, it is not asked for that one again for this long. (A save asked for the
+#: size of the image of each crown, an alignment for each spot: 0.1 to 1 s each time.)
+GONE_S = 60.0
 
 
 class RemoteError(IOError):
     """A remote read failed. The message never contains an API key."""
+    status = None               # the HTTP status, when the server answered with one
 
 
 class HostUnreachable(RemoteError):
@@ -511,9 +515,11 @@ def _note_failure(host, since, exc):
 
 
 def forget_outages():
-    """Try unreachable servers again now (the user asked for it)."""
+    """Try unreachable servers, and the files that were not there, again now (the user asked for it)."""
     with _HOSTS_LOCK:
         _OUTAGES.clear()
+    for key, (words, _until) in list(_GONE.items()):
+        _GONE[key] = words, 0.0
 
 
 def http_get(url, **kwargs):
@@ -663,9 +669,16 @@ class _RangeSource:
                 except Exception:
                     body = b""
                 snippet = redact(body.decode("utf-8", "replace")).strip().replace("\n", " ")
-                raise RemoteError("{}: HTTP {} {}{}".format(
+                if "<html" in snippet.lower():         # a web page made for a browser: its title says it
+                    tm = re.search(r"<title>(.*?)</title>", snippet, re.I)
+                    snippet = tm.group(1).strip() if tm else ""
+                    if snippet == "{} {}".format(resp.status_code, resp.reason):
+                        snippet = ""
+                exc = RemoteError("{}: HTTP {} {}{}".format(
                     self.label, resp.status_code, resp.reason or "",
                     (": " + snippet[:300]) if snippet else ""))
+                exc.status = resp.status_code
+                raise exc
             m = _CONTENT_RANGE_RE.match(resp.headers.get("Content-Range", ""))
             if not m or int(m.group(1)) != int(start):
                 raise RemoteError("{}: bad Content-Range {!r} for bytes {}-{}".format(
@@ -1010,6 +1023,27 @@ class RangeFile:
 _SOURCES = OrderedDict()
 _SOURCES_LOCK = threading.Lock()
 _MAX_SOURCES = 16
+_GONE = {}                      # the pointers whose server said that there is no such file -> (its words, until when)
+
+
+def _pointer_key(path):
+    abspath = os.path.abspath(os.fspath(path))
+    return os.path.normcase(abspath), os.stat(abspath).st_mtime_ns
+
+
+def gone(path, ask_again=False):
+    """What the server of this ``.cogref`` said when it was last asked, if that was that the file is not there (HTTP 404
+    or 410), else None. A pointer written anew is another one. `ask_again`: who opens it next asks the server."""
+    if not _GONE or not str(path).lower().endswith(".cogref"):
+        return None
+    try:
+        key = _pointer_key(path)
+    except OSError:
+        return None
+    words = _GONE.get(key, (None,))[0]
+    if words and ask_again:
+        _GONE[key] = words, 0.0
+    return words
 
 
 def _source_for(ptr, label, api_key=None):
@@ -1036,17 +1070,27 @@ def open_pointer(path):
     """
     abspath = os.path.abspath(os.fspath(path))
     try:
-        mtime = os.stat(abspath).st_mtime_ns
+        key = _pointer_key(abspath)
     except OSError as exc:
         raise RemoteError("{}: {}".format(os.path.basename(abspath), exc)) from None
-    key = (os.path.normcase(abspath), mtime)
     with _SOURCES_LOCK:
         src = _SOURCES.get(key)
         if src is not None:
             _SOURCES.move_to_end(key)
     if src is None:
+        words, until = _GONE.get(key, ("", 0.0))
+        if time.monotonic() < until:
+            exc = RemoteError(words)
+            exc.status = 404
+            raise exc
         ptr = read_pointer(abspath)
-        src = _source_for(ptr, os.path.basename(abspath))
+        try:
+            src = _source_for(ptr, os.path.basename(abspath))
+        except RemoteError as exc:
+            if exc.status in (404, 410):
+                _GONE[key] = str(exc), time.monotonic() + GONE_S
+            raise
+        _GONE.pop(key, None)
         with _SOURCES_LOCK:
             src = _SOURCES.setdefault(key, src)
             _SOURCES.move_to_end(key)

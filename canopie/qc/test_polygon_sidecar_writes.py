@@ -22,6 +22,7 @@ floats to encode. The fix keeps the full geometry and makes writing cheap.
 import builtins
 import json
 import os
+import time
 
 import pytest
 
@@ -140,3 +141,92 @@ def test_sidecars_are_encoded_by_the_c_encoder(dirty_crowns, monkeypatch):
         f"the pure-Python JSON encoder ran {calls['n']} time(s) while saving {len(paths)} "
         "sidecars. json.dump(...) and any indent= force it; on the 2,801-crown import it "
         "was 88 of the 93 seconds the GUI thread was frozen. Use polygon_lod.dump_sidecar.")
+
+
+# ---------------- the quick save, 200 ms after a change ----------------
+def _spun(qapp, done, seconds=10):
+    t0 = time.monotonic()
+    while not done() and time.monotonic() - t0 < seconds:
+        qapp.processEvents()
+        time.sleep(.001)
+    return done()
+
+
+def test_the_quick_save_writes_many_files_in_short_turns(dirty_crowns, monkeypatch, qapp):
+    """All of them at once, for 3,500 crowns resized together, was 5 to 10 s with the window standing still."""
+    from .. import polygon_lod
+    pt, fp, paths = dirty_crowns
+    real, turns, longest = polygon_lod.dump_sidecar, [], []
+
+    def slow(path, *a, **k):
+        time.sleep(.012)
+        if os.path.normcase(path) in paths:
+            turns[-1].append(os.path.normcase(path))
+        return real(path, *a, **k)
+    real_turn = pt._flush_dirty_polygons
+
+    def turn(*a, **k):
+        turns.append([])
+        t = time.monotonic()
+        real_turn(*a, **k)
+        longest.append(time.monotonic() - t)
+    monkeypatch.setattr(polygon_lod, "dump_sidecar", slow)
+    monkeypatch.setattr(pt, "_flush_dirty_polygons", turn)
+    pt._save_dirty_timer.start(0)
+    assert _spun(qapp, lambda: not pt._dirty_polys)
+    written = [p for t in turns for p in t]
+    assert sorted(written) == sorted(paths), "each once, and in the end all"
+    assert len(turns) > 3 and max(longest) < .4, [round(x, 2) for x in longest]
+
+
+@pytest.mark.parametrize("what", ["the undo of a copy", "saving to another folder", "quitting", "closing the project"])
+def test_what_waits_to_be_written_is_written_first(dirty_crowns, monkeypatch, what, tmp_path, qapp):
+    """These read, move or leave the files of the polygons: a crown changed a moment before came back as it was, or went
+    into the other project only."""
+    from PyQt5 import QtWidgets
+    pt, fp, paths = dirty_crowns
+    if what == "the undo of a copy":
+        pt._undo_bulk_add([])
+    elif what == "saving to another folder":
+        class Enough(Exception):
+            pass
+
+        def stop(*_a, **_k):
+            raise Enough
+        monkeypatch.setattr(pt, "project_folder", pt.project_folder)
+        monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda *a, **k: str(tmp_path))
+        monkeypatch.setattr(QtWidgets, "QProgressDialog", stop)         # (the rest is not looked at here)
+        with pytest.raises(Enough):
+            pt.save_project()
+    elif what == "quitting":
+        qapp.aboutToQuit.emit()
+    else:
+        from ..main_window import MainWindow
+        monkeypatch.setattr(QtWidgets.QMessageBox, "question", staticmethod(lambda *a, **k: QtWidgets.QMessageBox.No))
+        win = MainWindow()
+        try:
+            monkeypatch.setattr(win, "tab_widget", _OneTab(pt))
+            win.close_current_tab()
+            assert win.tab_widget.removed == [0]
+        finally:
+            win.deleteLater()
+    missing = [g for p, g in paths.items() if not os.path.exists(p)]
+    assert not missing and not pt._dirty_polys
+
+
+class _OneTab:
+    """The main window's tabs with this project in them (it stays a tab of its own window)."""
+    def __init__(self, tab):
+        self._tab, self.removed = tab, []
+
+    def currentIndex(self):
+        return 0
+
+    def currentWidget(self):
+        return self._tab
+
+    def widget(self, _i):
+        return self._tab
+
+    def removeTab(self, i):
+        self.removed.append(i)

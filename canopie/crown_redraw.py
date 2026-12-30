@@ -43,9 +43,19 @@ PARALLEL = 4             # questions at the same time
 PX = co.CLOSE_PX
 
 #: what the leaf cover is: as Annotate crowns with Claude asks it
-LEAF_COVER = next(f["description"] for f in ca.DEFAULT_FIELDS + ca.PRESET_FIELDS if f["name"] == "leaf cover")
+LEAF_COVER = ca.builtin("leaf cover")["description"]
 
 ALIVE, LEAFLESS, DEAD, GONE, UNSURE = STATUSES = ("alive", "leafless", "dead", "gone", "unsure")
+
+#: what they mean, as Claude is told
+STATUS_TEXT = """ - "alive": it has leaves (or most of its crown still has).
+ - "leafless": bare branches of a whole, living crown (dry season).
+ - "dead": the dead tree is standing: a bare, grey, broken or shrinking skeleton, often with green plants from below showing through, and no leaves on the dates after it.
+ - "gone": the tree fell: a gap, fallen wood, or low young plants and other trees where its crown was.
+ - "unsure": the picture is too poor to tell."""
+#: how every question ends: without it Sonnet describes each picture first
+SHORT_TEXT = ("Look at each picture once, decide quickly, and don't describe the trees. Answer with compact JSON without "
+              "spaces, and nothing else, one entry per date in the order of the list: ")
 
 #: tokens of a question: (the text and the picture of the source, each date's picture; each date's answer).
 #: Measured with Sonnet at low effort, 2026-12-25: 150 crown-dates in 30 questions, $0.67
@@ -99,7 +109,7 @@ class History:
 
 @dataclass
 class Report:
-    asked: int = 0                       # crown-dates
+    asked: int = 0                       # crown-dates answered
     drawn: int = 0
     cost: float = 0.0
     failed: list = field(default_factory=list)          # (what, why)
@@ -120,18 +130,23 @@ def date_text(d):
     return "-".join(("%04d", "%02d", "%02d")[i] % v for i, v in enumerate(d or ()) if v) or "date unknown"
 
 
+def earlier_text(history, outline="with the outline drawn then"):
+    """What a question says of the dates answered before it; "" for the first question of a crown."""
+    if not history or not history.said:
+        return ""
+    text = "\nEarlier pictures of this tree were answered before: %s.%s\n" % (
+        ", ".join("%s %s" % (date_text(d), st) for d, st in history.said),
+        " last.jpg shows it on %s %s." % (date_text(history.last_date), outline) if history.last else "")
+    if any(st in (DEAD, GONE) for _d, st in history.said):
+        text += ("A dead tree does not come back to life and a fallen one does not stand up again: leaves in its "
+                 "place are then another tree, a neighbour's branches or young plants, and its status stays \"dead\" "
+                 "or \"gone\". Only if you clearly see the very crown of ref.jpg again, with its size and its "
+                 "neighbours, was the earlier answer wrong.\n")
+    return text
+
+
 def question_text(side_m, ref_date, dates, history=None):
     """``side_m``: metres a picture shows, 0 = unknown."""
-    before = ""
-    if history and history.said:
-        before = "\nEarlier pictures of this tree were answered before: %s.%s\n" % (
-            ", ".join("%s %s" % (date_text(d), st) for d, st in history.said),
-            " last.jpg shows it on %s with the outline drawn then." % date_text(history.last_date) if history.last else "")
-        if any(st in (DEAD, GONE) for _d, st in history.said):
-            before += ("A dead tree does not come back to life and a fallen one does not stand up again: leaves in its "
-                       "place are then another tree, a neighbour's branches or young plants, and its status stays \"dead\" "
-                       "or \"gone\". Only if you clearly see the very crown of ref.jpg again, with its size and its "
-                       "neighbours, was the earlier answer wrong.\n")
     listed = "\n".join("- date_%d.jpg: %s" % (i + 1, date_text(d)) for i, d in enumerate(dates))
     return """Draw one tree crown again on several dates.
 
@@ -141,18 +156,15 @@ ref.jpg shows the tree from above%(ref)s with the outline of its crown in yellow
 For each date:
 1. Find the same tree. Use the crowns and gaps around it in ref.jpg, not only the cross. Colours differ between dates because of light and season.
 2. Give its status:
- - "alive": it has leaves (or most of its crown still has).
- - "leafless": bare branches of a whole, living crown (dry season).
- - "dead": the dead tree is standing: a bare, grey, broken or shrinking skeleton, often with green plants from below showing through, and no leaves on the dates after it.
- - "gone": the tree fell: a gap, fallen wood, or low young plants and other trees where its crown was.
- - "unsure": the picture is too poor to tell.
+%(status)s
 3. Draw the outline of the crown as it is on that date: everything of this one tree, its foliage or its bare branches out to their tips. A crown can grow, lose branches or shrink; do not copy the yellow outline. The edge is where leaf size, colour or texture changes to a neighbour's, or where a dark gap separates two trees. For "dead", draw what still stands. For "gone", the outline is []. A new tree growing in the gap is not this tree.
 4. Give "cover", its leaf cover, 0 to 100, within the outline you drew. %(cover)s For "gone" and "unsure" it is null.
 
 An outline is 24 to 36 points in order along the edge, all the way round, in pixels of that picture: the small yellow labels along the top and left edges show them, (0, 0) is the top left, x goes right, y goes down.
 
-Look at each picture once, decide quickly, and don't describe the trees. Answer with compact JSON without spaces, and nothing else, one entry per date in the order of the list: {"1":{"status":"alive","cover":85,"outline":[[x,y],[x,y],...]},"2":{...},...}""" % {
-        "ref": " (%s)" % date_text(ref_date) if ref_date else "", "n": PX, "list": listed, "before": before, "cover": LEAF_COVER,
+%(short)s{"1":{"status":"alive","cover":85,"outline":[[x,y],[x,y],...]},"2":{...},...}""" % {
+        "ref": " (%s)" % date_text(ref_date) if ref_date else "", "n": PX, "list": listed, "before": earlier_text(history),
+        "status": STATUS_TEXT, "short": SHORT_TEXT, "cover": LEAF_COVER,
         "m": ", about %.0f m wide" % side_m if side_m else ""}
 
 
@@ -191,7 +203,7 @@ def close_up(read, fp, ax, centre, side, bands=None):
     h, w = a.shape[:2]
     a = cv2.resize(np.ascontiguousarray(a), (PX, PX), interpolation=cv2.INTER_AREA if min(h, w) >= PX else cv2.INTER_LINEAR)
     ok = cv2.resize(ok.astype(np.uint8), (PX, PX), interpolation=cv2.INTER_NEAREST) > 0
-    im = co.make_photo(a, (lo, np.maximum(hi, lo + 1e-6)))
+    im = co.make_photo(a, (lo, np.maximum(hi, lo + np.maximum(1e-6, np.abs(lo) * 1e-3))))
     im[~ok] = 0
     return im, (float(ox), float(oy), w * fx / PX, h * fy / PX)
 
@@ -217,21 +229,35 @@ def questions(crown):
     return [ts[i:i + GROUP] for i in range(0, len(ts), GROUP)]
 
 
+def remember(status, date, history):
+    """The status of the next date, put into ``history``."""
+    if status == GONE:
+        history.gone += 1
+    elif status != UNSURE:
+        history.gone = 0
+    history.said.append((date, status))
+
+
+def in_series(status, date, history):
+    """(status, why the user should look at this date or "") of an answer in the light of the earlier ones; ``history``
+    with it. A tree that was gone on two images stays gone."""
+    dead, check = next((d for d, st in history.said if st == DEAD), None), ""
+    if status in (ALIVE, LEAFLESS, DEAD) and history.gone >= 2:
+        status, check = GONE, "Claude saw it %s here, after it was gone" % status
+    elif status in (ALIVE, LEAFLESS) and history.gone:
+        check = "%s, but gone on the image before" % status
+    elif status in (ALIVE, LEAFLESS) and dead is not None:
+        check = "%s, but dead on %s" % (status, date_text(dead))
+    remember(status, date, history)
+    return status, check
+
+
 def settle(r, date, history):
     """The answer ``r`` of one date in the light of the earlier ones, and ``history`` with it."""
-    dead = next((d for d, st in history.said if st == DEAD), None)
-    if r.status in (ALIVE, LEAFLESS, DEAD) and history.gone >= 2:
-        r = Redrawn(r.key, GONE, None, "the tree was gone before",
-                    check="Claude saw it %s here, after it was gone" % r.status)
-    elif r.status in (ALIVE, LEAFLESS) and history.gone:
-        r.check = "%s, but gone on the image before" % r.status
-    elif r.status in (ALIVE, LEAFLESS) and dead is not None:
-        r.check = "%s, but dead on %s" % (r.status, date_text(dead))
-    if r.status == GONE:
-        history.gone += 1
-    elif r.status != UNSURE:
-        history.gone = 0
-    history.said.append((date, r.status))
+    status, check = in_series(r.status, date, history)
+    if status != r.status:
+        r = Redrawn(r.key, status, None, "the tree was gone before")
+    r.check = check
     return r
 
 
@@ -280,14 +306,57 @@ def take(t, plain, aff, status, q):
     return Redrawn(t.key, status, pts * aff[2:] + aff[:2])
 
 
+def in_turn(todo, ask, stopper, parallel=PARALLEL, progress=None, done=None):
+    """Asks the questions of many crowns: those of a crown one after the other, ``parallel`` crowns at a time. ``todo``:
+    [(crown, [its targets of a question, ...], its History)]; ``ask(crown, targets, history)`` -> ([answer of a date], $),
+    in another thread; ``done(answer)`` and ``progress(crown-dates, of all, $ so far)`` are called in this one. It ends
+    early at a SystemExit (a rejected key), or when nothing is answered and three questions failed. Returns a Report."""
+    todo, rep = [t for t in todo if t[1]], Report()
+    total, n, bad = sum(len(ts) for _c, qs, _h in todo for ts in qs), 0, 0
+    if progress:
+        progress(0, total, 0.0)
+    with ThreadPoolExecutor(max(1, parallel)) as pool:
+        jobs = {pool.submit(ask, c, qs[0], h): (c, qs, h) for c, qs, h in todo}
+        while jobs:
+            job = next(iter(wait(jobs, return_when=FIRST_COMPLETED).done))
+            c, qs, h = jobs.pop(job)
+            ts = qs[0]
+            n += len(ts)
+            if len(qs) > 1 and not stopper():
+                jobs[pool.submit(ask, c, qs[1], h)] = (c, qs[1:], h)
+            try:
+                got, cost = job.result()
+            except co.Stopped:
+                continue
+            except SystemExit as exc:                  # a rejected key, an unknown model: it would be the same for all
+                rep.problem = rep.problem or str(exc)
+                stopper.stop()
+                continue
+            except Exception as exc:
+                logging.warning("[ask Claude] %s: %s", c.name, exc)
+                rep.failed.append(("%s, %d image(s)" % (c.name, len(ts)), str(exc)))
+                bad += 1
+                if bad >= 3 and not rep.asked:
+                    rep.problem = rep.problem or str(exc)
+                    stopper.stop()
+            else:
+                rep.cost += cost
+                rep.asked += len(got)
+                for r in got:
+                    if done:
+                        done(r)
+            if progress:
+                progress(n, total, rep.cost)
+    rep.stopped = bool(stopper()) and not rep.problem
+    return rep
+
+
 def run(read, crowns, client, model=MODEL, effort=EFFORT, cache_dir="", parallel=PARALLEL, stopper=None,
         progress=None, done=None):
-    """Draws the crowns again. ``done(Redrawn)`` for every crown-date answered, ``progress(n, total)``: both are
+    """Draws the crowns again. ``done(Redrawn)`` for every crown-date answered, ``progress(n, total, $)``: both are
     called from the thread that called run(). What was not answered keeps its registered outline. Returns a Report."""
-    stopper = stopper or co.Stopper()
+    stopper, drawn = stopper or co.Stopper(), []
     opt = co.Options(scale=1.0, model=model, effort=effort, cache_dir=cache_dir)
-    todo, rep = [(c, questions(c), History()) for c in crowns if c.targets], Report()
-    total, n, bad = sum(len(c.targets) for c, _q, _h in todo), 0, 0
     drawing = threading.Semaphore(max(1, min(3, (os.cpu_count() or 2) // 2)))      # pictures and Smart Canopy
 
     def ask(crown, targets, history):          # one at a time for a crown: the history needs no lock
@@ -314,40 +383,10 @@ def run(read, crowns, client, model=MODEL, effort=EFFORT, cache_dir="", parallel
                     history.last, history.last_date = co.picture_jpeg(im), t.date
         return out, 0.0 if answer.cached else answer.cost
 
-    if progress:
-        progress(0, total)
-    with ThreadPoolExecutor(max(1, parallel)) as pool:
-        jobs = {pool.submit(ask, c, qs[0], h): (c, qs, h) for c, qs, h in todo}
-        while jobs:
-            job = next(iter(wait(jobs, return_when=FIRST_COMPLETED).done))
-            c, qs, h = jobs.pop(job)
-            ts = qs[0]
-            n += len(ts)
-            if len(qs) > 1 and not stopper():
-                jobs[pool.submit(ask, c, qs[1:][0], h)] = (c, qs[1:], h)
-            try:
-                got, cost = job.result()
-            except co.Stopped:
-                continue
-            except SystemExit as exc:                  # a rejected key, an unknown model: it would be the same for all
-                rep.problem = rep.problem or str(exc)
-                stopper.stop()
-                continue
-            except Exception as exc:
-                logging.warning("[crown redraw] %s: %s", c.name, exc)
-                rep.failed.append(("%s, %d image(s)" % (c.name, len(ts)), str(exc)))
-                bad += 1
-                if bad >= 3 and not rep.asked:
-                    rep.problem = rep.problem or str(exc)
-                    stopper.stop()
-            else:
-                rep.cost += cost
-                rep.asked += len(got)
-                rep.drawn += sum(r.pts is not None for r in got)
-                for r in got:
-                    if done:
-                        done(r)
-            if progress:
-                progress(n, total)
-    rep.stopped = bool(stopper()) and not rep.problem
+    def got(r):
+        drawn.append(r.pts is not None)
+        if done:
+            done(r)
+    rep = in_turn([(c, questions(c), History()) for c in crowns], ask, stopper, parallel, progress, got)
+    rep.drawn = sum(drawn)
     return rep

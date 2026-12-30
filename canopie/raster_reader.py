@@ -83,6 +83,7 @@ __all__ = [
     "probe",
     "last_probe_error",
     "open_reader",
+    "release_reader",
     "clear_reader_cache",
     "read_preview",
     "clear_preview_cache",
@@ -390,44 +391,60 @@ def _parse_nodata(page):
         return None
 
 
+def geo_keys(tags):
+    """{number: value} of the GeoKeys of a TIFF page: numbers, and the texts that GeoAsciiParams holds."""
+    of = lambda code: getattr(tags.get(code), "value", None)
+    d, texts, keys = of(34735) or (), of(34737) or "", {}
+    if isinstance(texts, bytes):
+        texts = texts.decode("latin-1")
+    # Header is 4 shorts, then 4-short entries: id, location, count, value.
+    for i in range(4, len(d) - 3, 4):
+        key, where, n, value = (int(v) for v in d[i:i + 4])
+        if where == 0:
+            keys[key] = value
+        elif where == 34737:
+            keys[key] = texts[value:value + n].strip("|\0 ")
+    return keys
+
+
+def geo_transform(tags, keys):
+    """Where the corner of the first pixel of a GeoTIFF page lies, and the steps from it, or None:
+    [x0, a, b, y0, d, e] with x = x0 + column * a + row * b and y = y0 + column * d + row * e (GDAL's order).
+
+    From its pixel size and a tiepoint or, as a rotated image has it, from its matrix (ModelTransformation). A file that
+    says its coordinates are those of the MIDDLE of a pixel (GTRasterTypeGeoKey 2, "PixelIsPoint") has them half a pixel
+    from the corner."""
+    of = lambda code: getattr(tags.get(code), "value", None)
+    scale, tie, m = of(33550), of(33922), of(34264)
+    if scale and tie and scale[0] and scale[1]:
+        sx, sy = float(scale[0]), float(scale[1])
+        t = [tie[3] - tie[0] * sx, sx, 0.0, tie[4] + tie[1] * sy, 0.0, -sy]
+    elif m and len(m) >= 8:
+        t = [float(m[i]) for i in (3, 0, 1, 7, 4, 5)]
+    else:
+        return None
+    if keys.get(1025) == 2:
+        t[0] -= (t[1] + t[2]) / 2.0
+        t[3] -= (t[4] + t[5]) / 2.0
+    return t if all(math.isfinite(v) for v in t) else None
+
+
 def _parse_geo(page):
-    """Lightweight EPSG + affine transform straight off the open page.
-
-    ``shapefile_io`` remains the authority for shapefile export; this is here so
-    callers holding a profile do not have to reopen the file. Only the common
-    ModelPixelScale + ModelTiepoint form is handled (same subset shapefile_io
-    supports).
-    """
-    epsg = None
-    transform = None
+    """(EPSG code or None, transform or None) straight off the open page, as ``shapefile_io`` reads them: callers
+    holding a profile do not have to reopen the file."""
+    epsg = transform = None
     try:
-        gk = page.tags.get("GeoKeyDirectoryTag")
-        if gk is not None and gk.value:
-            keys = list(gk.value)
-            # Header is 4 shorts, then 4-short entries: id, location, count, value.
-            for i in range(4, len(keys) - 3, 4):
-                key_id, location, _count, value = keys[i:i + 4]
-                if location != 0:
-                    continue
-                if key_id == 3072:          # ProjectedCSTypeGeoKey wins
-                    epsg = int(value)
-                    break
-                if key_id == 2048 and epsg is None:   # GeographicTypeGeoKey
-                    epsg = int(value)
+        keys = geo_keys(page.tags)
+        if keys:
+            from .shapefile_io import geotiff_crs
+            epsg = geotiff_crs(keys)[0]
     except Exception as exc:
+        keys = {}
         logging.debug("GeoKeyDirectoryTag parse failed: %s", exc)
-
     try:
-        scale_tag = page.tags.get("ModelPixelScaleTag")
-        tie_tag = page.tags.get("ModelTiepointTag")
-        if scale_tag is not None and tie_tag is not None:
-            sx, sy = float(scale_tag.value[0]), float(scale_tag.value[1])
-            tie = list(tie_tag.value)
-            ox, oy = float(tie[3]), float(tie[4])
-            transform = [ox, sx, 0.0, oy, 0.0, -sy]
+        transform = geo_transform(page.tags, keys)
     except Exception as exc:
         logging.debug("Model*Tag parse failed: %s", exc)
-
     return epsg, transform
 
 
@@ -1682,6 +1699,17 @@ def open_reader(path, profile=None):
             _, old = _READERS.popitem(last=False)
             old.close()
     return reader
+
+
+def release_reader(path):
+    """Close the reader kept for a file, if there is one: on Windows a file that
+    is held open can't be replaced or deleted. One still in use closes after its
+    last read, and opens the file again when it is asked for more."""
+    at = os.path.normcase(os.path.abspath(str(path)))
+    with _READERS_LOCK:
+        gone = [_READERS.pop(key) for key in list(_READERS) if key[0] == at]
+    for reader in gone:
+        reader.close()
 
 
 def clear_reader_cache():

@@ -332,6 +332,36 @@ def aligned(synthetic_project, scene, qapp):
     qapp.processEvents()
 
 
+def test_an_image_that_cannot_be_read_does_not_stop_the_others(aligned, tmp_path, qapp):
+    """The link of one of the images was dead: after the search the window ended in an error, and none was aligned."""
+    import os
+    import time
+    from ..view_alignment_dialog import AlignmentDialog
+    broken, tgt = tmp_path / "broken.tif", aligned.scene.tgt
+    broken.write_bytes(b"this is no image")
+    dlg = AlignmentDialog(aligned.pt, aligned.vs, [str(broken), tgt], cfg={"processes": False})
+    try:
+        for again in (False, True):                      # (the second time from the fit of the first)
+            dlg.start(use_fit_prior=again)
+            t0 = time.monotonic()
+            while dlg.worker.isRunning() and time.monotonic() - t0 < 60:
+                qapp.processEvents()
+                time.sleep(0.01)
+            qapp.processEvents()
+            says = [[dlg.table.item(r, c).text() for c in range(dlg.table.columnCount())] for r in range(2)]
+            assert says[0] == ["broken.tif", "", "", "", "", "", "this image cannot be read"]
+            assert says[1][0] == os.path.basename(tgt) and list(dlg.fits) == [tgt] and dlg.fits[tgt]["n_used"] >= 3
+        dlg.open_browser()
+        qapp.processEvents()
+        dlg.browser.close()
+        dlg.apply()
+        assert "Aligned 1 image(s)" in dlg.info.text() and dlg.info.text().endswith("(the list says why): broken.tif")
+        assert list(list(aligned.pt._view_align_sets.sets.values())[-1]["targets"]) == [tgt]
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+
+
 def _centre(v):
     vp = v.viewport().rect()
     a, b = v.mapToScene(0, 0), v.mapToScene(vp.width(), vp.height())

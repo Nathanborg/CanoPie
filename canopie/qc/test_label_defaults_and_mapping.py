@@ -110,7 +110,7 @@ def test_labels_off_is_faster_when_zoomed_in(qapp):
         return v
 
     def painted_and_ms(v, scale, reps=5):
-        """Count items Qt actually paints, and time the frame.
+        """Count the names that are painted, and time the frame.
 
         The COUNT is the deterministic part and what the assertion uses. A
         wall-clock comparison at this size lands in the 1-3 ms range where
@@ -119,42 +119,35 @@ def test_labels_off_is_faster_when_zoomed_in(qapp):
         """
         v.resetTransform()
         v.scale(scale, scale)
-        v._set_batch_active(False)      # this is about per-item cost
-        img = QtGui.QImage(v.viewport().size(), QtGui.QImage.Format_ARGB32)
         step = (v.viewport().width() / scale) * 0.25
 
         count = {"n": 0}
-        orig = EditablePolygonItem.paint
+        orig = EditablePolygonItem._paint_label
 
-        def counting(self, painter, option, widget=None):
+        def counting(self, painter, scale):
             count["n"] += 1
-            return orig(self, painter, option, widget)
+            return orig(self, painter, scale)
 
-        EditablePolygonItem.paint = counting
+        EditablePolygonItem._paint_label = counting
         try:
             ts = []
             for k in range(reps):
                 v.centerOn(IMG / 2 + k * step, IMG / 2)
-                p = QtGui.QPainter(img)
                 t = time.perf_counter()
-                v._scene.render(p, QtCore.QRectF(img.rect()),
-                                v.mapToScene(v.viewport().rect()).boundingRect())
+                v.viewport().grab()
                 ts.append((time.perf_counter() - t) * 1000.0)
-                p.end()
         finally:
-            EditablePolygonItem.paint = orig
+            EditablePolygonItem._paint_label = orig
         return count["n"], float(np.median(ts))
 
     n_on, ms_on = painted_and_ms(build(True), 0.5)
     n_off, ms_off = painted_and_ms(build(False), 0.5)
-    print(f"\nzoom 0.5, {N} polygons: labels ON {n_on} paints / {ms_on:.1f} ms, "
-          f"OFF {n_off} paints / {ms_off:.1f} ms")
+    print(f"\nzoom 0.5, {N} polygons: labels ON {n_on} names / {ms_on:.1f} ms, "
+          f"OFF {n_off} names / {ms_off:.1f} ms")
 
-    assert n_off < n_on, (
-        f"labels-off must make Qt cull MORE items ({n_off} vs {n_on} paints). "
-        f"The label box inflates boundingRect, so Qt hands back polygons that "
-        f"are nowhere near the viewport -- that is the mechanism behind the "
-        f"3-5x, and it is what this asserts.")
+    assert n_off == 0 < n_on < N / 5, (
+        f"5 frames of a view that holds some twenty crowns painted {n_on} names with labels on and {n_off} with labels "
+        f"off: a name that is off, or out of view, must cost nothing")
 
 
 # ---------------------------------------------------------------------------

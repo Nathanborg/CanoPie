@@ -16,6 +16,7 @@ import threading
 import pickle
 import concurrent.futures
 import copy
+import functools
 import traceback
 
 # Windows subprocess flag to hide console window
@@ -25,7 +26,7 @@ _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict, OrderedDict
 from functools import partial
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import numpy as np
 import cv2
@@ -63,12 +64,13 @@ def _no_file_basicConfig(*args, **kwargs):
     return _original_basicConfig(*args, **kwargs)
 logging.basicConfig = _no_file_basicConfig
 
-from .image_viewer import ImageViewer, EditablePolygonItem, EditablePointItem, _ZoomBar, qpolygonf_from_xy, xy_from_qpolygonf
+from .image_viewer import (ImageViewer, EditablePolygonItem, EditablePointItem, _ZoomBar, image_points_to_scene,
+                           index_scene, qpolygonf_from_xy, ring_array, xy_from_qpolygonf)
 from .image_editor_dialog import ImageEditorDialog
-from .polygon_manager import PolygonManager
+from .polygon_manager import PolygonManager, look_again, norm_fp
 from .machine_learning_manager import MachineLearningManager, AnalysisOptionsDialog, RootOffsetDialog
 from .image_data import ImageData
-from . import polygon_lod
+from . import polygon_lod, size_editor
 from .loaders import _LoaderSignals, _ImageLoadRunnable, ImageProcessor, ImageLoaderWorker
 from .utils import *
 from .utils import eval_band_expression
@@ -266,6 +268,8 @@ class ExportWorker(QtCore.QThread):
         self.polygons_to_process = polygons_to_process or []
         # polygons an applied Polygon Manager filter left out of this export
         self._filter_left_out = int(getattr(project_tab, "_csv_filter_left_out", 0) or 0)
+        # what is to be said of the added layers (ProjectTab._layer_jobs)
+        self._layers_note = str(getattr(project_tab, "_layers_note", "") or "")
         self.exif_data_dict = exif_data_dict or {}
         self.exif_tags = exif_tags or []
         self.model_loaded = model_loaded
@@ -667,8 +671,9 @@ class ExportWorker(QtCore.QThread):
 
             flt_note = (f"; {self._filter_left_out} polygon(s) left out by the Polygon Manager's filter"
                         if self._filter_left_out else "")
+            lay_note = f"; {self._layers_note}" if self._layers_note else ""
             self.finished.emit(self.output_path, True,
-                               f"Exported {len(all_keys)} columns ({errors} errors){rf_note}{ab_note}{mem_note}{shp_note}{flt_note}")
+                               f"Exported {len(all_keys)} columns ({errors} errors){rf_note}{ab_note}{mem_note}{shp_note}{flt_note}{lay_note}")
 
         except Exception as e:
             self.finished.emit(self.output_path, False, str(e))
@@ -3224,7 +3229,7 @@ _SCENE_STATS_SAMPLE_DECODE_BUDGET_BYTES = 64 * 1024 * 1024
 
 _CSV_COLUMN_ORDER_HINT = [
     # Identity first, then geometry, then the statistics, then scene context.
-    'Project', 'Root ID', 'Root Folder', 'File Name', 'Object ID',
+    'Project', 'Root ID', 'Root Folder', 'File Name', 'Layer', 'Layer Folder', 'Layer Placement', 'Object ID',
     'Channel', 'Band Name', 'Label Band Index', 'FakePath',
     'Lat', 'Long', 'Centroid X', 'Centroid Y',
     'Pixel Count',
@@ -3820,6 +3825,10 @@ class DeletePolygonCommand(QUndoCommand):
         # one read instead of a full materialise-plus-re-serialise per polygon
         # (measured 29.8 ms each on the real project). Re-running redo() after
         # an undo finds the file restored, so the snapshot stays correct.
+        if getattr(self.tab, "_polygons_embedded", False) and getattr(self.tab, "project_folder", None):
+            self.tab.polygons_folder()      # (else it came back from project.json at the next opening)
+        if (self.group_name, self.filepath) in (getattr(self.tab, "_dirty_polys", None) or ()):
+            self.tab._save_specific_polygon_file(self.group_name, self.filepath)    # (changed, its file still to be written)
         if self.json_path and os.path.exists(self.json_path):
             try:
                 if getattr(self, "_snapshot_pending", False) and self.json_content is None:
@@ -3969,6 +3978,17 @@ class DeletePolygonCommand(QUndoCommand):
                          except Exception as e:
                              logging.error(f"[UndoStack] Redo visual removal failed: {e}")
 
+    def _drop_redrawn(self):
+        """The polygon drawn in the place of the deleted one ("Edit") goes when
+        the old one comes back: they share one file. Its key may be spelled
+        another way (an import writes C:\\a.tif, a viewer C:/a.tif)."""
+        records, name = self.tab.all_polygons[self.group_name], os.path.basename(self.filepath)
+        for fp in [k for k in records if k != self.filepath and k.endswith(name)]:
+            if os.path.normcase(os.path.normpath(fp)) == os.path.normcase(os.path.normpath(self.filepath)):
+                records.pop(fp)
+                if hasattr(self.tab, '_remove_from_polygon_index'):
+                    self.tab._remove_from_polygon_index(self.group_name, fp)
+
     def undo(self):
         logging.debug(f"[UndoStack] Undo Deletion: {self.label}")
         # 1. Restore the JSON file.
@@ -4029,11 +4049,14 @@ class DeletePolygonCommand(QUndoCommand):
             if poly_data:
                 if self.group_name not in self.tab.all_polygons:
                     self.tab.all_polygons[self.group_name] = {}
+                self._drop_redrawn()
                 self.tab.all_polygons[self.group_name][self.filepath] = poly_data
                 
                 # CRITICAL: Update the polygon index for O(1) lookup in load_polygons
                 if hasattr(self.tab, '_add_to_polygon_index'):
                     self.tab._add_to_polygon_index(self.group_name, self.filepath)
+                # (the number in its file can be that of a former root)
+                self.tab._number_polygons_by_image({self.group_name: {self.filepath: poly_data}})
             else:
                 logging.warning(f"[UndoStack] Undo: No content or points to restore for {self.label}")
 
@@ -4400,6 +4423,52 @@ def _load_and_make_thumb(fp, bands=None, allow_remote=True):
     return qimg
 
 
+class _ThumbSignals(QtCore.QObject):
+    result = pyqtSignal(int, list)   # (idx, [QImage, ...])
+    finished = pyqtSignal()
+
+
+class _ThumbWorker(QtCore.QRunnable):
+    """Background worker to generate thumbnails without blocking UI.
+
+    This class and its signals stay at module level. They were made anew in each _generate_thumbnail_cache, and
+    Python could free them while the worker's last message was still on its way to the window: a crash."""
+
+    def __init__(self, tasks_list):
+        super().__init__()
+        self.tasks = tasks_list
+        self.signals = _ThumbSignals()
+        self.setAutoDelete(True)
+
+    def run(self):
+        try:
+            cv2.setNumThreads(0)
+            total_ok = 0
+            for idx, filepaths in self.tasks:
+                qimages = []
+                for fp, bands in filepaths:
+                    try:
+                        qimg = _load_and_make_thumb(fp, bands)
+                        if qimg is not None and not qimg.isNull():
+                            qimages.append(qimg)
+                            total_ok += 1
+                    except Exception as e:
+                        logging.warning(f"[ThumbWorker] Error on {fp}: {e}")
+                if qimages:
+                    self.signals.result.emit(idx, qimages)
+            logging.info(f"[ThumbWorker] Generated {total_ok} thumbnails successfully")
+        except Exception as e:
+            logging.error(f"[ThumbWorker] Fatal error: {e}")
+        finally:
+            self.signals.finished.emit()
+
+
+def _remote_failure(path, why):
+    """The message for a remote image that cannot be opened. (What failed may begin with the name of the file.)"""
+    name = os.path.basename(path)
+    return f"{name}: cannot open the remote image: {str(why).removeprefix(name + ': ')}"
+
+
 class ProjectTab(QtWidgets.QWidget):
     #: Bumped on every polygon-index change (the Polygon Manager rebuilds its
     #: reverse index when it moves). A class default, so a ProjectTab whose
@@ -4466,14 +4535,14 @@ class ProjectTab(QtWidgets.QWidget):
         # reload -- opening it only around the original delete is not enough,
         # since Ctrl+Z happens long afterwards.
         if hasattr(self, 'undo_stack'):
-            with self._bulk_polygon_delete():
+            with self._bulk_polygon_delete(), self._outlines_together():
                 self.undo_stack.undo()
         else:
             logging.warning("Undo stack not initialized.")
 
     def redo(self):
         if hasattr(self, 'undo_stack'):
-            with self._bulk_polygon_delete():
+            with self._bulk_polygon_delete(), self._outlines_together():
                 self.undo_stack.redo()
         else:
              logging.warning("Undo stack not initialized.")
@@ -6385,31 +6454,108 @@ class ProjectTab(QtWidgets.QWidget):
 
 
   
+    _DROP_EXTS = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.cogref')
+
     def dragEnterEvent(self, event):
-        import os
-        md = event.mimeData()
-        if not md.hasUrls():
-            event.ignore(); return
-        exts = {'.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.cogref'}
-        for u in md.urls():
+        for u in event.mimeData().urls():
             p = u.toLocalFile()
-            if os.path.isdir(p) or os.path.splitext(p.lower())[1] in exts:
+            if os.path.isdir(p) or p.lower().endswith(self._DROP_EXTS):
                 event.acceptProposedAction()
                 return
         event.ignore()
 
     def dropEvent(self, event):
-        import os
-        urls = [u for u in event.mimeData().urls() if u.isLocalFile()]
-        if not urls:
-            event.ignore(); return
-
-        first = urls[0].toLocalFile()
-        folder = first if os.path.isdir(first) else os.path.dirname(first)
-
-        # no dialogs: always load with batch_size=10 and replace current project
-        self.open_rgb_folder_from_path(folder, batch_size=10)
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if not paths:
+            event.ignore()
+            return
         event.acceptProposedAction()
+        # (the viewers take no drops themselves: ImageViewer.setAcceptDrops(False))
+        w = self.childAt(event.pos())
+        while w is not None and w is not self and not isinstance(w, ImageViewer):
+            w = w.parentWidget()
+        under = getattr(getattr(w, "image_data", None), "filepath", None)
+        # After the drop has ended: a question asked inside it would hold the
+        # file manager the files came from until it is answered.
+        QtCore.QTimer.singleShot(0, lambda: self._open_dropped(paths, under))
+
+    def _open_dropped(self, paths, under=None):
+        """What was dropped on the tab: images, and folders with all theirs.
+        `under`: the image it was dropped on. The user chooses (in one question)
+        to add them to the root on screen, to lay them over an image, or to open
+        them in place of the tab's images (10 per root) -- only them, or all the
+        images of their folder. A tab without images opens them; it asks only
+        when their folder has more."""
+        def images_in(folder):
+            try:
+                return [os.path.join(folder, f) for f in sorted(os.listdir(folder))
+                        if f.lower().endswith(self._DROP_EXTS)]
+            except OSError as e:
+                logging.warning("Could not list the dropped folder %s: %s", folder, e)
+                return []
+
+        def unique(items):
+            return list({os.path.normcase(os.path.normpath(p)): p for p in items}.values())
+
+        folders = unique(p for p in paths if os.path.isdir(p))
+        files = unique(p for p in paths if p.lower().endswith(self._DROP_EXTS) and os.path.isfile(p))
+        dropped = unique(files + [p for d in folders for p in images_in(d)])
+        if not dropped:
+            if folders:
+                QtWidgets.QMessageBox.warning(self, "No Images Found",
+                                              "No images were found in what was dropped.")
+            return
+        parents = unique(os.path.dirname(p) for p in files)
+        everything = unique(dropped + [p for d in parents for p in images_in(d)])
+        root = self.get_current_root_name() if self.root_names else None      # (a new tab has example names)
+        choice = "files"
+        if root is not None or len(everything) > len(dropped):
+            from .dropped_images import DroppedImagesDialog
+            shown = [fp for fp in (getattr(getattr(v, "image_data", None), "filepath", None)
+                                   for v in self._tab_viewers()) if fp]
+            ask = DroppedImagesDialog(self, dropped, everything, len(unique(folders + parents)), root, shown,
+                                      under if under in shown else None)
+            self.window().activateWindow()      # the file manager has the focus after a drop
+            ask.exec_()
+            choice, over = ask.choice, ask.over if shown else None
+            ask.deleteLater()
+        if choice == "root":
+            self.add_images_to_root(dropped)
+        elif choice == "layers":
+            self.viewer_layers().add_and_tell(over, dropped)
+        elif choice is not None:
+            whole = parents if choice == "folder" and not folders else folders if not files else []
+            if len(whole) == 1:                 # (a folder and nothing else)
+                self.open_rgb_folder_from_path(whole[0], batch_size=10)
+            else:
+                self.open_image_paths(everything if choice == "folder" else dropped, 10)
+
+    def add_images_to_root(self, paths):
+        """More images in the root on screen, a window each. Those the project
+        has already are not added again, and the user is told which."""
+        root = self.get_current_root_name() if self.root_names else None
+        if root is None:
+            return
+        self._filepath_to_root_cache = None     # (it notices only another NUMBER of roots)
+        had = {p: self.get_root_by_filepath(p) for p in paths}
+        new = [p for p in paths if had[p] is None]
+        if new:
+            self.multispectral_image_data_groups[root] = \
+                list(self.multispectral_image_data_groups.get(root) or []) + new
+            from . import remove_image
+            remove_image.changed(self, new)     # (one that was removed can have its polygons still)
+            logging.info("%d image(s) added to root '%s': %s", len(new), root, new)
+            self.refresh_viewer(root_name=root)
+        if len(new) < len(paths):
+            QtWidgets.QMessageBox.information(
+                self, "Add to this root", "In this project already, and not added again:\n\n" + "\n".join(
+                    f"{os.path.basename(p)} ({'this root' if r == root else f'root {r}'})"
+                    for p, r in had.items() if r is not None))
+
+    def remove_viewer(self, viewer):
+        """Take the image of a viewer out of the project. Its file stays on the disk, and Ctrl+Z brings it back."""
+        from . import remove_image
+        return remove_image.remove(self, viewer)
 
     def _set_nav_enabled(self, enabled: bool):
         """Enable/disable the Previous / Next navigation while a root loads
@@ -6634,7 +6780,7 @@ class ProjectTab(QtWidgets.QWidget):
             from .raster_reader import last_probe_error as _last_probe_error
             why = preview_err or _last_probe_error(filepath) or (
                 "not a tiled TIFF that can be read window by window")
-            raise RuntimeError(f"{os.path.basename(filepath)}: cannot open the remote image: {why}")
+            raise RuntimeError(_remote_failure(filepath, why))
 
         # --- 1) TIFF preflight: if it's a real stack, go straight to tifffile ---
         if ext in (".tif", ".tiff") and _tifffile_is_stack(filepath):
@@ -7207,7 +7353,6 @@ class ProjectTab(QtWidgets.QWidget):
 
         # Initialize Polygon Manager
         self.polygon_manager = PolygonManager(self)  # Ensure PolygonManager is defined
-        self.polygon_manager.list_widget.itemClicked.connect(self.select_polygon_from_manager)
         self.polygon_manager.clear_all_polygons_signal.connect(self.clean_all_polygons)
         self.polygon_manager.edit_group_signal.connect(self.start_editing_group)
         self.inspection_on = False
@@ -7393,6 +7538,9 @@ class ProjectTab(QtWidgets.QWidget):
         self.rectZoomAct.triggered.connect(self.toggle_rect_zoom_mode)
         self.rectZoomAct.setToolTip("R - Right-click and drag in the viewer to draw a rectangle, then release to zoom into that area")
         self.addAction(self.rectZoomAct)
+
+        from . import own_window
+        own_window.keys(self)
 
         # Tooltips that show ONLY shortcuts on hover
         def _shortcuts_only(act: QtWidgets.QAction):
@@ -7709,6 +7857,7 @@ class ProjectTab(QtWidgets.QWidget):
         self._root_thumb_failed = set()   # roots whose first image gives no thumbnail
         self._slider_preview = _SliderPreviewTooltip(self)
         self._thumb_gen_running = False
+        self._thumb_again = False     # the thumbnails being made are for former roots: once more when done
         self._preview_active = False  # True only while user is dragging the slider
 
 
@@ -7822,7 +7971,8 @@ class ProjectTab(QtWidgets.QWidget):
              if hasattr(self, "viewer_widgets") and self.viewer_widgets:
                  # Prefer the first viewer as representative source
                  # We need to grab the GLOBAL Fixed Zoom state from the current visual state
-                 first_rec = self.viewer_widgets[0]
+                 # (in the tabs of the project's own window: the one in front, the others are disabled)
+                 first_rec = next((r for r in self.viewer_widgets if r['viewer'].isEnabled()), self.viewer_widgets[0])
                  v = first_rec.get('viewer') if isinstance(first_rec, dict) else None
                  if v and hasattr(v, "_zoombar") and v._zoombar:
                      # Update the fixed center global state
@@ -8301,45 +8451,7 @@ class ProjectTab(QtWidgets.QWidget):
         # (a new one: a worker that still runs for the former images has its own)
         thumbnails = self._root_thumbnails = {}
         self._root_thumb_failed.clear()
-
-        class _ThumbWorker(QtCore.QRunnable):
-            """Background worker to generate thumbnails without blocking UI."""
-            class Signals(QtCore.QObject):
-                result = pyqtSignal(int, list)   # (idx, [QImage, ...])
-                finished = pyqtSignal()
-
-            def __init__(self, tasks_list):
-                super().__init__()
-                self.tasks = tasks_list
-                self.signals = _ThumbWorker.Signals()
-                self.setAutoDelete(True)
-
-            @staticmethod
-            def _load_and_make_thumb(fp):
-                """Load any image (8/16-bit, 1-N bands, TIFF/PNG/JPG) → 8-bit RGB thumbnail."""
-                return _load_and_make_thumb(fp)
-
-            def run(self):
-                try:
-                    cv2.setNumThreads(0)
-                    total_ok = 0
-                    for idx, filepaths in self.tasks:
-                        qimages = []
-                        for fp, bands in filepaths:
-                            try:
-                                qimg = _load_and_make_thumb(fp, bands)
-                                if qimg is not None and not qimg.isNull():
-                                    qimages.append(qimg)
-                                    total_ok += 1
-                            except Exception as e:
-                                logging.warning(f"[ThumbWorker] Error on {fp}: {e}")
-                        if qimages:
-                            self.signals.result.emit(idx, qimages)
-                    logging.info(f"[ThumbWorker] Generated {total_ok} thumbnails successfully")
-                except Exception as e:
-                    logging.error(f"[ThumbWorker] Fatal error: {e}")
-                finally:
-                    self.signals.finished.emit()
+        self._thumb_again = False
 
         worker = _ThumbWorker(tasks)
 
@@ -8350,6 +8462,8 @@ class ProjectTab(QtWidgets.QWidget):
 
         def _on_thumb_finished():
             self._thumb_gen_running = False
+            if self._thumb_again:           # (a root came or went meanwhile: remove_image.py)
+                self._generate_thumbnail_cache()
 
         worker.signals.result.connect(_on_thumb_result, QtCore.Qt.QueuedConnection)
         worker.signals.finished.connect(_on_thumb_finished, QtCore.Qt.QueuedConnection)
@@ -8439,6 +8553,7 @@ class ProjectTab(QtWidgets.QWidget):
     def handle_image_loaded(self, image_data):
         # Create ImageViewer and associated widgets
         viewer = ImageViewer()
+        self._watch_layers(viewer)
         viewer.polygon_drawn.connect(self.on_polygon_drawn)
         viewer.polygon_changed.connect(self.on_polygon_modified)
 
@@ -8608,7 +8723,7 @@ class ProjectTab(QtWidgets.QWidget):
                 x[..., ch] *= float(arr[ch])
         return x
 
-    def load_polygons(self, viewer, image_data, ax_cfg=None, only_groups=None):
+    def load_polygons(self, viewer, image_data, ax_cfg=None, only_groups=None, part=None):
             """
             Optimized load_polygons (v2 - High Performance):
             1. Prefers in-memory self.all_polygons (Instant).
@@ -8619,6 +8734,9 @@ class ProjectTab(QtWidgets.QWidget):
             6. only_groups: draw just these groups (the chunked draw after a
                bulk replicate -- _draw_groups_chunked). Items already in the
                scene are skipped either way.
+            7. part: the number of this slice of a draw that stays hidden to
+               its end. What holds for the whole viewer is set by slice 0; the
+               filter's colours and the repaint are left to who ends the draw.
             """
             import os
             import json
@@ -8638,7 +8756,7 @@ class ProjectTab(QtWidgets.QWidget):
             try:
                 from .polygon_manager import PolygonManager
                 # Find the manager instance (modeless dialog) attached to this tab
-                found = self.findChildren(PolygonManager)
+                found = self.findChildren(PolygonManager) if not part else None
                 if found:
                     pm = found[0]
                     if hasattr(pm, "show_labels_checkbox"):
@@ -8760,11 +8878,15 @@ class ProjectTab(QtWidgets.QWidget):
                     # Use a specific glob to minimize file system scanning
                     pattern = f"*_{os.path.splitext(filename)[0]}_polygons.json"
                     group_files = glob.glob(os.path.join(polygons_dir, pattern))
+                    images_of = self._images_of_polygon_files(group_files)
                     
                     for poly_file in group_files:
                         try:
                             with open(poly_file, 'r', encoding='utf-8') as f:
                                 p_data = json.load(f)
+                            # The number in the file can be that of a former root
+                            if poly_file in images_of and isinstance(p_data, dict):
+                                p_data['root'] = self._sidecar_root_id(images_of[poly_file])
 
                             # Determine the group name WITHOUT splitting on "_".
                             # Filename format: {group}_{base}_polygons.json, but group
@@ -8831,7 +8953,6 @@ class ProjectTab(QtWidgets.QWidget):
             
             # Disable Scene Indexing and Updates for massive performance boost during add
             scene = getattr(viewer, "_scene", None)
-            old_idx_method = scene.itemIndexMethod() if scene else None
             old_update_mode = viewer.viewportUpdateMode() if hasattr(viewer, "viewportUpdateMode") else None
 
             viewer.blockSignals(True)
@@ -8880,8 +9001,10 @@ class ProjectTab(QtWidgets.QWidget):
                     is_lod_pts = False
                     lod_level = None
                     pts = None
+                    # (its own, too, once it was read: making it again from the
+                    # whole outline took longer than drawing the crown)
                     if isinstance(polygon_data, polygon_lod.LazyPolygonRecord) \
-                            and not polygon_data.is_materialised:
+                            and polygon_data.display_holds:
                         dp = dict.get(polygon_data, 'display_points') or []
                         if dp:
                             pts = dp
@@ -8939,6 +9062,7 @@ class ProjectTab(QtWidgets.QWidget):
                     # -- Generate QPolygonF --
                     qpoly = None
                     xy_img = None       # the ring as an array, in image pixels
+                    inside = False      # its box is wholly in the frame
                     
                     # DEBUG: Log coordinate scaling info for geometry changes
                     if logging.getLogger().isEnabledFor(logging.DEBUG):
@@ -8974,10 +9098,14 @@ class ProjectTab(QtWidgets.QWidget):
 
                             # numpy fill instead of one QPointF per vertex
                             # (image_viewer.qpolygonf_from_xy)
-                            _xy = xy_img = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+                            _xy = xy_img = ring_array(pts)
                             if not is_identity:
                                 _xy = _xy * (final_sx, final_sy)
                             poly_item_space = qpolygonf_from_xy(_xy)
+                            _box = poly_item_space.boundingRect()
+                            inside = (_box.left() > 0.0 and _box.top() > 0.0
+                                      and _box.right() < ref_w * final_sx
+                                      and _box.bottom() < ref_h * final_sy)
 
                             # Map to Scene (One call per polygon instead of per point)
                             qpoly = pixitem.mapToScene(poly_item_space)
@@ -9050,7 +9178,7 @@ class ProjectTab(QtWidgets.QWidget):
                                 logging.debug("[load_polygons] point '%s' is outside the current "
                                               "frame -- not drawn", ident)
                                 continue
-                        elif coord_space == "image" and ref_w and ref_h and pts:
+                        elif coord_space == "image" and ref_w and ref_h and pts and not inside:
                             # Likewise a crown the current crop leaves ENTIRELY
                             # outside the image: drawn, it would float beside it.
                             # Kept in memory and on disk, so widening the crop
@@ -9132,24 +9260,14 @@ class ProjectTab(QtWidgets.QWidget):
                 t_draw = time.perf_counter() - t0
                 
                 if scene:
-                    if old_idx_method is not None:
-                        # Restore whatever the scene had. NoIndex is used only
-                        # DURING the bulk add above (where it avoids per-insert
-                        # tree maintenance); it is the wrong steady state,
-                        # because every viewport repaint and every hit-test then
-                        # costs a linear scan of the whole scene.
-                        #
-                        # An earlier revision of this line forced NoIndex
-                        # permanently above 1000 items, on the theory that the
-                        # BspTree rebuild was what made large imports slow.
-                        # Measured, that theory is wrong: building the tree for
-                        # 3000 items costs 3.5 ms and for 6000 items 16.7 ms
-                        # (negligible), while NoIndex makes viewport queries
-                        # 2.7x SLOWER at 3000 items. The real cost was the
-                        # inflated item boundingRect -- see
-                        # EditablePolygonItem._invalidate_geometry_cache.
-                        scene.setItemIndexMethod(old_idx_method)
+                    # NoIndex is used only DURING the bulk add above (where it
+                    # avoids per-insert tree maintenance); it is the wrong
+                    # steady state, because every viewport repaint and every
+                    # hit-test then costs a linear scan of the whole scene.
+                    # Building the tree for 3000 items costs 3.5 ms, for 6000
+                    # items 16.7 ms.
                     scene.blockSignals(False)
+                    index_scene(scene)
                 
                 if old_update_mode is not None and hasattr(viewer, "setViewportUpdateMode"):
                     viewer.setViewportUpdateMode(old_update_mode)
@@ -9180,13 +9298,13 @@ class ProjectTab(QtWidgets.QWidget):
                 try:
                     pm = getattr(self, "polygon_manager", None)
                     style_map = getattr(pm, "_last_filter_style_map", None) if pm is not None else None
-                    if style_map and hasattr(viewer, "apply_polygon_style_map"):
+                    if style_map and part is None and hasattr(viewer, "apply_polygon_style_map"):
                         viewer.apply_polygon_style_map(style_map)
                 except Exception:
                     logging.debug("[load_polygons] reapplying filter style failed", exc_info=True)
 
                 # Trigger one final repaint
-                if scene:
+                if scene and part is None:
                     scene.update()
                 
                 # ALWAYS log the COUNT; gate only the timing breakdown.
@@ -9413,8 +9531,7 @@ class ProjectTab(QtWidgets.QWidget):
                 parent_widget or self, "Replicate",
                 "Save the project first: copies are stored in its polygons folder.")
             return 0
-        polygons_dir = os.path.join(self.project_folder, "polygons")
-        os.makedirs(polygons_dir, exist_ok=True)
+        polygons_dir = self.polygons_folder()
 
         wanted = list(dict.fromkeys(g for g in (groups or []) if g))
         wanted_set = set(wanted)
@@ -9484,8 +9601,7 @@ class ProjectTab(QtWidgets.QWidget):
         if not self.project_folder:
             QtWidgets.QMessageBox.warning(self, title, "Save the project first.")
             return 0
-        polygons_dir = os.path.join(self.project_folder, "polygons")
-        os.makedirs(polygons_dir, exist_ok=True)
+        polygons_dir = self.polygons_folder()
         self._bulk_collect = []
         try:
             for tgt in target_roots:
@@ -9585,7 +9701,7 @@ class ProjectTab(QtWidgets.QWidget):
             (getattr(self, "_dirty_polys", None) or set())
         if (group, key) in dirty:
             return None
-        if not isinstance(rec, polygon_lod.LazyPolygonRecord) or rec.is_materialised:
+        if not isinstance(rec, polygon_lod.LazyPolygonRecord) or (rec.is_materialised and not rec.unread):
             return None                 # memory is the truth
         path = rec.source_path
         return path if path and os.path.exists(path) else None
@@ -9594,6 +9710,7 @@ class ProjectTab(QtWidgets.QWidget):
         """Jobs for polygon_bulk: one per (crown, target image). Hard-link
         jobs where the source file is current; copies otherwise."""
         from . import polygon_bulk
+        self._flush_dirty_polygons()        # (the files it replaces are put aside for its undo)
         jobs = []
         pm_cache = {}           # (source key, target) -> point map: once per image pair, not per crown
 
@@ -9715,8 +9832,7 @@ class ProjectTab(QtWidgets.QWidget):
         from . import polygon_bulk
         if not self.project_folder:
             return 0
-        polygons_dir = os.path.join(self.project_folder, "polygons")
-        os.makedirs(polygons_dir, exist_ok=True)
+        polygons_dir = self.polygons_folder()
         info_by_fp = {}
         tag = "imp%d" % int(time.time() * 1000)
         jobs = []
@@ -9900,7 +10016,9 @@ class ProjectTab(QtWidgets.QWidget):
         the draw of a whole image (_schedule_polygons_for_viewer): shown
         chunk by chunk, every crown drawn so far was painted again one item
         at a time on each repaint in between -- more work than the chunks
-        themselves (14,126 item paints for 5,724 crowns, measured).
+        themselves (14,126 item paints for 5,724 crowns, measured). Such draws
+        take turns, the viewer under the mouse first: side by side, eight
+        viewers of 2,400 crowns all stood empty until the last second.
 
         Returns the function that ends the draw early (it puts the viewer's
         repainting back); None when there was nothing to draw. `on_end` is
@@ -9915,7 +10033,7 @@ class ProjectTab(QtWidgets.QWidget):
             ax_cfg = self._load_ax_json(fp) or {}
         except Exception:
             ax_cfg = None
-        state = {"i": 0, "done": False}
+        state = {"i": 0, "part": 0, "done": False}
         timer = QtCore.QTimer(self)
         # Single shot, started again after each chunk: the next chunk waits
         # behind whatever the event loop already holds (input, repaints, other
@@ -9927,6 +10045,18 @@ class ProjectTab(QtWidgets.QWidget):
         if not hasattr(self, "_chunk_draw_timers"):
             self._chunk_draw_timers = set()
         self._chunk_draw_timers.add(timer)
+        waiting = self.__dict__.setdefault("_draws_waiting", [])     # [(timer, viewer)], hold_paint draws only
+
+        def _turn():
+            """The next slice: of the viewer under the mouse, else of the one asked for first."""
+            at, chosen = QtGui.QCursor.pos(), None
+            for t, v in waiting:
+                t.stop()
+                if (chosen is None and not sip.isdeleted(v) and v.isVisible() and v.isEnabled()
+                        and v.rect().contains(v.mapFromGlobal(at))):
+                    chosen = t
+            if waiting:
+                (chosen or waiting[0][0]).start()
 
         viewer._batch_hold = getattr(viewer, "_batch_hold", 0) + 1
 
@@ -9937,11 +10067,17 @@ class ProjectTab(QtWidgets.QWidget):
             try:
                 timer.stop()
                 self._chunk_draw_timers.discard(timer)
+                if hold_paint:
+                    waiting[:] = [w for w in waiting if w[0] is not timer]
+                    _turn()
                 timer.deleteLater()
             except Exception:
                 pass
             try:
                 if not sip.isdeleted(viewer):
+                    style = getattr(getattr(self, "polygon_manager", None), "_last_filter_style_map", None)
+                    if hold_paint and style:         # (left to the end by the slices)
+                        viewer.apply_polygon_style_map(style)
                     viewer._batch_hold = max(0, getattr(viewer, "_batch_hold", 1) - 1)
                     if not viewer._batch_hold:
                         viewer.invalidate_polygon_batch()
@@ -9973,7 +10109,9 @@ class ProjectTab(QtWidgets.QWidget):
                 state["i"] += chunk
                 if part:
                     n0 = len(getattr(viewer, "polygons", ()) or ())
-                    self.load_polygons(viewer, cur, ax_cfg=ax_cfg, only_groups=set(part))
+                    self.load_polygons(viewer, cur, ax_cfg=ax_cfg, only_groups=set(part),
+                                       part=state["part"] if hold_paint else None)
+                    state["part"] += 1
                     if hold_paint:
                         for rec in viewer.polygons[n0:]:
                             it = rec.get("item") if isinstance(rec, dict) else None
@@ -9982,18 +10120,28 @@ class ProjectTab(QtWidgets.QWidget):
                 if state["i"] >= len(groups):
                     _stop()
                     viewer.viewport().update()
-                elif not state["done"]:
+                elif state["done"]:
+                    pass
+                elif hold_paint:
+                    _turn()
+                else:
                     timer.start()
             except Exception:
                 logging.debug("[bulk] chunked draw failed", exc_info=True)
                 _stop()
 
         timer.timeout.connect(_tick)
-        timer.start()
+        if hold_paint:
+            waiting.append((timer, viewer))
+            if len(waiting) == 1:           # (else the one drawing passes the turn on)
+                _turn()
+        else:
+            timer.start()
         return _stop
 
     def _undo_bulk_add(self, entries):
         from . import polygon_bulk
+        self._flush_dirty_polygons()        # (a file put aside must say what memory says)
         by_fp = {}
         dirty_sets = [getattr(self, "_dirty_polygon_entries", None), getattr(self, "_dirty_polys", None)]
         for e in reversed(entries):
@@ -10853,7 +11001,10 @@ class ProjectTab(QtWidgets.QWidget):
             if not polygons:
                 continue
 
+            source_viewer.read_outlines(polygons)
             for polygon_item in polygons:
+                if not source_viewer.ensure_full_geometry(polygon_item):
+                    continue                # (its file cannot be read; drawn, it is only its simplified outline)
                 # Source scene points - must use mapToScene to get actual scene coordinates
                 # because polygon_item.polygon contains LOCAL coordinates, and the item
                 # may have been moved (which changes its scene position but not its local polygon)
@@ -11706,7 +11857,7 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception:
             pass
         if image_path is None and loaded_viewers:
-            active_viewer, image_path = loaded_viewers[0]
+            active_viewer, image_path = next((r for r in loaded_viewers if r[0].isEnabled()), loaded_viewers[0])
 
         if not image_path or not os.path.exists(image_path):
             QtWidgets.QMessageBox.warning(self, "No Image", "No active image to sample from.")
@@ -11718,12 +11869,11 @@ class ProjectTab(QtWidgets.QWidget):
         is_georeferenced = False
         gsd = None
         try:
-            from .shapefile_io import get_geotiff_transform
-            transform, crs = get_geotiff_transform(image_path)
-            if transform:
+            from . import canopy_finder as CF
+            geo = CF.georef(image_path)
+            if geo is not None:
                 is_georeferenced = True
-                scale_x, scale_y = abs(transform[1]), abs(transform[5])
-                gsd = ((scale_x + scale_y) / 2.0) * (111320.0 if scale_x < 0.01 else 1.0)
+                gsd = sum(CF.gsd_m(geo, geo.raw_w / 2.0, geo.raw_h / 2.0)) / 2.0
         except Exception as e:
             logging.debug(f"Could not read GeoTIFF transform for random shapes: {e}")
 
@@ -12639,7 +12789,7 @@ class ProjectTab(QtWidgets.QWidget):
                     QtWidgets.QApplication.processEvents()
                 except Exception:
                     pass
-            if done_count >= total:
+            if done_count >= total or stop_event.is_set():     # (the next root does not wait for all that a cancelled one still reads)
                 finalize()
 
         finalized = {"done": False}
@@ -12679,11 +12829,19 @@ class ProjectTab(QtWidgets.QWidget):
                     # Re-apply rectangle zoom mode if it was enabled
                     if hasattr(self, "rectZoomAct") and self.rectZoomAct.isChecked():
                         self._apply_rect_zoom_to_viewers(True)
-                    if errors:
+                    # Each is told once in a box: every refresh and every return to this root asked for another OK.
+                    # After that in the status bar.
+                    told = self.__dict__.setdefault("_load_errors_told", set())
+                    new = [m for _, m in errors if m not in told]
+                    told.update(new)
+                    if new:
                         QtWidgets.QMessageBox.warning(
                             self, "Some Images Failed",
-                            "\n".join(m for _, m in errors[:15]) + ("\n..." if len(errors) > 15 else "")
+                            "\n".join(new[:15]) + ("\n..." if len(new) > 15 else "")
                         )
+                    elif errors and callable(getattr(self.window(), "statusBar", None)):
+                        more = f" (and {len(errors) - 1} more)" if len(errors) > 1 else ""
+                        self.window().statusBar().showMessage(f"Not shown: {errors[0][1]}{more}", 15000)
 
             # Mark idle and re-enable nav
             self._load_busy = False
@@ -12695,7 +12853,14 @@ class ProjectTab(QtWidgets.QWidget):
                 self._pending_root = None
                 QtCore.QTimer.singleShot(0, lambda: self.load_image_group(nxt))
 
+        def on_back(idx, imgd):
+            """An image whose link was dead can be read again: the root on screen is shown anew, with it."""
+            if tok == self._load_token and not sip.isdeleted(self):
+                self._store_cached_imgdata(indexed_paths[idx][1], imgd)
+                self.load_image_group(root_name)
+
         # --- Enqueue tasks (with cache check) ---
+        from .remote_raster import gone
         cache_hits = 0
         for idx, fp in indexed_paths:
             # PERFORMANCE: Check ImageData cache first - skip loading if cached
@@ -12726,9 +12891,19 @@ class ProjectTab(QtWidgets.QWidget):
                 global_mods=global_mods,
                 stop_event=stop_event
             )
-            worker.signals.result.connect(on_result)
-            worker.signals.error.connect(on_error)
-            worker.signals.done_one.connect(on_done_one)
+            dead = gone(fp, ask_again=True)
+            if dead:
+                # Its server said there is no such file. The other images do not wait to hear it again (1 to 6 s at
+                # every refresh); it is asked all the same.
+                worker.signals.result.connect(on_back)
+                errors.append((idx, _remote_failure(fp, dead)))
+                done_count += 1
+                if done_count >= total:
+                    QtCore.QTimer.singleShot(0, finalize)
+            else:
+                worker.signals.result.connect(on_result)
+                worker.signals.error.connect(on_error)
+                worker.signals.done_one.connect(on_done_one)
             pool.start(worker)
         
         if cache_hits > 0:
@@ -12822,6 +12997,10 @@ class ProjectTab(QtWidgets.QWidget):
                         raise
                     time.sleep(0.03 * (attempt + 1))
             tmp = None
+            # _load_ax_json knows a file by its time: of two writes within one tick of the clock (up to 16 ms on
+            # Windows) the second was not seen, and what was read between them came back, also into the file.
+            if getattr(self, "_ax_json_cache", None):
+                self._ax_json_cache.pop(path, None)
         except Exception as e:
             logging.warning(f"Failed to write {path}: {e}")
         finally:
@@ -14362,6 +14541,8 @@ class ProjectTab(QtWidgets.QWidget):
         Returns the parsed dict or None.  Result is NOT cached across
         process_polygon calls (the caller caches as needed).
         """
+        if self._read_as_layer(filepath):
+            return None
         base = os.path.splitext(os.path.basename(filepath))[0] + ".ax"
         cands = []
         pf = getattr(self, "project_folder", None)
@@ -14531,6 +14712,15 @@ class ProjectTab(QtWidgets.QWidget):
                 return val
 
         exif_key = os.path.normcase(os.path.abspath(filepath))
+
+        # A layer over an image (layer_values.jobs): its file is read like any
+        # other's, and its rows are signed as those of the polygon on that image.
+        _of_layer = polygon_dict.get("_layer")
+        _of_file = filepath
+        if _of_layer:
+            _of_file = _of_layer["main"]
+            model_loaded = False                 # (trained on the bands of the image)
+            opts = dict(opts or {}, shrink={})   # (done before it was carried over)
 
         def _count01_vec(vals, tol=1e-6):
             v = np.asarray(vals, dtype=np.float32)
@@ -15927,9 +16117,9 @@ class ProjectTab(QtWidgets.QWidget):
                 return data_rows, modified_polygons
 
             name = polygon_dict.get("name", "")
-            root_name = self.get_root_by_filepath(filepath)
+            root_name = self.get_root_by_filepath(_of_file)
             root_id = self.root_id_mapping.get(root_name, "N/A")
-            _root_lat, _root_lon = self._csv_coordinates(filepath)
+            _root_lat, _root_lon = self._csv_coordinates(_of_file)
 
             pts_img = self._points_to_export_frame(filepath, parsed_points, polygon_dict, img.shape)
             pts_img = _to_index_coords(pts_img, W, H)
@@ -16442,16 +16632,17 @@ class ProjectTab(QtWidgets.QWidget):
             else:
                 mod_points = original_points
 
-            modified_polygons.append({
-                "group_name": group_name,
-                "filepath": filepath,
-                "object_id": polygon_dict.get("name", ""),
-                "modified_points": mod_points
-            })
+            if not _of_layer:
+                modified_polygons.append({
+                    "group_name": group_name,
+                    "filepath": filepath,
+                    "object_id": polygon_dict.get("name", ""),
+                    "modified_points": mod_points
+                })
 
-            root_name = self.get_root_by_filepath(filepath)
+            root_name = self.get_root_by_filepath(_of_file)
             root_id = self.root_id_mapping.get(root_name, "N/A")
-            _root_lat, _root_lon = self._csv_coordinates(filepath)
+            _root_lat, _root_lon = self._csv_coordinates(_of_file)
 
             def _build_roi_nodata(slices, vals):
                 """Master NoData mask over an ROI, matching the full-frame result.
@@ -16467,7 +16658,7 @@ class ProjectTab(QtWidgets.QWidget):
                     return None
 
             # ===== Special case: FullFrame uses ALL pixels (no polygon rasterization) =====
-            is_fullframe = (name == "FullFrame" or
+            is_fullframe = ((name == "FullFrame" and not _of_layer) or
                            (len(mod_points) == 4 and
                             any(p[0] == 0 and p[1] == 0 for p in mod_points) and
                             any(p[0] >= W - 2 and p[1] >= H - 2 for p in mod_points)))
@@ -16520,6 +16711,12 @@ class ProjectTab(QtWidgets.QWidget):
                 if num_pixels == 0:
                     logging.warning(f"No pixels found within polygon for '{filepath}'. Skipping.")
                     return data_rows, modified_polygons
+                if _of_layer and _of_layer.get("masks"):
+                    # what the mask polygons leave out of the image, on the layer too
+                    for ring in _of_layer["masks"]:
+                        cv2.fillPoly(mask_roi, [(np.round(ring) - (x0, y0)).astype(np.int32).reshape((-1, 1, 2))], 0)
+                    mask_b = (mask_roi != 0)
+                    num_pixels = int(mask_b.sum())
 
                 # Lazy path fetches every band's tiles for this bbox in one
                 # threaded pass; the list comprehension would issue one read per
@@ -17222,6 +17419,9 @@ class ProjectTab(QtWidgets.QWidget):
                 if _prop_cells:
                     row.update(_prop_cells)
                 unique_data_rows.append(row)
+        if _of_layer:
+            from .layer_values import label_rows
+            label_rows(unique_data_rows, _of_layer)
 
         # Memory note: all large locals (img, chans, nd_masks, img_float, etc.)
         # are automatically freed when this function returns.  The long-lived
@@ -17332,6 +17532,16 @@ class ProjectTab(QtWidgets.QWidget):
             #     -> kept as separate rows, since each becomes its own Point
             #     feature downstream.
             shp_stats_lookup = None
+            # Rows of added layers are no shapes of their own: their statistics
+            # go to the shape's record, under names that begin with L1, L2 ...
+            from . import layer_values
+            layer_jobs = [job for job in polygons_to_process if isinstance(job[2], dict) and "_layer" in job[2]]
+            layer_rows, layer_said = [], ""
+            if layer_jobs:
+                polygons_to_process = [job for job in polygons_to_process if not (isinstance(job[2], dict)
+                                                                                  and "_layer" in job[2])]
+                layer_rows = [_r for _r in data_rows or [] if isinstance(_r, dict) and _r.get("Layer")]
+                data_rows = [_r for _r in data_rows or [] if not (isinstance(_r, dict) and _r.get("Layer"))]
             try:
                 def _obj_base(obj_id):
                     s = str(obj_id or "")
@@ -17379,6 +17589,8 @@ class ProjectTab(QtWidgets.QWidget):
                     shp_stats_lookup[(_g, _fp)] = [
                         _merge_channel_rows(rs) for rs in _by_obj.values()
                     ]
+                if layer_rows:
+                    layer_said = layer_values.into_shapes(shp_stats_lookup, layer_rows, layer_jobs)
                 logging.info(
                     f"[CSV export] Shapefile: prepared statistics for "
                     f"{sum(1 for v in shp_stats_lookup.values() if v)}/"
@@ -17403,6 +17615,8 @@ class ProjectTab(QtWidgets.QWidget):
                 get_ax_path_fn=getattr(self, "_ax_path_for", None),
                 stats_lookup=shp_stats_lookup,
             )
+            if layer_said:
+                shp_warnings = [layer_said] + list(shp_warnings or [])
 
             if not features:
                 warn_msg = "No features could be converted for shapefile export."
@@ -17502,6 +17716,8 @@ class ProjectTab(QtWidgets.QWidget):
 
         # EXIF map — only if requested, mirroring save_polygons_to_csv's own gate.
         exif_tags, exif_data_dict = ['FakePath'], {fp: {'FakePath': 'x'} for fp in filepaths}
+        if include_exif_opt:
+            filepaths += self._layer_files_of(filepaths, opts)
         if include_exif_opt and filepaths:
             try:
                 with self._busy_dialog("Extracting EXIF..."):
@@ -17568,7 +17784,58 @@ class ProjectTab(QtWidgets.QWidget):
                     )
                     rows = []
                 results[(group_name, filepath)] = rows or []
+        jobs = self._layer_jobs([(g, fp, pd) for g, by_fp in selected_polys.items() if isinstance(by_fp, dict)
+                                 for fp, pd in by_fp.items() if isinstance(pd, dict)], opts)
+        if jobs:
+            from . import layer_values
+            said = layer_values.into_shapes(results, self._rows_of_layers(jobs, opts, exif_data_dict, exif_tags), jobs)
+            self._layers_note = "; ".join(x for x in (self._layers_note, said) if x)
         return results
+
+    # ---------------- the added layers (layer_values.py) ----------------
+    def _layer_jobs(self, items, opts, dialog=None):
+        """What the added layers of their images add to an export of `items`, (group, image, record): the same with a
+        layer's file and the polygon as it lies there. What is to be said of the layers is left in _layers_note.
+        None: canceled in `dialog`."""
+        self._layers_note = ""
+        if not self._has_layers():
+            return []
+        try:
+            from . import layer_values
+            got = layer_values.jobs(self, items, opts, dialog)
+            if got is None:
+                return None
+            jobs, self._layers_note = got
+            return jobs
+        except Exception as e:
+            logging.warning("[layers] the added layers were not measured", exc_info=True)
+            self._layers_note = f"WARNING: the added layers were NOT measured ({e or e.__class__.__name__})"
+            return []
+
+    def _layer_files_of(self, images, opts=None):
+        """The files of the added layers over these images (normalized), that are not among them."""
+        if not (opts or {}).get("layers", True) or not self._has_layers():
+            return []
+        try:
+            from . import layer_values
+            known = {os.path.normcase(os.path.abspath(p)) for p in images}
+            more = [os.path.normcase(os.path.abspath(p)) for p in layer_values.files(self, images)]
+            return [p for p in dict.fromkeys(more) if p not in known]
+        except Exception:
+            logging.warning("[layers] the files of the added layers were not found", exc_info=True)
+            return []
+
+    def _rows_of_layers(self, jobs, opts, exif_data_dict, exif_tags):
+        """process_polygon rows of these _layer_jobs; one that fails is left out."""
+        rows = []
+        for group, path, record in jobs:
+            try:
+                rows += self.process_polygon(group, path, record, exif_data_dict, exif_tags, False, opts)[0]
+            except Exception as e:
+                logging.warning("Stats of %s on the layer %s failed: %s", group, path, e)
+                self._layers_note = "; ".join(x for x in (
+                    self._layers_note, f"{group} was NOT measured on {os.path.basename(path)}: {e}") if x)[:2000]
+        return rows
 
     def save_polygons_to_csv(self, options=None):
         """
@@ -17777,6 +18044,8 @@ class ProjectTab(QtWidgets.QWidget):
             for fp in group_polygons.keys():
                 filepaths_with_polygons.append(fp)
         filepaths_with_polygons = list({_normkey(p) for p in filepaths_with_polygons})
+        if include_exif_opt:
+            filepaths_with_polygons += self._layer_files_of(filepaths_with_polygons, opts)
 
         # Build EXIF map / tags per option
         if include_exif_opt:
@@ -18158,6 +18427,13 @@ class ProjectTab(QtWidgets.QWidget):
                 _attach_annot(self, group_name, filepath, pd_disk)
                 snap_jobs.append([group_name, filepath, pd_disk])
 
+            # The added layers: each polygon once more, on the pixels of every layer
+            _layer_jobs = [] if _snap_cancelled else self._layer_jobs(snap_jobs, opts, snap_progress)
+            if _layer_jobs is None:
+                _snap_cancelled = True
+            else:
+                snap_jobs += _layer_jobs
+
             if _snap_cancelled:
                 snap_progress.close()
                 try:
@@ -18191,6 +18467,8 @@ class ProjectTab(QtWidgets.QWidget):
                 polygons_to_process = [
                     (g, fp, attach_export_values(self, g, fp, dict(pd)) if isinstance(pd, dict) else pd)
                     for (g, fp, pd) in polygons_to_process]
+            polygons_to_process = polygons_to_process + [
+                tuple(job) for job in self._layer_jobs(polygons_to_process, opts) or []]
         finally:
             try:
                 snap_progress.close()
@@ -18219,6 +18497,10 @@ class ProjectTab(QtWidgets.QWidget):
             return None
         
         # ============ FOREGROUND EXPORT (original blocking behavior) ============
+        if any("_layer" in pd for (_g, _fp, pd) in polygons_to_process if isinstance(pd, dict)):
+            from .layer_values import COLUMNS as _layer_columns
+            _at = fieldnames_raw.index('File Name') + 1
+            fieldnames_raw[_at:_at] = _layer_columns
         # Progress dialog
         progress_dialog = QtWidgets.QProgressDialog("Processing...", "Cancel", 0, n_polygons, self)
         progress_dialog.setWindowModality(QtCore.Qt.WindowModal)
@@ -19476,7 +19758,16 @@ class ProjectTab(QtWidgets.QWidget):
         return clean if tags else {}, tags
 
 
+    def _read_as_layer(self, filepath):
+        """Is this file only a layer over images of the project (layer_values.py)? An .ax is found by the name of its
+        image: one found for such a file belongs to another image with the same name."""
+        files = self.__dict__.get("_layer_files")
+        return bool(files) and os.path.normcase(os.path.abspath(filepath)) in files \
+            and self.get_root_by_filepath(filepath) is None
+
     def _ax_candidates(self, filepath):
+        if self._read_as_layer(filepath):
+            return []
         base = os.path.splitext(os.path.basename(filepath))[0] + ".ax"
         cand = []
         if getattr(self, "project_folder", None):
@@ -21363,6 +21654,8 @@ class ProjectTab(QtWidgets.QWidget):
                 self._export_image_cache = ByteBudgetedLRUDict(_EXPORT_IMAGE_CACHE_BUDGET_BYTES)
 
             def _ax_candidates(fp):
+                if self._read_as_layer(fp):
+                    return []
                 base = os.path.splitext(os.path.basename(fp))[0] + ".ax"
                 pf = getattr(self, "project_folder", None)
                 cands = []
@@ -23484,6 +23777,7 @@ class ProjectTab(QtWidgets.QWidget):
             except Exception:
                 dlg = None
         self._reproject_dialog = dlg
+        self._flush_dirty_polygons()            # (the backup is of the files)
         moved = 0
         try:
             for fp, nfp, old, new in changed:
@@ -24258,7 +24552,8 @@ class ProjectTab(QtWidgets.QWidget):
                     # upgrades it to full geometry first -- see
                     # EditablePolygonItem.mousePressEvent), so there is nothing
                     # to sync and skipping is always correct.
-                    if getattr(it, "is_lod_geometry", False):
+                    # The same for a size only DRAWN while a handle of Edit size is dragged.
+                    if getattr(it, "is_lod_geometry", False) or getattr(it, "size_preview", False):
                         continue
 
                     # Get scene points of the item (including item translation)
@@ -24437,9 +24732,7 @@ class ProjectTab(QtWidgets.QWidget):
         try:
             if dlg is None:
                 dlg = self._crown_annotate_dialog = CrownAnnotateDialog(self)
-            else:
-                dlg._fill_roots()           # the project may have changed
-            dlg.show()
+            dlg.show()                      # it reads the project as it is now
         except RuntimeError:                # the Qt side was deleted
             dlg = self._crown_annotate_dialog = CrownAnnotateDialog(self)
             dlg.show()
@@ -24452,7 +24745,7 @@ class ProjectTab(QtWidgets.QWidget):
         from .claude_connection import ClaudeConnectionDialog
         from .crown_annotator_dialog import show_saved_connection
         ClaudeConnectionDialog(parent or self).exec_()
-        for name, follow in (("_crown_annotate_dialog", show_saved_connection),
+        for name, follow in (("_crown_annotate_dialog", lambda d: d.show_connection()),
                              ("_crown_outline_dialog", show_saved_connection),
                              ("_canopy_finder_dialog", lambda d: d._show_key())):
             dlg = getattr(self, name, None)
@@ -24487,38 +24780,41 @@ class ProjectTab(QtWidgets.QWidget):
         except RuntimeError:
             return False
 
-    def _on_viewer_polygon_pressed(self, item, viewer):
-        """ImageViewer.polygon_click_listener: a polygon or point was pressed.
+    def _on_viewer_polygon_pressed(self, item, viewer, additive=False):
+        """ImageViewer.polygon_click_listener: a polygon or point was pressed,
+        or clicked with Ctrl (`additive`: the viewer has just selected it with
+        the others, or taken it out). The lists follow; then the Annotator may
+        take the click. True means the Annotator took it.
 
-        The open Polygon Manager and ML manager select that polygon's row and
-        scroll to it (Ctrl adds to their selection, as it does in the viewer),
-        and so does the Find canopy window's Polygons list; then the Annotator
-        may take the click. True means the Annotator took it."""
-        group = getattr(item, "name", None)
-        if group:
-            additive = bool(QtWidgets.QApplication.keyboardModifiers() & QtCore.Qt.ControlModifier)
-            for attr in ("polygon_manager", "ml_manager"):
-                w = getattr(self, attr, None)
-                if w is None:
-                    continue
-                try:
-                    if w.isVisible() and hasattr(w, "highlight_group"):
-                        w.highlight_group(group, additive=additive)
-                except RuntimeError:            # the window was deleted
-                    pass
-                except Exception:
-                    logging.debug("[lists] highlight in %s failed", attr, exc_info=True)
-            # the Find canopy window's Polygons list goes to the crown too
-            w = getattr(self, "_canopy_finder_dialog", None)
-            if w is not None:
-                try:
-                    if w.isVisible() and hasattr(w, "highlight_group"):
-                        w.highlight_group(group)
-                except RuntimeError:            # the window was deleted
-                    pass
-                except Exception:
-                    logging.debug("[lists] highlight in the canopy finder failed", exc_info=True)
-        return self._annotator_polygon_click(item, viewer)
+        A press on one of several selected is not told to the lists: they may
+        be dragged together. Released where it was pressed it does leave that
+        one alone, and the item says so then (ImageViewer.selection_listener)."""
+        on = not additive or item.isSelected()
+        if additive or not item.isSelected() or len(viewer.selected_names()) < 2:
+            self._select_in_lists([item.name], additive, on)
+        return on and self._annotator_polygon_click(item, viewer)
+
+    def _select_in_lists(self, names, additive=False, on=True):
+        """ImageViewer.selection_listener: these polygons were clicked, or taken
+        in a box, in a viewer. Every open list of polygons (Polygon Manager, ML
+        manager, Find canopy, Annotate crowns) selects their rows and scrolls
+        to them: polygon_manager.highlight_rows, which says what `additive`
+        (Ctrl) and `on` do."""
+        names = [n for n in names if n]
+        if not names:
+            return
+        chosen = {n for w in self.viewer_widgets for n in w["viewer"].selected_names()} if additive else None
+        for attr in ("polygon_manager", "ml_manager", "_canopy_finder_dialog", "_crown_annotate_dialog"):
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            try:
+                if w.isVisible() and hasattr(w, "highlight_group"):
+                    w.highlight_group(names, additive, on, chosen)
+            except RuntimeError:            # the window was deleted
+                pass
+            except Exception:
+                logging.debug("[lists] highlight in %s failed", attr, exc_info=True)
 
     def _annotator_record_changed(self, group, filepath):
         """A polygon's properties were edited outside the Annotator."""
@@ -24773,14 +25069,17 @@ class ProjectTab(QtWidgets.QWidget):
 
                 # Batch-remove with indexing disabled to avoid per-item
                 # BSP tree rebalancing (O(N log N) -> O(N))
+                # (and with ONE selection notification: each selected item
+                # taken away sent its own, which walks every crown: 6 of the
+                # 10 s of "Delete all selected" with 3,500 of them)
                 if items_to_remove:
-                    old_idx = sc.itemIndexMethod()
                     sc.setItemIndexMethod(_QtW.QGraphicsScene.NoIndex)
                     try:
-                        for it in items_to_remove:
-                            sc.removeItem(it)
+                        with viewer.bulk_selection() if hasattr(viewer, 'bulk_selection') else nullcontext():
+                            for it in items_to_remove:
+                                sc.removeItem(it)
                     finally:
-                        sc.setItemIndexMethod(old_idx)
+                        index_scene(sc)
 
                 if hasattr(viewer, 'polygons'):
                     # By the removed ITEMS, not only by p['name']: a record's
@@ -24862,13 +25161,14 @@ class ProjectTab(QtWidgets.QWidget):
                     ann.schedule_refresh()
             except Exception:
                 pass
-        mlm = getattr(self, "ml_manager", None)
-        if mlm is not None:
+        for attr, method in (("ml_manager", "refresh_polygon_groups"), ("_canopy_finder_dialog", "refresh_crowns"),
+                             ("_crown_annotate_dialog", "refresh_crowns")):
+            dlg = getattr(self, attr, None)
             try:
-                if mlm.isVisible():
-                    mlm.refresh_polygon_groups()
+                if dlg is not None and dlg.isVisible():
+                    getattr(dlg, method)()
             except Exception:
-                pass
+                logging.debug("[lists] %s not refreshed", attr, exc_info=True)
         pm = getattr(self, "polygon_manager", None)
         if pm is None or not pm.isVisible():
             return
@@ -24884,30 +25184,6 @@ class ProjectTab(QtWidgets.QWidget):
             # Just update selection for current root (FAST)
             current_root = self.root_names[self.current_root_index] if self.root_names else None
             self.polygon_manager.set_current_root(current_root, self.image_data_groups)
-
-    def select_polygon_from_manager(self, list_item):
-        """Second handler of a Polygon Manager list click (the manager's own
-        on_item_clicked_select_in_viewers runs first and pans every viewer to
-        the polygon at the current zoom). This one only makes sure the items
-        are selected.
-
-        It used to also call viewer.centerOn(item), which centres on the
-        item's BOUNDING RECT -- and that rect includes the space reserved for
-        the item's label, above and beside the crown (on a COG hundreds of
-        scene units). Running after the manager's correct pan, it moved the
-        view off the polygon: "one click used to centre it, now it moves
-        somewhere else"."""
-        group_name = list_item.data(QtCore.Qt.UserRole)
-        if not group_name:
-            return
-        for widget in self.viewer_widgets:
-            viewer = widget['viewer']
-            for item in viewer.get_all_polygons():
-                if item.name == group_name:
-                    if hasattr(viewer, "select_polygon_item"):
-                        viewer.select_polygon_item(item, True)
-                    else:
-                        item.setSelected(True)
 
 
     def _debounced_jump(self, target_idx: int, from_slider: bool = False):
@@ -25223,6 +25499,11 @@ class ProjectTab(QtWidgets.QWidget):
         """
         Resets all relevant data structures to their initial state.
         """
+        # The lookups of roots by name and by file notice only another NUMBER of
+        # roots: one image dropped after a folder of one root was never shown.
+        self._filepath_to_root_cache = self._filepath_to_root_cache_key = None
+        self._ms_root_name_to_index = self._th_root_name_to_index = None
+        self._view_align_sets = self._view_align_anchor = None      # (the alignments are read again where they are now)
         self.all_polygons.clear()
         self.project_folder = ""
         self.current_folder_path = ""
@@ -25247,6 +25528,8 @@ class ProjectTab(QtWidgets.QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+        from . import own_window
+        own_window.clear(self)
 
     def matching_roots_dialog(self):
         """
@@ -25483,6 +25766,27 @@ class ProjectTab(QtWidgets.QWidget):
                     continue
                 if str(old) != str(numbers[fp]):
                     rec['root'] = str(numbers[fp])
+
+    def _images_of_polygon_files(self, files):
+        """
+        {polygon file: its image}, by the name <group>_<image>_polygons.json. Both parts can have underscores, so the
+        longest image name that fits counts: "oak_IMG_1" is of IMG_1, not of an image "1". Of two images of one name
+        it is the one that has this polygon, else the last (as in _load_polygons_from_dir).
+        """
+        by_name, images = defaultdict(list), {}
+        for groups in (self.multispectral_image_data_groups, self.thermal_rgb_image_data_groups) if files else ():
+            for paths in groups.values():
+                for p in paths:
+                    by_name[os.path.splitext(os.path.basename(p))[0]].append(p)
+        for path in files:
+            parts = os.path.basename(path)[:-len('_polygons.json')].split('_')
+            for i in range(1, len(parts)):
+                named = by_name.get('_'.join(parts[i:]))
+                if named:
+                    has_it = self.all_polygons.get('_'.join(parts[:i])) or {}
+                    images[path] = next((p for p in named if p in has_it), named[-1])
+                    break
+        return images
 
     def _polygons_by_image(self, polygons):
         """
@@ -26754,6 +27058,51 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception as e:
             logging.warning(f"[view alignment] could not save: {e}")
 
+    def _alignments_saved_as(self, made, old_folder):
+        """The project was given another folder (Save Project): the alignments of its images go along. That folder keeps
+        those it has of other images."""
+        def full(folder):
+            return os.path.normcase(os.path.abspath(folder or "."))
+        if full(old_folder) == full(self.project_folder):
+            return
+        self._view_align_sets = None                         # (read again, from the new folder)
+        try:
+            images = {sid: [s["reference"], *(s.get("targets") or {})] for sid, s in made.sets.items()}
+            if not old_folder:                               # without a project the file is shared by every unsaved tab
+                images = {sid: fps for sid, fps in images.items()
+                          if any(self.get_root_by_filepath(fp) is not None for fp in fps)}
+            if images:
+                A = self._alignment_sets()
+                A.remove_for([fp for fps in images.values() for fp in fps])
+                A.sets.update({sid: made.sets[sid] for sid in images})
+                A.changed()
+                self._save_alignment_sets()
+        except Exception as e:
+            logging.warning(f"[view alignment] not saved with the project: {e}")
+
+    def _images_moved(self, *folders):
+        """Change Folders Path, (from, to) for each folder: the layers and the alignments of the images go along, as the
+        polygons do. Also when the former folder is still there (this one is a copy on another drive). Of a project whose
+        folder was not found, `from` is empty: images whose files are gone are looked for."""
+        to = {norm_fp(old): [new] for old, new in folders if old and new}
+
+        def moved(fp):
+            """Where this image is now; `fp` itself when it did not move."""
+            if self.get_root_by_filepath(fp) is None:
+                gone = [] if os.path.exists(fp) else [new for _old, new in folders if new]
+                for folder in to.get(norm_fp(os.path.dirname(fp)), gone):
+                    new = os.path.join(folder, os.path.basename(fp))
+                    if self.get_root_by_filepath(new) is not None:
+                        return new
+            return fp
+        self.viewer_layers().images_moved(moved)
+        A = self._alignment_sets()
+        if any(moved(fp) != fp for s in A.sets.values() for fp in (s["reference"], *(s.get("targets") or {}))):
+            for s in A.sets.values():
+                s.update(reference=moved(s["reference"]), targets={moved(fp): t for fp, t in (s.get("targets") or {}).items()})
+            A.changed()
+            self._save_alignment_sets()
+
     def _align_raw_info(self, fp):
         """(.ax dict, raw_w, raw_h) of a file -- what records map through."""
         ax = {}
@@ -27027,8 +27376,9 @@ class ProjectTab(QtWidgets.QWidget):
         dlg.show()
         dlg.raise_()
 
-    def start_view_alignment(self, viewer, manual=False):
-        """Open the alignment window with `viewer`'s image as the reference."""
+    def start_view_alignment(self, viewer, manual=False, like=None):
+        """Open the alignment window with `viewer`'s image as the reference
+        (`like`: in the place and with the settings of that window)."""
         from .view_alignment_dialog import AlignmentDialog
         fp = getattr(getattr(viewer, "image_data", None), "filepath", None)
         if not fp:
@@ -27040,6 +27390,8 @@ class ProjectTab(QtWidgets.QWidget):
             except Exception:
                 pass
         dlg = AlignmentDialog(self, viewer)
+        if like is not None:
+            dlg.take_over(like)
         if manual:
             dlg.set_source("click")
         self._view_align_dialog = dlg
@@ -27091,7 +27443,7 @@ class ProjectTab(QtWidgets.QWidget):
                         zb._btn_fix.setChecked(True)
                 ref_v = self.get_viewer_by_filepath(reference_fp)
                 if ref_v is not None:
-                    _ZoomBar._fixed_zoom = ref_v.current_zoom_factor()
+                    _ZoomBar._fixed_zoom = ref_v.current_zoom_factor() / ref_v.fix_scale
                     _ZoomBar._store_scroll_position(ref_v)
         except Exception as e:
             logging.debug(f"[view alignment] could not switch Fix on: {e}")
@@ -27129,6 +27481,46 @@ class ProjectTab(QtWidgets.QWidget):
             zb = getattr(v, "_zoombar", None)
             if zb is not None and hasattr(zb, "sync_align_button"):
                 zb.sync_align_button()
+        if self._has_layers():
+            self.viewer_layers().refresh()       # (an alignment places the layers too)
+
+    # ════════════════════════════════════════════════════════════════════
+    # Layers: other images drawn over a viewer's (viewer_layers.py)
+    # ════════════════════════════════════════════════════════════════════
+    def viewer_layers(self):
+        """The layers over the viewers of this tab; made when first asked for."""
+        L = self.__dict__.get("_viewer_layers")
+        if L is None:
+            from .viewer_layers_dialog import ViewerLayers
+            L = self._viewer_layers = ViewerLayers(self)
+        return L
+
+    def _has_layers(self):
+        """Has this tab had layers, or does its project keep some? (Asked at
+        every image shown: it reads no file.)"""
+        if self.__dict__.get("_viewer_layers") is not None:
+            return True
+        folder = (getattr(self, "project_folder", "") or "").strip()
+        return bool(folder) and os.path.isfile(os.path.join(folder, "viewer_layers.json"))
+
+    def _watch_layers(self, viewer):
+        """Draw the layers of whatever image this new viewer shows."""
+        def later():                             # (some callers set image_data after the picture)
+            QtCore.QTimer.singleShot(0, lambda: self._show_layers(viewer))
+        viewer.image_replaced.connect(later)
+        viewer.look_changed.connect(lambda: self._show_layers(viewer, only_look=True))
+        viewer.view_changed.connect(lambda: self.viewer_layers().view_moved(viewer))
+
+    def _show_layers(self, viewer, only_look=False):
+        if sip.isdeleted(viewer) or not self._has_layers():
+            return
+        L = self.viewer_layers()
+        if not only_look:
+            L.show_in(viewer)
+        L.file_look_changed(getattr(getattr(viewer, "image_data", None), "filepath", None))
+
+    def open_layers_window(self, viewer=None):
+        self.viewer_layers().open_window(viewer)
 
     def _apply_view_stretch(self, viewer):
         """Stretch to view, ENVI style, as ONE action: the bounds are computed
@@ -27927,6 +28319,10 @@ class ProjectTab(QtWidgets.QWidget):
         if not getattr(viewer, "image_data", None) or viewer.image_data.image is None:
             return
 
+        if getattr(viewer, "bar_target", None) is not None:      # a layer over the image is the active one
+            viewer.bar_target.open_window()
+            return
+
         init = (getattr(viewer, "stretch_params", None)
                 or self._load_file_stretch(getattr(viewer.image_data, "filepath", ""))
                 or self._load_root_stretch(root_name)
@@ -28594,22 +28990,17 @@ class ProjectTab(QtWidgets.QWidget):
              
         self.viewer_widgets = []
 
-        # Determine grid size
-        num_images = len(image_data_list)
-        grid_cols = 5  # Adjust columns as needed
-        grid_rows = (num_images + grid_cols - 1) // grid_cols
-        positions = [(i, j) for i in range(grid_rows) for j in range(grid_cols)]
-        positions = positions[:num_images]
-
         # Build all widgets with updates still disabled
+        from . import own_window, remove_image
         local_viewers = []
-        for idx, (position, image_data) in enumerate(zip(positions, image_data_list)):
+        for idx, image_data in enumerate(image_data_list):
             label = QLabel(os.path.basename(image_data.filepath))
             label.setAlignment(Qt.AlignCenter)
             label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
             label.setMaximumHeight(20)
 
             viewer = ImageViewer()
+            self._watch_layers(viewer)
             self._wire_viewer_for_inspection(viewer)
             viewer.drawing_mode = self.current_drawing_mode
             viewer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
@@ -28660,7 +29051,12 @@ class ProjectTab(QtWidgets.QWidget):
             v_layout = QVBoxLayout(container)
             v_layout.setSpacing(1)
             v_layout.setContentsMargins(1, 1, 1, 1)
-            v_layout.addWidget(label)
+            header = QHBoxLayout()                      # its name, the ❐ that opens the project's own window, and the × that takes it out
+            header.setSpacing(0)
+            header.addWidget(label, 1)
+            header.addWidget(own_window.button(self, viewer))
+            header.addWidget(remove_image.button(self, viewer))
+            v_layout.addLayout(header)
             v_layout.addWidget(viewer)
             v_layout.addLayout(buttons_layout)
 
@@ -28671,10 +29067,10 @@ class ProjectTab(QtWidgets.QWidget):
                 'band_index': idx + 1
             }
             local_viewers.append(vw_rec)
-            self.image_grid_layout.addWidget(container, position[0], position[1])
 
         # Swap in the new list at once
         self.viewer_widgets = local_viewers
+        own_window.place(self)                          # in the grid, or in the tabs of the project's own window
 
         # ============================================================
         # Render pipeline — PARALLEL for cache misses
@@ -29365,8 +29761,7 @@ class ProjectTab(QtWidgets.QWidget):
         # ----------------------------------------------------
 
         # -------- output folder (project only) --------
-        polygons_dir = os.path.join(project_folder, "polygons")
-        os.makedirs(polygons_dir, exist_ok=True)
+        polygons_dir = self.polygons_folder()
 
         # -------- helpers --------
         def _root_for_fp(fp: str):
@@ -29381,6 +29776,7 @@ class ProjectTab(QtWidgets.QWidget):
                     return rn
             return None
 
+        @functools.lru_cache(maxsize=None)          # (asked for each polygon)
         def _viewer_effective_hw(fp: str):
             """
             The basis polygons are SAVED in. Returns (H, W) or (None, None).
@@ -29530,40 +29926,10 @@ class ProjectTab(QtWidgets.QWidget):
             # untouched sidecar. See _poly_index_lookup.
             to_save = {}
             all_polys = getattr(self, "all_polygons", {}) or {}
-            n_lazy_skipped = 0
-
             for fp in filepaths_in_root:
                 for g, stored_fp in self._poly_index_lookup(fp):
-                    if not (g in all_polys and stored_fp in all_polys[g]):
-                        continue
-                    record = all_polys[g][stored_fp]
-
-                    # An unmodified pyramid record must not be paged in just to
-                    # write it back out unchanged.
-                    #
-                    # A LazyPolygonRecord that has never materialised has never
-                    # had its geometry read, so by construction nothing has
-                    # changed it -- the same argument _write_polygon_overview
-                    # already relies on. Saving it anyway would call
-                    # _normalize_points_for_save, whose first line asks for
-                    # 'points' and therefore materialises it: on the real BCI
-                    # project that is 3504 files, ~90 MB and ~5 s of JSON
-                    # parsing, on the GUI thread, every time a single polygon
-                    # is drawn (drawing marks the whole root dirty). The
-                    # pyramid exists precisely to avoid that.
-                    if isinstance(record, polygon_lod.LazyPolygonRecord) and \
-                            not record.is_materialised:
-                        n_lazy_skipped += 1
-                        continue
-
-                    if g not in to_save:
-                        to_save[g] = {}
-                    to_save[g][stored_fp] = record
-
-            if n_lazy_skipped:
-                logging.info("[save_polygons_to_json] skipped %d untouched "
-                             "polygon(s) still served from the pyramid",
-                             n_lazy_skipped)
+                    if g in all_polys and stored_fp in all_polys[g]:
+                        to_save.setdefault(g, {})[stored_fp] = all_polys[g][stored_fp]
 
             # Clear dirty flag for this root after save
             if dirty_roots is not None:
@@ -29576,12 +29942,27 @@ class ProjectTab(QtWidgets.QWidget):
 
         # -------- write --------
         # 1) PREPARE data on the Main Thread (Qt objects access is here)
-        write_tasks = []
+        write_tasks, n_same = [], 0
         logging.info(f"Preparing to save polygons for {len(to_save)} groups...")
 
         for group_name, files in to_save.items():
             for filepath, polygon_data in (files or {}).items():
                 try:
+                    base_filename     = os.path.splitext(os.path.basename(filepath))[0]
+                    polygon_filename  = f"{group_name}_{base_filename}_polygons.json"
+                    polygon_filepath  = os.path.join(polygons_dir, polygon_filename)
+
+                    # A polygon that is as its file says is left alone. Each was read, only to be written again: more
+                    # than 8 minutes for a save of 32,769 of them, in the interface. In another folder (the project
+                    # saved under another name) it gets a copy of its file.
+                    if isinstance(polygon_data, polygon_lod.LazyPolygonRecord) and polygon_data.unchanged:
+                        if polygon_data.is_from(polygon_filepath):
+                            n_same += 1
+                        else:
+                            write_tasks.append((polygon_filepath, polygon_data))
+                        continue
+
+                    polygon_lod.need_outline(polygon_data)
                     image_root = _root_for_fp(filepath) or ""
                     root_id    = str((getattr(self, "root_id_mapping", {}) or {}).get(image_root, "0"))
 
@@ -29621,18 +30002,7 @@ class ProjectTab(QtWidgets.QWidget):
                         'properties': (polygon_data.get('properties') or {})
                                       if isinstance(polygon_data, dict) else {},
                     }
-                    # Annotator brush patches -- see _sidecar_payload.
-                    _patches = polygon_data.get('annotator_patches') if isinstance(polygon_data, dict) else None
-                    if _patches:
-                        data_to_save['annotator_patches'] = _patches
-                    _lm = polygon_data.get('last_modified') if isinstance(polygon_data, dict) else None
-                    if _lm:
-                        data_to_save['last_modified'] = _lm
-
-                    base_filename     = os.path.splitext(os.path.basename(filepath))[0]
-                    polygon_filename  = f"{group_name}_{base_filename}_polygons.json"
-                    polygon_filepath  = os.path.join(polygons_dir, polygon_filename)
-
+                    data_to_save.update(polygon_lod.kept(polygon_data))
                     write_tasks.append((polygon_filepath, data_to_save))
                 except Exception as e:
                     logging.error("Failed to PREPARE polygon for file '%s': %s", filepath, e)
@@ -29642,15 +30012,21 @@ class ProjectTab(QtWidgets.QWidget):
         import concurrent.futures
         
         def _write_one_polygon_file(task_tuple):
-            """Internal helper to write one JSON file."""
+            """Internal helper to write one JSON file: whether it was written."""
             fp, data = task_tuple
             try:
-                polygon_lod.dump_sidecar(fp, data)  # C-encoder JSON, atomic
-                return True
+                if isinstance(data, polygon_lod.LazyPolygonRecord):
+                    data.copy_to(fp)
+                    return True
+                # C-encoder JSON, atomic. Most of these polygons were only read (the crowns zoomed on), and their files
+                # say this already.
+                return polygon_lod.dump_sidecar(fp, data, if_changed=True)
             except Exception as e:
                 logging.error("Failed to WRITE polygon file '%s': %s", fp, e)
                 return False
 
+        if n_same:
+            logging.info("[save_polygons_to_json] %d polygon(s) are as their files say", n_same)
         if write_tasks:
             # Adjust max_workers as needed. 8-16 is usually good for I/O.
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
@@ -29658,18 +30034,23 @@ class ProjectTab(QtWidgets.QWidget):
                 results = list(executor.map(_write_one_polygon_file, write_tasks))
             
             success_count = sum(1 for r in results if r)
-            logging.info("Saved %d polygon files (multithreaded).", success_count)
+            logging.info("Saved %d polygon files (multithreaded), of %d.", success_count, len(results))
+            self._written_since_overview = getattr(self, "_written_since_overview", 0) + success_count
 
             # Refresh the coarse-geometry index, exactly as save_incremental
-            # does. The overview caches each polygon's DECIMATED display
-            # points, and the fast load path reads them instead of the
-            # sidecars -- so leaving it stale here meant a polygon could be
-            # dragged, saved correctly to its sidecar, and then reappear at
-            # its OLD position on the next open, because that is what the
-            # overview still described.
-            if success_count:
+            # does: the fast load path reads the DECIMATED outlines it caches
+            # instead of the sidecars (those changed after it are read
+            # themselves). Not while the user waits: 35 MB and 5 s for 32,769
+            # polygons. For one root, which is saved at a refresh and on the
+            # way to another root, not while its images are loaded either.
+            if self._written_since_overview or not root_name:
                 try:
-                    self._write_polygon_overview()
+                    if self._names_twice():
+                        self._write_polygon_overview(background=bool(root_name))
+                    elif root_name:
+                        self._overview_soon()
+                    elif self._written_since_overview:
+                        self._write_polygon_overview(background=True)
                 except Exception as e:
                     logging.warning("[save_polygons_to_json] overview refresh failed: %s", e)
         else:
@@ -29880,10 +30261,10 @@ class ProjectTab(QtWidgets.QWidget):
             from .raster_reader import probe
             profile = probe(filepath)
             if profile is not None and profile.transform and profile.epsg:
-                ox, sx, _, oy, _, sy = profile.transform
                 # Centre pixel, in the raster's own projected/geographic CRS.
-                cx = ox + (profile.width / 2.0) * sx
-                cy = oy + (profile.height / 2.0) * sy
+                t, w2, h2 = profile.transform, profile.width / 2.0, profile.height / 2.0
+                cx = t[0] + w2 * t[1] + h2 * t[2]
+                cy = t[3] + w2 * t[4] + h2 * t[5]
                 epsg = int(profile.epsg)
                 if epsg == 4326:
                     result = {'latitude': float(cy), 'longitude': float(cx)}
@@ -30151,6 +30532,7 @@ class ProjectTab(QtWidgets.QWidget):
         data = self.all_polygons.get(group_name, {}).get(filepath)
         if data:
             try:
+                self.polygons_folder()
                 polygon_lod.dump_sidecar(json_path, data)  # C-encoder JSON, atomic
             except Exception as e:
                 logging.error(f"Failed to save specific polygon: {e}")
@@ -30185,15 +30567,8 @@ class ProjectTab(QtWidgets.QWidget):
                 pass
             
         # Map scene points directly back to image coordinates for storage
-        old_img_pts = []
-        for p in old_points:
-            ip = self.scene_to_image_coords(viewer, p)
-            old_img_pts.append((float(ip.x()), float(ip.y())))
-
-        new_img_pts = []
-        for p in new_points:
-            ip = self.scene_to_image_coords(viewer, p)
-            new_img_pts.append((float(ip.x()), float(ip.y())))
+        old_img_pts, new_img_pts = (self._scene_to_image_xy(viewer, [(p.x(), p.y()) for p in points])
+                                    for points in (old_points, new_points))
 
         label = getattr(item, "name", "") or ""
         group_name = label # Simplify
@@ -30438,6 +30813,56 @@ class ProjectTab(QtWidgets.QWidget):
 
     # ========== helpers for per-file save (tiny, local) ==========
 
+    @contextmanager
+    def _outlines_together(self, save=True):
+        """Outlines changed within it (ModifyPolygonCommand) are drawn and saved together at its end. On its own, each one
+        looked through every item of the image and wrote its file at once: Ctrl+Z of 3,500 resized crowns took 13 s.
+        ``save``: False when the caller marks them dirty itself."""
+        if getattr(self, "_outlines_waiting", None) is not None:
+            yield                                           # within another one
+            return
+        self._outlines_waiting = {}
+        try:
+            yield
+        finally:
+            changed, self._outlines_waiting = self._outlines_waiting, None
+            self._outlines_changed(changed, save)
+
+    def _outline_changed(self, group, key, name, points):
+        """A command gave polygon ``group`` another outline on the image it is stored under as ``key``. ``points``: that
+        outline in the scene, for the items called ``name``; None when it is drawn already."""
+        with self._outlines_together():
+            self._outlines_waiting[(group, key)] = (name, points)
+
+    def _outlines_changed(self, changed, save=True):
+        """{(group, key): (name, points)}, see _outline_changed: their files, and what the viewers show."""
+        look_again(self)
+        for group, key in changed if save else ():
+            if key not in (self.all_polygons.get(group) or {}):
+                continue
+            if len(changed) <= 20:
+                self._save_specific_polygon_file(group, key)
+            else:
+                self._mark_polygon_dirty(group, key)        # written a few at a time, after this
+        by_image = {}
+        for (_group, key), (name, points) in changed.items():
+            if points is not None:
+                by_image.setdefault(norm_fp(key), {})[name] = points
+        for w in (getattr(self, "viewer_widgets", None) or ()) if by_image else ():
+            viewer = w.get("viewer")
+            new = by_image.get(norm_fp(getattr(getattr(viewer, "image_data", None), "filepath", None)))
+            if not new:
+                continue
+            for item in viewer.scene().items():
+                points = new.get(getattr(item, "name", None)) if isinstance(item, EditablePolygonItem) else None
+                if points is not None:
+                    item.polygon = QtGui.QPolygonF(points)  # its own: a vertex is dragged in place, and the command
+                    item.setPos(0, 0)                       # still needs these. (They are scene coordinates.)
+                    item.update()
+            # The items got their outline directly, without polygon_modified, so the zoomed-out tiles still hold the one
+            # before and would draw it again the moment the user zooms out.
+            viewer.invalidate_polygon_batch()
+
     def _stamp_polygon_modified(self, group_name, filepath):
         """Record WHEN a polygon last changed: record['last_modified'] =
         'YYYY-MM-DD HH:MM:SS' (local time). Every edit path marks the polygon
@@ -30490,12 +30915,23 @@ class ProjectTab(QtWidgets.QWidget):
         if not hasattr(self, "_save_dirty_timer"):
             self._save_dirty_timer = QTimer(self)
             self._save_dirty_timer.setSingleShot(True)
-            self._save_dirty_timer.timeout.connect(self._flush_dirty_polygons)
+            self._save_dirty_timer.timeout.connect(self._flush_some_dirty_polygons)
+            QtWidgets.QApplication.instance().aboutToQuit.connect(self._flush_dirty_polygons)
         # shorter delay is okay now — we only write a couple small files
         self._save_dirty_timer.start(200)
 
+    def _flush_some_dirty_polygons(self):
+        """The quick save's turn: a tenth of a second of writing, the rest in its next turns. 3,500 crowns resized
+        together are 5 to 10 s of writing (threads do not shorten it), and the window stood still for all of them. Whoever
+        needs the files (a deletion, an export, another image, leaving) calls _flush_dirty_polygons, which writes them all."""
+        self._flush_dirty_polygons(seconds=0.1)
+        if self._dirty_polys:
+            self._save_dirty_timer.start(20)
+        elif getattr(self, "_written_since_overview", 0) > 200:
+            self._write_polygon_overview(background=True)       # (else the next opening reads all of these one by one)
 
-    def _flush_dirty_polygons(self):
+    def _flush_dirty_polygons(self, seconds=None):
+        """Write the files of the polygons changed (_mark_polygon_dirty): all, or as many as fit in ``seconds``."""
         if not getattr(self, "_dirty_polys", None):
             return
         project_folder = getattr(self, "project_folder", None)
@@ -30504,13 +30940,14 @@ class ProjectTab(QtWidgets.QWidget):
             return
 
         import os, json, logging
-        polygons_dir = os.path.join(project_folder, "polygons")
-        os.makedirs(polygons_dir, exist_ok=True)
+        polygons_dir = self.polygons_folder()
 
         logging.debug(f"[_flush_dirty_polygons] Flushing {len(self._dirty_polys)} dirty polygons")
         
         # write exactly the files that changed
-        while self._dirty_polys:
+        failed = []
+        until = None if seconds is None else time.monotonic() + seconds
+        while self._dirty_polys and (until is None or time.monotonic() < until):
             group_name, filepath = self._dirty_polys.pop()
             
             # Also remove from _dirty_polygon_entries (used by save_incremental)
@@ -30546,9 +30983,13 @@ class ProjectTab(QtWidgets.QWidget):
                 # Same payload and writer as save_incremental (pyramid kept,
                 # C-encoder JSON, atomic replace).
                 polygon_lod.dump_sidecar(out_path, self._sidecar_payload(group_name, filepath, data))
+                self._written_since_overview = getattr(self, "_written_since_overview", 0) + 1
                 logging.debug("Saved %s", out_path)
             except Exception as e:
                 logging.error("Failed saving %s: %s", out_path, e)
+                failed.append((group_name, filepath))
+        if failed and hasattr(self, '_dirty_polygon_entries'):
+            self._dirty_polygon_entries.update(failed)          # the next save tries again
 
     def _sync_all_polygons_from_disk(self):
         """
@@ -30919,8 +31360,7 @@ class ProjectTab(QtWidgets.QWidget):
             logging.debug("save_polygon_group_to_file: project_folder not set; skipping save.")
             return
 
-        polygons_dir = os.path.join(project_folder, 'polygons')
-        os.makedirs(polygons_dir, exist_ok=True)
+        polygons_dir = self.polygons_folder()
 
         filename = os.path.basename(filepath)
         polygon_filename = f"{group_name}_{os.path.splitext(filename)[0]}_polygons.json"
@@ -31293,7 +31733,12 @@ class ProjectTab(QtWidgets.QWidget):
         if not project_folder:
             return  # User canceled the dialog
 
+        self._flush_dirty_polygons()          # (what waits to be written belongs to the folder it had)
+        layers, old_folder, aligned = self._has_layers(), self.project_folder, self._alignment_sets()
         self.project_folder = project_folder  # Set the project folder path
+        self._alignments_saved_as(aligned, old_folder)
+        if layers:
+            self.viewer_layers().saved_as(old_folder)
 
         # Timed, step-by-step log of the save. Saving can touch thousands of
         # files, so it needs to say which step it is on and how long each took.
@@ -31477,7 +31922,13 @@ class ProjectTab(QtWidgets.QWidget):
         self.root_offset = project_data.get("root_offset", 0)
         project_name = os.path.basename(os.path.normpath(project_folder))
         self.update_project_name(project_name)
+        self._flush_dirty_polygons()          # (what waits to be written belongs to the project that was in this tab)
         self.project_folder = project_folder
+        # The alignments of the project that was in this tab: they hid this one's, and replaced them in its global.ax
+        # when the next one was made.
+        self._view_align_sets = self._view_align_anchor = None
+        if self.__dict__.get("_viewer_layers") is not None:
+            self._viewer_layers.read_again()
         self._restore_annotator(project_data.get("annotator"))
 
         # Determine mode (do not prompt)
@@ -31631,6 +32082,7 @@ class ProjectTab(QtWidgets.QWidget):
             self.all_polygons = defaultdict(dict, _disk_polys)
         else:
             self.all_polygons = defaultdict(dict, project_data.get("all_polygons", {}) or {})
+        self._polygons_embedded = bool(self.all_polygons) and not _disk_polys     # (see polygons_folder)
         t_dict = time.perf_counter() - t0
         
         self.root_coordinates   = project_data.get("root_coordinates", {})
@@ -31982,10 +32434,11 @@ class ProjectTab(QtWidgets.QWidget):
             return {}
         polygons_dir = os.path.join(self.project_folder, 'polygons')
         try:
-            fnames = [f for f in os.listdir(polygons_dir)
-                      if f.endswith('_polygons.json')]
+            with os.scandir(polygons_dir) as entries:       # (its times come with the listing: no call per file)
+                written = {e.name: e.stat().st_mtime for e in entries if e.name.endswith('_polygons.json')}
         except OSError:
             return {}
+        fnames = list(written)
 
         # Purge the delete-undo trash (see DeletePolygonCommand.redo). Anything
         # in there belongs to a previous session whose undo stack is long gone,
@@ -32021,22 +32474,28 @@ class ProjectTab(QtWidgets.QWidget):
                 for p in (paths or []):
                     base_to_fp[os.path.splitext(os.path.basename(p))[0]] = p
         bases = sorted(base_to_fp, key=len, reverse=True)
+        in_overview = {}        # {file: (group, [its images])}
 
         def _split(fname):
+            """The group and the images of a file. Its name leaves open which of two images of one name; the overview
+            knows. (Without this, a crown changed by a quick save was on the last image of the name.)"""
+            if fname in in_overview:
+                return in_overview[fname]
             stem = fname[:-len('_polygons.json')]
             for b in bases:
                 if stem.endswith('_' + b):
-                    return stem[:-(len(b) + 1)], base_to_fp[b]
+                    return stem[:-(len(b) + 1)], [base_to_fp[b]]
             return None, None
 
         def _read(fname):
-            group, fp = _split(fname)
+            group, images = _split(fname)
             if not group:
                 return None
             try:
                 with open(os.path.join(polygons_dir, fname), 'r',
                           encoding='utf-8') as f:
-                    return group, fp, json.load(f)
+                    data = json.load(f)
+                return group, {fp: dict(data) for fp in images}
             except Exception as e:
                 logging.warning("[load_polygons_from_dir] unreadable %s: %s",
                                 fname, e)
@@ -32053,9 +32512,11 @@ class ProjectTab(QtWidgets.QWidget):
         t0 = time.perf_counter()
         level, entries, ov_version = polygon_lod.read_overview(polygons_dir, with_version=True)
         if entries:
+            overview_time = os.path.getmtime(polygon_lod.overview_path(polygons_dir))
             result = {}
             n_lazy = 0
             n_collapsed = 0
+            n_newer = 0
             covered = set()
             # The directory listing above already says which sidecars exist: one
             # os.path.exists per entry was 0.9 s of opening 7,728 crowns.
@@ -32070,10 +32531,17 @@ class ProjectTab(QtWidgets.QWidget):
                 src = os.path.join(polygons_dir, src_name)
                 if src_name not in on_disk and not os.path.exists(src):
                     continue        # file deleted since the overview was written
+                in_overview.setdefault(src_name, (group, []))[1].append(fp)
                 if polygon_lod.entry_is_degenerate(e, ov_version):
                     # written before rings were protected from collapsing (the
                     # triangles on coarse rasters): its sidecar is read below
                     n_collapsed += 1
+                    continue
+                if written.get(src_name, 0) > overview_time:
+                    # Changed since: a quick save (_flush_dirty_polygons) writes
+                    # the sidecar only. A crown made twice as large was drawn at
+                    # its old size, zoomed out, when the project was opened again.
+                    n_newer += 1
                     continue
                 covered.add(os.path.basename(src))
                 result.setdefault(group, {})[fp] = polygon_lod.LazyPolygonRecord({
@@ -32109,13 +32577,13 @@ class ProjectTab(QtWidgets.QWidget):
                     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
                         for item in ex.map(_read, missing):
                             if item:
-                                m_group, m_fp, m_data = item
-                                result.setdefault(m_group, {})[m_fp] = m_data
+                                result.setdefault(item[0], {}).update(item[1])
                     logging.info("[load_polygons_from_dir] overview missed %d "
                                  "sidecar(s) (newly drawn?%s); read them directly",
                                  len(missing),
-                                 f" {n_collapsed} with a collapsed outline" if n_collapsed else "")
-                if n_collapsed:
+                                 (f" {n_collapsed} with a collapsed outline" if n_collapsed else "")
+                                 + (f" {n_newer} changed since" if n_newer else ""))
+                if n_collapsed or (n_newer and purge_trash):        # (not in the middle of an undo)
                     # so the next open does not read them again
                     try:
                         self._write_polygon_overview(result)
@@ -32135,8 +32603,8 @@ class ProjectTab(QtWidgets.QWidget):
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
             for item in ex.map(_read, fnames):
                 if item:
-                    group, fp, data = item
-                    result.setdefault(group, {})[fp] = data
+                    result.setdefault(item[0], {}).update(item[1])
+        result = self._polygons_by_image(result)
         logging.info("[load_polygons_from_dir] %d file(s) -> %d group(s) in %.2fs",
                      len(fnames), len(result), time.perf_counter() - t0)
 
@@ -32151,8 +32619,8 @@ class ProjectTab(QtWidgets.QWidget):
     def _write_polygon_overview(self, all_polygons=None, background=False):
         """(Re)write the coarse-geometry index the fast load path reads.
 
-        Cheap enough to run after every save: it only touches the small
-        per-polygon `lod` blocks, never the full coordinate arrays.
+        It only touches the small coarse outlines, never the full coordinate
+        arrays. `background`: written by a thread (see _overview_soon).
         """
         if not self.project_folder:
             return 0
@@ -32161,17 +32629,19 @@ class ProjectTab(QtWidgets.QWidget):
             return 0
         src = all_polygons if all_polygons is not None else (self.all_polygons or {})
 
-        records = []
-        for group, file_map in src.items():
-            if not isinstance(file_map, dict):
-                continue
-            for fp, data in file_map.items():
-                if not isinstance(data, dict):
-                    continue
+        self._written_since_overview = 0
+        taken = polygon_lod.folder_time(polygons_dir) if background else None
+        every = [(group, fp, data, isinstance(data, polygon_lod.LazyPolygonRecord) and not data.is_materialised)
+                 for group, file_map in src.items() if isinstance(file_map, dict)
+                 for fp, data in file_map.items() if isinstance(data, dict)]
+
+        def _write():
+            records = []
+            for group, fp, data, lazy in every:
                 # A record still lazy has not changed since the overview was
                 # written, so reuse its coarse copy rather than paging the
                 # full geometry back in just to re-decimate it.
-                if isinstance(data, polygon_lod.LazyPolygonRecord) and not data.is_materialised:
+                if lazy:
                     records.append((group, fp, {
                         'name': dict.get(data, 'name', group),
                         'type': dict.get(data, 'type', 'polygon'),
@@ -32185,7 +32655,6 @@ class ProjectTab(QtWidgets.QWidget):
                     }))
                 else:
                     records.append((group, fp, data))
-        def _write():
             # DIAGNOSTIC + SAFETY: this rebuilds the whole overview from MEMORY.
             # If memory is ever incomplete when a save runs, the overview shrinks to
             # match, and the fast load path then reads the smaller set. Refuse and
@@ -32201,7 +32670,7 @@ class ProjectTab(QtWidgets.QWidget):
                     return 0
             except Exception:
                 pass
-            return polygon_lod.write_overview(polygons_dir, records)
+            return polygon_lod.write_overview(polygons_dir, records, taken=taken)
 
         if not background:
             return _write()
@@ -32220,6 +32689,32 @@ class ProjectTab(QtWidgets.QWidget):
                 return 0
         self._overview_future = ex.submit(_safe)
         return 0
+
+    def _names_twice(self):
+        """Whether two images of the project have one file name. The file of a polygon has that name too, so only the
+        overview says which of them it is on: it is not just a cache then, and a save writes it at once."""
+        images = {p for groups in (self.multispectral_image_data_groups, self.thermal_rgb_image_data_groups)
+                  for paths in groups.values() for p in paths}
+        names = {p.replace("\\", "/").rpartition("/")[2].rpartition(".")[0] for p in images}     # (faster than os.path)
+        return len(names) < len(images)
+
+    def _overview_soon(self):
+        """The overview, in the background, once nothing is loaded or drawn: in a project of 32,770 polygons it is 35 MB and
+        5 s of work, and only the next opening reads it."""
+        if getattr(self, "_overview_timer", None) is None:
+            self._overview_timer = QTimer(self)
+            self._overview_timer.setSingleShot(True)
+            self._overview_timer.timeout.connect(self._overview_if_quiet)
+        self._overview_of = self.project_folder
+        self._overview_timer.start(3000)
+
+    def _overview_if_quiet(self):
+        if self._overview_of != self.project_folder:
+            return              # another project is being opened in this tab: the folder is its own, the polygons not yet
+        if getattr(self, "_load_busy", False) or getattr(self, "_chunk_draw_timers", None):
+            self._overview_timer.start(3000)
+        elif getattr(self, "_written_since_overview", 0):
+            self._write_polygon_overview(background=True)
 
     def _upgrade_item_to_full_geometry(self, viewer, item):
         """Replace a coarse (pyramid) item's outline with the real coordinates.
@@ -32280,7 +32775,7 @@ class ProjectTab(QtWidgets.QWidget):
 
     #: GUI time one refine pass may take; the viewer schedules another pass when
     #: it runs out, so a dense view refines progressively instead of stalling.
-    _LOD_REFINE_TIME_BUDGET_S = 0.040
+    _LOD_REFINE_TIME_BUDGET_S = 0.015
     #: Sidecar reads in flight at once. Reads run on a small thread pool, like
     #: QGIS fetching features off the render thread: on Windows each open() of
     #: a fresh sidecar measured ~5.5 ms (1.1 s of a 1.6 s pass for 205 crowns
@@ -32353,7 +32848,6 @@ class ProjectTab(QtWidgets.QWidget):
         img = getattr(idata, "image", None)
         img_w = int(img.shape[1]) if getattr(img, "ndim", 0) >= 2 else 0
 
-        view_rect = viewer.mapToScene(viewer.viewport().rect()).boundingRect()
         editing = getattr(viewer, "_vertex_editing_item", None)
         ov = polygon_lod.OVERVIEW_LEVEL
         deadline = _time.perf_counter() + self._LOD_REFINE_TIME_BUDGET_S
@@ -32370,12 +32864,24 @@ class ProjectTab(QtWidgets.QWidget):
                     logging.debug("[polygon_lod] background read of %s failed: %s", src, e)
                     r.materialise_from(None)
         swapped = 0
-        more = False
-        for it in viewer._scene.items(view_rect, QtCore.Qt.IntersectsItemBoundingRect):
+        # All crowns in view once, then those the pass before left over: out of time, or their file still being read. All
+        # of them again in every pass, for 25 passes, was more than half of the work.
+        view = viewer._view_signature()
+        seen, todo = viewer._lod_left or (None, ())
+        if seen != view:
+            rect = viewer.mapToScene(viewer.viewport().rect()).boundingRect()
+            todo = [(it, None) for it in viewer._scene.items(rect, QtCore.Qt.IntersectsItemBoundingRect)]
+        left = []
+        for n, (it, src) in enumerate(todo):
+            if src in pending:
+                left.append((it, src))
+                continue
             if _time.perf_counter() > deadline:
-                more = True
+                left.extend(todo[n:])
                 break
             if not isinstance(it, EditablePolygonItem) or not getattr(it, "is_lod_geometry", False):
+                continue
+            if sip.isdeleted(it) or it.scene() is not viewer._scene:
                 continue
             if it is editing or getattr(it, "is_moving", False) or not it.isVisible():
                 continue
@@ -32436,7 +32942,7 @@ class ProjectTab(QtWidgets.QWidget):
                     src = rec.source_path
                     if src not in pending and len(pending) < self._LOD_IO_MAX_PENDING:
                         pending[src] = (pool.submit(polygon_lod.read_sidecar, src), rec)
-                    more = True
+                    left.append((it, src))
                     continue
                 full = rec.get('points') or []                       # in memory by now
                 if not full:
@@ -32462,9 +32968,9 @@ class ProjectTab(QtWidgets.QWidget):
             # The zoomed-out tiles are NOT invalidated: a refined crown is the
             # same outline with more vertices, invisible at tile scale, and
             # rebuilding the tiles on every zoom-in would make zooming out slow.
-            logging.debug("[polygon_lod] refined %d crown(s) in view%s", swapped,
-                          " (more pending)" if more else "")
-        return more
+            logging.debug("[polygon_lod] refined %d crown(s) in view, %d left", swapped, len(left))
+        viewer._lod_left = (view, left) if left else None
+        return bool(left)
 
     def _image_points_to_scene_polygon(self, viewer, polygon_data, pts):
         """Image-space points -> scene QPolygonF, matching load_polygons."""
@@ -32486,6 +32992,18 @@ class ProjectTab(QtWidgets.QWidget):
         from .image_viewer import qpolygonf_from_xy
         xy = np.asarray(pts, dtype=np.float64).reshape(-1, 2) * (fx, fy)
         return pixitem.mapToScene(qpolygonf_from_xy(xy))
+
+    def polygons_folder(self):
+        """<project>/polygons for whoever writes a polygon there; made when missing.
+
+        Once it holds one file, this folder is ALL that is read when the project is opened again. An older project has its
+        polygons inside project.json only: the first one drawn or edited was then the only one left the next time, so each
+        of them gets its file first."""
+        folder = os.path.join(self.project_folder, "polygons")
+        os.makedirs(folder, exist_ok=True)
+        if getattr(self, "_polygons_embedded", False):
+            self._polygons_embedded = not self._ensure_all_polygons_on_disk()
+        return folder
 
     def _ensure_all_polygons_on_disk(self):
         """Write a per-polygon file for any in-memory entry that lacks one.
@@ -32513,6 +33031,7 @@ class ProjectTab(QtWidgets.QWidget):
             return False
 
         missing = []
+        waiting = [s for s in map(vars(self).get, ("_dirty_polys", "_dirty_polygon_entries")) if s]
         for group_name, file_map in (self.all_polygons or {}).items():
             if not isinstance(file_map, dict):
                 continue
@@ -32522,14 +33041,18 @@ class ProjectTab(QtWidgets.QWidget):
                 # A still-lazy record was loaded FROM its file and never
                 # touched, so the file exists and is already correct. Reading
                 # it back just to rewrite it identically would page in the very
-                # geometry the overview exists to avoid.
+                # geometry the overview exists to avoid. One whose file could
+                # not be read has nothing to write.
                 if isinstance(polygon_data, polygon_lod.LazyPolygonRecord) \
-                        and not polygon_data.is_materialised:
+                        and (polygon_data.unread or not polygon_data.is_materialised):
                     continue
                 base = os.path.splitext(os.path.basename(filepath))[0]
                 fname = f"{group_name}_{base}_polygons.json"
                 if fname not in existing:
-                    missing.append((os.path.join(polygons_dir, fname), polygon_data))
+                    key = (group_name, filepath)
+                    if any(key in s for s in waiting):      # changed: written as the save would, which then has it done
+                        polygon_data = self._sidecar_payload(group_name, filepath, polygon_data)
+                    missing.append((os.path.join(polygons_dir, fname), polygon_data, key))
 
         if not missing:
             return True
@@ -32537,7 +33060,7 @@ class ProjectTab(QtWidgets.QWidget):
         import concurrent.futures
 
         def _write(item):
-            path, data = item
+            path, data, _key = item
             try:
                 polygon_lod.dump_sidecar(path, data)  # C-encoder JSON, atomic
                 return True
@@ -32548,6 +33071,9 @@ class ProjectTab(QtWidgets.QWidget):
         t0 = time.perf_counter()
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
             results = list(ex.map(_write, missing))
+        for (_path, _data, key), written in zip(missing, results):
+            for s in waiting if written else ():
+                s.discard(key)
         ok = all(results)
         logging.info("[ensure_polygons_on_disk] backfilled %d/%d file(s) in %.2fs",
                      sum(1 for r in results if r), len(missing),
@@ -32596,6 +33122,7 @@ class ProjectTab(QtWidgets.QWidget):
         differently -- the flush dumped the raw in-memory record (no `lod`
         pyramid, plus transient keys) over the file save_incremental had just
         written with one. One builder, one format."""
+        polygon_lod.need_outline(polygon_data)
         pts = polygon_data.get('points', []) or []
         data_to_save = {
             'points': [(float(x), float(y)) for x, y in pts] if pts else [],
@@ -32613,14 +33140,7 @@ class ProjectTab(QtWidgets.QWidget):
         }
         if polygon_data.get('is_mask_polygon'):
             data_to_save['is_mask_polygon'] = True
-        # Annotator brush patches (annotator.py): polygons drawn inside the
-        # crown per property, in the same coordinate basis as 'points'.
-        patches = polygon_data.get('annotator_patches')
-        if patches:
-            data_to_save['annotator_patches'] = patches
-        lm = polygon_data.get('last_modified')
-        if lm:
-            data_to_save['last_modified'] = lm
+        data_to_save.update(polygon_lod.kept(polygon_data))
         # No `lod` pyramid in the sidecar any more. It was 41% of every file
         # (55 of 134 MB for the 2,801 BCI crowns) and 2.5 s of every import,
         # and nothing needs it stored: the overview takes its one level from
@@ -32673,8 +33193,7 @@ class ProjectTab(QtWidgets.QWidget):
                 logging.info("[save_incremental] No changes to save")
             return
         
-        polygons_dir = os.path.join(self.project_folder, 'polygons')
-        os.makedirs(polygons_dir, exist_ok=True)
+        polygons_dir = self.polygons_folder()
         
         saved_count = 0
         errors = []
@@ -32810,15 +33329,15 @@ class ProjectTab(QtWidgets.QWidget):
         # path and reflects these writes/deletes.
         if saved_count:
             try:
-                self._write_polygon_overview()
+                self._write_polygon_overview(background=True)
             except Exception as e:
                 logging.warning("[save_incremental] overview refresh failed: %s", e)
 
-        # Clear dirty tracking
+        # Clear dirty tracking. What was written left `dirty` above; an entry
+        # still in it was not (a file held by another program, a full disk) and
+        # is tried again by the next save.
         if hasattr(self, '_dirty_polygon_roots'):
             self._dirty_polygon_roots.clear()
-        if hasattr(self, '_dirty_polygon_entries'):
-            self._dirty_polygon_entries.clear()
         
         # Update polygon manager UI
         try:
@@ -32950,7 +33469,11 @@ class ProjectTab(QtWidgets.QWidget):
 
         try:
             self.load_image_group(current_root_name)
-            self.save_polygons_to_json(root_name=current_root_name)
+            # What was changed is saved, not what was only looked at. There is no set of changed roots before the first
+            # change, and the save took every polygon read in full (the crowns zoomed on) for changed: each refresh wrote
+            # their files and the overview of all polygons again, 5 s in a project of 32,770.
+            if getattr(self, "_dirty_polygon_roots", None):
+                self.save_polygons_to_json(root_name=current_root_name)
             self.update_polygon_manager()  # Ensure Polygon Manager UI is updated
             self._rewire_all_viewers_for_inspection()
     
@@ -33056,7 +33579,7 @@ class ProjectTab(QtWidgets.QWidget):
             try:
                 gv = viewer.graphicsView if hasattr(viewer, "graphicsView") else viewer
                 view_state["transform"] = gv.transform()
-                view_state["center"] = gv.mapToScene(gv.viewport().rect().center())
+                view_state["center"] = QtCore.QPointF(*gv.middle())
                 _pi = getattr(viewer, "_image", None)
                 if _pi is not None and not _pi.pixmap().isNull():
                     view_state["geom"] = getattr(viewer, "_ax_geom_shown", None)
@@ -33944,6 +34467,7 @@ class ProjectTab(QtWidgets.QWidget):
                 self.all_polygons = defaultdict(dict, _disk_polys)
             else:
                 self.all_polygons = defaultdict(dict, project_data.get('all_polygons', {}))
+            self._polygons_embedded = bool(self.all_polygons) and not _disk_polys     # (see polygons_folder)
             # Load other necessary data
 
             # Update UI elements
@@ -34190,6 +34714,7 @@ class ProjectTab(QtWidgets.QWidget):
         viewer.set_inspection_mode(checked)
         # Polygon clicks reach the Annotator's Polygon Properties panel.
         viewer.polygon_click_listener = self._on_viewer_polygon_pressed
+        viewer.selection_listener = self._select_in_lists
 
         # idempotent pixel read hook
         try:
@@ -34438,6 +34963,8 @@ class ProjectTab(QtWidgets.QWidget):
             payload = self.inspect_export_pixel(viewer, x, y)
             if payload is not None and not payload.get("approximate"):
                 self._inspect_want = None
+                if getattr(viewer, "layer_items", None):
+                    payload = self.viewer_layers().inspected_again(viewer, payload)
                 viewer.pixel_clicked.emit(QtCore.QPointF(float(x), float(y)), payload)
         except (RuntimeError, AttributeError) as e:      # viewer deleted meanwhile
             logging.debug("[inspect] redo skipped: %s", e)
@@ -34507,9 +35034,15 @@ class ProjectTab(QtWidgets.QWidget):
         # -9999 EVERYWHERE, and treating that as "the whole pixel is invalid"
         # used to hide perfectly good science-band values at every single
         # click. Each channel now reports its own status instead.
+        # the added layers there (ViewerLayers.inspected)
+        layers = payload.get("layers") if isinstance(payload, dict) else None
+        beside = ""
+        if layers:
+            from .viewer_layers_dialog import told_bands
+            beside = "".join(f"  |  {name}: {told_bands(nn, vv, exact)}" for name, nn, vv, exact in layers)
         if is_nodata:
             message = f"Pixel at ({int(point.x())}, {int(point.y())}): NoData"
-            sb.showMessage(message)
+            sb.showMessage(message + beside)
             return
 
         # Format clean numeric output
@@ -34528,8 +35061,10 @@ class ProjectTab(QtWidgets.QWidget):
                      for n, v, nd in zip(names, values, channel_nodata)]
         else:
             parts = [f"{n}={fmt(v)}" for n, v in zip(names, values)]
+        if beside and len(parts) > 8:            # (room for the layers)
+            parts[8:] = [f"… {len(parts)} bands"]
         message = f"Pixel at ({int(point.x())}, {int(point.y())}): " + ", ".join(parts)
-        sb.showMessage(message)
+        sb.showMessage(message + beside)
            
     _AX_TEMP_DIR_NAME = "CanoPie_AX"
 
@@ -35015,8 +35550,7 @@ class ProjectTab(QtWidgets.QWidget):
         logging.info(f"[SAFE] Grouped {total_images} images into {num_roots} roots from {folder_path}.")
 
         # Kick off background thumbnail generation for slider preview
-        if scan_folder:
-            self._thumb_gen_running = False         # (one that still runs is for the former images)
+        self._thumb_gen_running = False             # (one that still runs is for the former roots)
         try:
             self._generate_thumbnail_cache()
         except Exception:
@@ -35027,131 +35561,22 @@ class ProjectTab(QtWidgets.QWidget):
     def _setup_roots_from_single_folder_with_batch(self, folder_path: str):
         return self._setup_roots_from_single_folder_with_batch_SAFE(folder_path)
 
-    def _fast_update_polygon_roots_on_disk(self, basename_to_new_root: dict):
-        """
-        FAST polygon root update: Only updates the "root" field in polygon JSON files.
-        
-        Args:
-            basename_to_new_root: dict mapping image basename (without extension) -> new root ID string
-                                  e.g. {"IMG_0001": "1", "IMG_0002": "1", "IMG_0003": "2", ...}
-        
-        This is O(P) where P = number of polygon files, with minimal JSON parsing.
-        """
-        import os, json, logging
-        
-        project_folder = getattr(self, "project_folder", None)
-        if not project_folder:
-            logging.debug("_fast_update_polygon_roots_on_disk: no project_folder")
-            return 0
-        
-        polygons_dir = os.path.join(project_folder, "polygons")
-        if not os.path.isdir(polygons_dir):
-            logging.debug("_fast_update_polygon_roots_on_disk: no polygons directory")
-            return 0
-        
-        updated_count = 0
-        
-        # Scan all polygon JSON files
-        try:
-            for filename in os.listdir(polygons_dir):
-                if not filename.endswith("_polygons.json"):
-                    continue
-                
-                # Extract image base from filename pattern: {group}_{imageBase}_polygons.json
-                # e.g. "ad_IMG_0001_polygons.json" -> "IMG_0001"
-                base_part = filename[:-len("_polygons.json")]  # Remove "_polygons.json"
-
-                # Group names may contain underscores (e.g. "random_shape_5"), so the
-                # image base is NOT simply "everything after the first underscore".
-                # Fast heuristic first; if that isn't a known basename, match the known
-                # image basename that is a suffix of base_part (longest wins).
-                underscore_idx = base_part.find("_")
-                image_base = base_part if underscore_idx == -1 else base_part[underscore_idx + 1:]
-                if image_base not in basename_to_new_root:
-                    best = None
-                    for bn in basename_to_new_root.keys():
-                        if base_part == bn or base_part.endswith("_" + bn):
-                            if best is None or len(bn) > len(best):
-                                best = bn
-                    if best is not None:
-                        image_base = best
-                
-                # Look up new root for this image
-                new_root_id = basename_to_new_root.get(image_base)
-                if new_root_id is None:
-                    # Try without extension variations
-                    for bn, rid in basename_to_new_root.items():
-                        if bn.startswith(image_base) or image_base.startswith(bn):
-                            new_root_id = rid
-                            break
-                
-                if new_root_id is None:
-                    continue  # Image not in current batch, skip
-                
-                filepath = os.path.join(polygons_dir, filename)
-                
-                try:
-                    # Read, update root, write back
-                    with open(filepath, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                    
-                    old_root = data.get("root")
-                    if old_root != new_root_id:
-                        data["root"] = new_root_id
-                        polygon_lod.dump_sidecar(filepath, data)  # C-encoder JSON, atomic
-                        updated_count += 1
-                        
-                except Exception as e:
-                    logging.warning(f"Failed to update polygon file {filename}: {e}")
-                    continue
-        
-        except Exception as e:
-            logging.error(f"_fast_update_polygon_roots_on_disk failed: {e}")
-        
-        logging.info(f"_fast_update_polygon_roots_on_disk: updated {updated_count} polygon files")
-        return updated_count
-
-    def _build_basename_to_root_mapping(self, all_images: list, batch_size: int) -> dict:
-        """
-        Build a fast lookup dictionary: image basename (no ext) -> root ID string.
-        
-        Args:
-            all_images: List of full image paths in order
-            batch_size: Images per root
-            
-        Returns:
-            dict like {"IMG_0001": "1", "IMG_0002": "1", "IMG_0003": "2", ...}
-        """
-        import os
-        mapping = {}
-        for idx, fp in enumerate(all_images):
-            # Get basename without extension
-            basename = os.path.basename(fp)
-            name_no_ext = os.path.splitext(basename)[0]
-            
-            # Calculate root ID (1-indexed)
-            root_id = str((idx // batch_size) + 1)
-            mapping[name_no_ext] = root_id
-        
-        return mapping
-
     def change_batch_size(self):
         """
         Ask user for new batch size and update project data immediately.
         
         Flow:
         1. User enters new batch size
-        2. Collect all images in order
-        3. Build basename -> new root ID mapping  
-        4. Re-group images into new roots
-        5. Remap polygons in memory (update "root" field, keep polygon names)
-        6. Update polygon JSON files on disk (fast - only "root" field)
-        7. Reload current root in viewer
-        8. Update polygon manager
-        9. Save project
+        2. Re-group images into new roots; the polygons in memory get the numbers of these
+        3. Reload current root in viewer
+        4. Update polygon manager
+        5. Save project
+
+        The polygon files stay as they are. The number in one is that of the time it was written, and whoever reads it
+        takes the number of its image (_number_polygons_by_image). Writing the new one into 32,000 files took 14
+        minutes, with the window frozen: Windows' virus scanner checks a file when it is first opened (about 20 ms).
         """
         from PyQt5.QtWidgets import QInputDialog, QMessageBox
-        import os
 
         # Default to 4 as per user request if not set, or existing value
         current_val = int(getattr(self, "batch_size", 4) or 4)
@@ -35167,42 +35592,11 @@ class ProjectTab(QtWidgets.QWidget):
             
         logging.info(f"User changing batch_size from {current_val} to {new_val}")
         
-        # STEP 1: Collect all images BEFORE re-grouping
-        all_images = []
-        if hasattr(self, "current_folder_path") and self.current_folder_path:
-            # Try from existing groups first (faster)
-            if (hasattr(self, "multispectral_root_names") and 
-                hasattr(self, "multispectral_image_data_groups") and
-                self.multispectral_root_names):
-                try:
-                    for r in sorted(self.multispectral_root_names, 
-                                   key=lambda x: int(x.replace("Root", "")) if x.startswith("Root") else 0):
-                        all_images.extend(self.multispectral_image_data_groups.get(r, []))
-                except Exception:
-                    all_images = []
-            
-            # Fallback to disk scan
-            if not all_images:
-                image_extensions = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.cogref',
-                                   '.PNG', '.JPG', '.JPEG', '.BMP', '.TIF', '.TIFF', '.COGREF')
-                try:
-                    all_images = [
-                        os.path.join(self.current_folder_path, f)
-                        for f in sorted(os.listdir(self.current_folder_path))
-                        if any(f.endswith(ext) for ext in image_extensions)
-                    ]
-                except Exception:
-                    pass
-        
-        if not all_images:
+        if not self.current_folder_path:
             QMessageBox.warning(self, "Error", "No images found to re-group.")
             return
         
-        # STEP 2: Build basename -> new root ID mapping for disk update
-        basename_to_root = self._build_basename_to_root_mapping(all_images, new_val)
-        logging.info(f"Built mapping for {len(basename_to_root)} images")
-        
-        # STEP 3: Re-group images (this also remaps polygons in memory)
+        # STEP 1: Re-group images (this also numbers the polygons in memory)
         success = self._setup_roots_from_single_folder_with_batch_SAFE(
             self.current_folder_path, 
             override_batch_size=new_val
@@ -35211,11 +35605,7 @@ class ProjectTab(QtWidgets.QWidget):
             QMessageBox.warning(self, "Update Failed", "Failed to re-group images with new batch size.")
             return
         
-        # STEP 4: Update polygon JSON files on disk (fast - only "root" field)
-        updated = self._fast_update_polygon_roots_on_disk(basename_to_root)
-        logging.info(f"Updated {updated} polygon files with new root IDs")
-        
-        # STEP 5: Reload current root in viewer
+        # STEP 2: Reload current root in viewer
         try:
             if self.multispectral_root_names and self.current_root_index >= 0:
                 current_root = self.multispectral_root_names[min(self.current_root_index, 
@@ -35230,21 +35620,20 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception as e:
             logging.warning(f"Failed to reload viewer: {e}")
         
-        # STEP 6: Update polygon manager
+        # STEP 3: Update polygon manager
         try:
             if hasattr(self, "update_polygon_manager"):
                 self.update_polygon_manager()
         except Exception as e:
             logging.warning(f"Failed to update polygon manager: {e}")
         
-        # STEP 7: Save project
+        # STEP 4: Save project
         if hasattr(self, "save_project_quick"):
             try:
                 self.save_project_quick(skip_polygon_files=True)
                 QMessageBox.information(self, "Saved", 
                     f"Batch size updated to {new_val}.\n"
-                    f"Images re-grouped into {len(self.multispectral_root_names)} roots.\n"
-                    f"{updated} polygon files updated.")
+                    f"Images re-grouped into {len(self.multispectral_root_names)} roots.")
             except Exception as e:
                 logging.error(f"Failed to quick-save: {e}")
                 QMessageBox.critical(self, "Save Error", f"Failed to save changes:\n{e}")
@@ -35376,6 +35765,7 @@ class ProjectTab(QtWidgets.QWidget):
 
                     # Now clamp index/offset to avoid OOB, then refresh
                     _clamp_index_and_offset()
+                    self._images_moved((current_ms, new_ms), (current_trgb, new_trgb))
                     try:
                         self.refresh_viewer()
                     except Exception as e:
@@ -35399,6 +35789,7 @@ class ProjectTab(QtWidgets.QWidget):
                         self.mode = "rgb_only"
                         # Clamp and refresh
                         _clamp_index_and_offset()
+                        self._images_moved((current_ms, one), (current_trgb, one))
                         self.refresh_viewer()
 
             except Exception as e:
@@ -35424,6 +35815,7 @@ class ProjectTab(QtWidgets.QWidget):
                 self.mode = "rgb_only"
                 # Clamp & refresh
                 _clamp_index_and_offset()
+                self._images_moved((current_ms, picked))
                 self.refresh_viewer()
             except Exception as e:
                 import logging
@@ -35898,8 +36290,8 @@ class ProjectTab(QtWidgets.QWidget):
         from PyQt5.QtGui import QKeySequence
         from PyQt5.QtCore import Qt, QTimer
 
-        # step factor (same semantics as your shrink/swell): default 0.07 if not set elsewhere
-        self.polygon_resize_step = getattr(self, "polygon_resize_step", 0.07)
+        # one press makes a polygon this much larger / takes it back (size_editor.step_factor)
+        self.polygon_resize_step = getattr(self, "polygon_resize_step", size_editor.STEP)
 
         def _safe_resize(delta: float):
             fn = getattr(self, "resize_selected_polygons", None)
@@ -36001,20 +36393,13 @@ class ProjectTab(QtWidgets.QWidget):
 
     def resize_selected_polygons(self, delta_factor: float):
         """
-        Grow/shrink polygons *only* in the focused viewer:
+        The + / - keys: polygons of the focused viewer 1 + ``delta_factor`` times as large, or as small again (< 0):
           • If the focused viewer has selected polygon items -> operate on those groups only.
           • Else if Polygon Manager has exactly one group selected -> operate on that group in the focused viewer.
-        Persists to self.all_polygons[group][filepath]['points'] (image coords), redraws that viewer,
-        and debounces save to disk. PRESERVES SELECTION on resized polygons.
+        The shape and the selection stay (scale_polygons).
         """
-        import logging
-        from PyQt5 import QtCore, QtGui, QtWidgets
-
         if not delta_factor:
             return
-
-        swell = (delta_factor > 0)
-        step  = abs(float(delta_factor))
 
         # ---------- helpers ----------
         def _active_viewers():
@@ -36022,7 +36407,7 @@ class ProjectTab(QtWidgets.QWidget):
             for w in getattr(self, "viewer_widgets", []) or []:
                 v = w.get("viewer")
                 idata = w.get("image_data")
-                if v is not None and idata is not None and getattr(idata, "filepath", None):
+                if v is not None and v.isEnabled() and idata is not None and getattr(idata, "filepath", None):
                     out.append((v, idata.filepath))
             return out
 
@@ -36069,16 +36454,6 @@ class ProjectTab(QtWidgets.QWidget):
                 pass
             return names
 
-        def _scene_poly(viewer, img_pts):
-            # FULL-raster pixels -> scene, the mapping image_to_scene_coords /
-            # scene_to_image_coords use (pixmap / polygon_basis_hw). This used to
-            # first rescale the points into the size of the PREVIEW the viewer
-            # holds and then call image_to_scene_coords, which scales from the
-            # full raster again: harmless on a plain image (both factors 1), but
-            # on a COG shown as a 1/16 preview the outline was redrawn ~1/256 its
-            # size in the image's corner -- "+ / - deletes polygons" in BCI.
-            return QtGui.QPolygonF([self.image_to_scene_coords(viewer, QtCore.QPointF(x, y)) for (x, y) in img_pts])
-
         # ---------- decide WHICH viewer to act on ----------
         viewer, filepath = _focused_viewer()
 
@@ -36107,10 +36482,20 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception:
             pass
 
-        changed_any = False
+        self.scale_polygons(viewer, target_groups, size_editor.step_factor(delta_factor, delta_factor))
 
-        # The basis scene_to_image_coords / image_to_scene_coords work in: the
-        # FULL raster (not the decimated preview a COG is shown as).
+    def scale_polygons(self, viewer, groups, factor):
+        """The polygons ``groups`` on this viewer's image ``factor`` times as large, each about the middle of its own box:
+        the shape stays. For the + / - keys and Edit size (size_editor.py). One undo step; only what changed is saved.
+        Returns [(group, key of its record)].
+
+        What is scaled is the stored outline, in FULL-raster pixels (polygon_basis_hw), and the item is drawn from that:
+        on a COG shown as a 1/16 preview nothing goes through the preview's pixels.
+        """
+        filepath = getattr(getattr(viewer, "image_data", None), "filepath", None)
+        factor = float(factor)
+        if not filepath or not factor > 0 or factor == 1.0:
+            return []
         try:
             basis_h, basis_w = self.polygon_basis_hw(viewer)
         except Exception:
@@ -36119,116 +36504,102 @@ class ProjectTab(QtWidgets.QWidget):
             try:
                 basis_h, basis_w = viewer.image_data.image.shape[:2]
             except Exception:
-                return
+                return []
 
-        items_by_name = {}
-        if hasattr(viewer, "get_all_polygons"):
-            for it in viewer.get_all_polygons():
-                if isinstance(it, EditablePolygonItem) and getattr(it, "name", None):
-                    items_by_name.setdefault(it.name, it)
+        items = {}
+        for it in viewer.get_all_polygons():
+            if isinstance(it, EditablePolygonItem) and getattr(it, "name", None):
+                items.setdefault(it.name, it)
 
-        n_groups = len(target_groups)
-        changed_keys = []
-        if n_groups > 1:
-            self.undo_stack.beginMacro(f"{'Grow' if swell else 'Shrink'} {n_groups} polygons")
+        # The record may be filed under the OTHER spelling of this image's path: a shapefile import stores
+        # os.path.normpath ('C:\\Users\\x\\y.tif'), the viewer holds the project.json form ('C:/Users/x\\y.tif'). An
+        # exact lookup missed every imported crown, and +/- did nothing on them (the BCI project: all 3515 crowns).
+        # _poly_index_lookup is the union of both spellings -- see its docstring.
+        records, other = [], None
+        for g in dict.fromkeys(groups):
+            on_images, key = self.all_polygons.get(g) or {}, filepath
+            if g not in items:
+                continue
+            if key not in on_images:
+                if other is None:                           # (once: it lists every polygon of the image)
+                    other = {}
+                    for name, k in self._poly_index_lookup(filepath):
+                        other.setdefault(name, k)
+                key = other.get(g)
+            rec = on_images.get(key)
+            if rec and str(rec.get("type", "polygon")).lower() != "point":
+                records.append((g, key, rec))
+        if len(records) > 100:                              # (3,500 for the first time: some seconds)
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
-            for group_name in target_groups:
-                # The record may be filed under the OTHER spelling of this
-                # image's path: a shapefile import stores os.path.normpath
-                # ('C:\\Users\\x\\y.tif') while the viewer holds the
-                # project.json form ('C:/Users/x\\y.tif'). An exact .get()
-                # missed every imported crown, so +/- silently did nothing on
-                # them (the BCI project: all 3515 crowns). _poly_index_lookup
-                # is the union of both spellings -- see its docstring.
-                group_map = self.all_polygons.get(group_name, {}) or {}
-                store_key = filepath
-                pdata = group_map.get(filepath)
-                if pdata is None:
-                    try:
-                        for gn, key in self._poly_index_lookup(filepath):
-                            if gn == group_name and key in group_map:
-                                store_key, pdata = key, group_map[key]
-                                break
-                    except Exception:
-                        logging.debug("resize: index lookup failed", exc_info=True)
-                item = items_by_name.get(group_name)
-                if not pdata or item is None:
-                    continue
-                # Respect 'type': skip points
-                if str(pdata.get("type", "polygon")).lower() == "point":
-                    continue
-
-                pts_image = pdata.get("points") or []       # (materialises a lazy crown: exact geometry)
-                if not pts_image:
-                    continue
-                # Into the full-raster basis if the record was saved on another one
-                ref = pdata.get("image_ref_size") or {}
-                ref_w, ref_h = int(ref.get("w", 0) or 0), int(ref.get("h", 0) or 0)
-                old_pts = [(float(x), float(y)) for (x, y) in pts_image]
-                if ref_w and ref_h and (ref_w != basis_w or ref_h != basis_h):
-                    sx, sy = basis_w / float(ref_w), basis_h / float(ref_h)
-                    old_pts = [(x * sx, y * sy) for (x, y) in old_pts]
-
-                new_pts = self.shrink_or_swell_shapely_polygon(old_pts, factor=step, swell=swell)
-                if not new_pts or new_pts == old_pts:
-                    continue
-                new_pts = [(float(x), float(y)) for (x, y) in new_pts]
-                if len(new_pts) > 3 and new_pts[0] == new_pts[-1]:
-                    new_pts = new_pts[:-1]                  # shapely closes the ring; polygons here are open
-
-                old_scene = _scene_poly(viewer, old_pts)
-                new_scene = _scene_poly(viewer, new_pts)
-                # Move the item itself (ModifyPolygonCommand's first redo leaves the
-                # visual alone, as after a drag), then record the change undoably --
-                # the same path a vertex edit or a move takes: the record keeps all
-                # its other fields, the file is saved, Ctrl+Z restores it exactly.
-                try:
-                    item.prepareGeometryChange()
-                    item.polygon = new_scene
-                    item.setPos(0, 0)
-                    item.is_lod_geometry = False
-                    item.update()
-                except Exception as e:
-                    logging.debug(f"resize: could not update '{group_name}' on screen: {e}")
-                    continue
-                # store_key: the record (and its sidecar) must be updated under
-                # the key it lives under, not the viewer's spelling.
-                cmd = ModifyPolygonCommand(self, group_name, store_key, group_name, old_scene, new_scene,
-                                           old_pts, new_pts, basis_w, basis_h)
-                cmd.setText(f"{'Grow' if swell else 'Shrink'} Polygon '{group_name}'")
-                self.undo_stack.push(cmd)
-                changed_any = True
-                changed_keys.append((group_name, store_key))
+            polygon_lod.materialise_many([rec for _g, _key, rec in records])    # the exact outlines, read together
         finally:
-            if n_groups > 1:
-                self.undo_stack.endMacro()
-        if changed_any:
-            try:
-                viewer.invalidate_polygon_batch()          # the zoomed-out tiles hold the old outline
-            except Exception:
-                pass
+            if len(records) > 100:
+                QtWidgets.QApplication.restoreOverrideCursor()
 
-        if changed_any:
+        todo = []
+        for g, key, rec in records:
+            pts = rec.get("points") or []
+            if len(pts) < 3:
+                continue
+            old = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+            # Into the full-raster basis if the record was saved on another one
+            ref = rec.get("image_ref_size") or {}
+            ref_w, ref_h = int(ref.get("w", 0) or 0), int(ref.get("h", 0) or 0)
+            if ref_w and ref_h and (ref_w != basis_w or ref_h != basis_h):
+                old = old * (basis_w / float(ref_w), basis_h / float(ref_h))
+            if factor < 1 and float(np.ptp(old, axis=0).max()) * factor < 1.0:
+                continue                                    # smaller than a pixel: it could not be found again
+            todo.append((g, key, old, size_editor.scaled(old, factor)))
+        if not todo:
+            return []
+
+        word = size_editor.WORDS[0 if factor > 1 else 1]
+        commands = []
+        with self._outlines_together(save=False):
+            if len(todo) > 1:
+                self.undo_stack.beginMacro(f"{word} {len(todo)} polygons")
             try:
-                if hasattr(self, "update_polygon_manager"):
-                    self.update_polygon_manager()
+                for g, key, old, new in todo:
+                    drawn = [image_points_to_scene(viewer._image, p, (basis_h, basis_w)) for p in (old, new)]
+                    # Move the item itself (ModifyPolygonCommand's first redo leaves the
+                    # visual alone, as after a drag), then record the change undoably --
+                    # the same path a vertex edit or a move takes: the record keeps all
+                    # its other fields, the file is saved, Ctrl+Z restores it exactly.
+                    try:
+                        items[g].polygon = QtGui.QPolygonF(drawn[1])    # (its own: a vertex is dragged in place)
+                        items[g].setPos(0, 0)
+                        items[g].is_lod_geometry = False
+                        items[g].update()
+                    except RuntimeError as e:
+                        logging.debug("resize: could not update '%s' on screen: %s", g, e)
+                        continue
+                    # key: the record (and its sidecar) must be updated under
+                    # the key it lives under, not the viewer's spelling.
+                    cmd = ModifyPolygonCommand(self, g, key, g, *drawn, old, new, basis_w, basis_h)
+                    cmd.setText(f"{word} Polygon '{g}'")
+                    self.undo_stack.push(cmd)
+                    commands.append(cmd)
+            finally:
+                if len(todo) > 1:
+                    self.undo_stack.endMacro()
+        viewer.invalidate_polygon_batch()                   # the zoomed-out tiles hold the old outline
+        editor = getattr(viewer, "_size_editor", None)
+        if editor is not None:
+            editor.note_step(commands, factor)
+        # Save only what changed. This used to restart a debounced
+        # save_polygons_to_json(<whole root>): every pause between key
+        # presses rewrote each crown file of the root and rebuilt the
+        # overview of the whole project ON THE GUI THREAD -- ~1 s per pause
+        # on the BCI project (3515 crowns), the lag felt while resizing.
+        # Marked dirty, each file is written once, after the last press.
+        changed = [(cmd.group_name, cmd.filepath) for cmd in commands]
+        for key in changed:
+            try:
+                self._mark_polygon_dirty(*key)
             except Exception:
-                pass
-            # Save only what changed. This used to restart a debounced
-            # save_polygons_to_json(<whole root>): every pause between key
-            # presses rewrote each crown file of the root and rebuilt the
-            # overview of the whole project ON THE GUI THREAD -- ~1 s per pause
-            # on the BCI project (3515 crowns), the lag felt while resizing.
-            # ModifyPolygonCommand already wrote this crown's file; marking it
-            # dirty keeps it in the incremental save (Ctrl+Q / autosave), which
-            # also refreshes the overview, like any other edit.
-            mark = getattr(self, "_mark_polygon_dirty", None)
-            for g_key in changed_keys:
-                try:
-                    if mark is not None:
-                        mark(*g_key)
-                except Exception:
-                    logging.debug("resize: could not mark %s dirty", g_key, exc_info=True)
+                logging.debug("resize: could not mark %s dirty", key, exc_info=True)
+        return changed
 
 
     # Add this tiny helper somewhere in ProjectTab (near image_to_scene_coords is fine)
@@ -36255,9 +36626,7 @@ class ProjectTab(QtWidgets.QWidget):
         Find canopy window, while it holds results, selects its crown -- and
         zooms onto it -- in a viewer that has come to another image
         (CanopyFinderDialog.viewer_drawn)."""
-        pm = getattr(self, "polygon_manager", None)
-        if pm is not None and hasattr(pm, "polygons_drawn"):
-            pm.polygons_drawn(viewer)               # (its rows in view)
+        look_again(self)
         dlg = getattr(self, "_canopy_finder_dialog", None)
         if dlg is None:
             return
@@ -36356,20 +36725,12 @@ class ProjectTab(QtWidgets.QWidget):
                     stops[v] = stop
                     return
 
-            sc = getattr(v, "scene", lambda: None)()
-            old_index = sc.itemIndexMethod() if sc else None
             old_mode  = v.viewportUpdateMode() if hasattr(v, "viewportUpdateMode") else None
             try:
-                if sc: sc.setItemIndexMethod(QtWidgets.QGraphicsScene.NoIndex)
                 if hasattr(v, "setViewportUpdateMode"):
                     v.setViewportUpdateMode(QtWidgets.QGraphicsView.NoViewportUpdate)
                 self.load_polygons(v, idata, ax_cfg=(getattr(idata, '_ax_cfg', None) or getattr(idata, 'ax_cfg', None)))
             finally:
-                try:
-                    if sc and old_index is not None:
-                        sc.setItemIndexMethod(old_index)
-                except Exception:
-                    pass
                 try:
                     if hasattr(v, "setViewportUpdateMode") and old_mode is not None:
                         v.setViewportUpdateMode(old_mode)
@@ -36586,6 +36947,8 @@ class ProjectTab(QtWidgets.QWidget):
         def _normkey(p):
             return os.path.normcase(os.path.abspath(p))
 
+        if include_exif_opt:
+            filepaths = list(filepaths) + self._layer_files_of(filepaths, opts)
         keys = [_normkey(f) for f in filepaths]
         fake = ({k: {'FakePath': "FAKE:/ONE"} for k in keys}, ['FakePath'])
         try:
@@ -36628,7 +36991,7 @@ class ProjectTab(QtWidgets.QWidget):
             if inputs is None:
                 return None
         opts, exif_data_dict, exif_tags, model_loaded = inputs
-        rows_all = []
+        rows_all, measured = [], []
         for group_name, filepath in pairs:
             group_map = self.all_polygons.get(group_name, {}) or {}
             key, entry = filepath, group_map.get(filepath)
@@ -36658,6 +37021,10 @@ class ProjectTab(QtWidgets.QWidget):
                     continue
                 if rows:
                     rows_all.extend(rows)
+                measured.append((group_name, key, poly))
+        jobs = self._layer_jobs(measured, opts)
+        if jobs:
+            rows_all += self._rows_of_layers(jobs, opts, exif_data_dict, exif_tags)
         return rows_all
 
     def show_stats_for_polygons(self, pairs, title=None):
@@ -36802,6 +37169,9 @@ class ProjectTab(QtWidgets.QWidget):
                     )
                     if rows:
                         rows_all.extend(rows)
+                jobs = self._layer_jobs([(g, filepath, poly) for g, poly in polys], opts)
+                if jobs:
+                    rows_all += self._rows_of_layers(jobs, opts, exif_data_dict, exif_tags)
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, "Stats Error", f"Failed to compute stats:\n{e}")
             return
@@ -36824,6 +37194,8 @@ class ProjectTab(QtWidgets.QWidget):
             'Scene Mean','Scene Median','Scene Standard Deviation',
             'counts_0','counts_1','Label Band Index'
         ]
+        if any(r.get('Layer') for r in rows):        # (of added layers, layer_values.py)
+            pref[4:4] = ['Layer', 'Layer Folder', 'Layer Placement']
         extras = []
         for r in rows:
             for k in r.keys():
@@ -36860,6 +37232,12 @@ class ProjectTab(QtWidgets.QWidget):
 
         table.resizeColumnsToContents()
         layout.addWidget(table)
+        said = getattr(self, "_layers_note", "")
+        if said:
+            note = QtWidgets.QLabel(said.replace("; ", "\n"), dlg)
+            note.setTextFormat(QtCore.Qt.PlainText)
+            note.setWordWrap(True)
+            layout.addWidget(note)
 
         btn_close = QtWidgets.QPushButton("Close", dlg)
         btn_close.clicked.connect(dlg.accept)
@@ -37391,11 +37769,12 @@ class ModifyPolygonCommand(QUndoCommand):
         self.filepath = self._storage_key(project_tab, group_name, filepath)
         self.old_points = old_points  # QPolygonF (scene coords) for UI
         self.new_points = new_points  # QPolygonF (scene coords) for UI
-        self.old_img_pts = old_img_pts # [(x,y)] list for JSON
-        self.new_img_pts = new_img_pts # [(x,y)] list for JSON
+        # what the record gets: arrays, a seventh of the memory of a list of pairs (3,500 crowns: 550 MB a resize)
+        self.old_img_pts, self.new_img_pts = (np.asarray(p, dtype=np.float64).reshape(-1, 2) for p in (old_img_pts, new_img_pts))
         self.eff_w = eff_w
         self.eff_h = eff_h
         self._first_run = True
+        self.applied = False          # done and not taken back (size_editor.SizeEditor.cancel asks)
 
     @staticmethod
     def _storage_key(tab, group_name, filepath):
@@ -37413,16 +37792,17 @@ class ModifyPolygonCommand(QUndoCommand):
     def redo(self):
         # On first run (initial drag end), we do NOT update visual because it is already consistent.
         # But we MUST update memory and save JSON.
-        logging.info(f"[UndoStack] Redo Move: {self.label}")
+        logging.debug(f"[UndoStack] Redo Move: {self.label}")
         self._apply_state(self.new_points, self.new_img_pts, update_visual=not self._first_run)
         self._first_run = False
+        self.applied = True
 
     def undo(self):
-        logging.info(f"[UndoStack] Undo Move: {self.label}")
+        logging.debug(f"[UndoStack] Undo Move: {self.label}")
         self._apply_state(self.old_points, self.old_img_pts, update_visual=True)
+        self.applied = False
 
     def _apply_state(self, points, img_pts, update_visual=False):
-        import os
         # 1. Update memory (use TRUE image coordinates to avoid compound scaling bug)
         if self.group_name in self.tab.all_polygons:
              d = self.tab.all_polygons[self.group_name].get(self.filepath)
@@ -37435,41 +37815,11 @@ class ModifyPolygonCommand(QUndoCommand):
                      d.get('points')
                  d.pop('lod', None)
                  d.pop('display_points', None)
-                 d['points'] = img_pts
+                 d['points'] = img_pts.tolist()
                  d['last_modified'] = time.strftime("%Y-%m-%d %H:%M:%S")
                  # Make sure to update the reference size since these coordinates are tied to the active scaled basis
                  if self.eff_w > 0 and self.eff_h > 0:
                      d['image_ref_size'] = {'w': int(self.eff_w), 'h': int(self.eff_h)}
         
-        # 2. Save to JSON (Single File)
-        if hasattr(self.tab, '_save_specific_polygon_file'):
-            self.tab._save_specific_polygon_file(self.group_name, self.filepath)
-
-        # 3. Update Visuals
-        if update_visual:
-            if hasattr(self.tab, 'viewer_widgets'):
-                for widget_dict in self.tab.viewer_widgets:
-                    viewer = widget_dict.get('viewer')
-                    if viewer and viewer.image_data and hasattr(viewer.image_data, 'filepath'):
-                         if os.path.normpath(viewer.image_data.filepath) == os.path.normpath(self.filepath):
-                             for item in viewer.scene().items():
-                                 # We access EditablePolygonItem from global scope (imported at top)
-                                 if isinstance(item, EditablePolygonItem):
-                                     if getattr(item, "name", "") == self.label:
-                                         item.prepareGeometryChange()
-                                         item.polygon = points
-                                         item.setPos(0, 0) # Reset pos because points are scene coords
-                                         item.update()
-                                         break
-                             # Undo/redo rewrites the item's geometry directly,
-                             # without going through polygon_modified, so the
-                             # LOD tiles still hold the pre-undo outline and
-                             # would redraw it the moment the user zooms out.
-                             try:
-                                 viewer.invalidate_polygon_batch()
-                             except Exception:
-                                 pass
-
-
-
-
+        # 2. Its file, and the viewers: now, or with the others of a macro
+        self.tab._outline_changed(self.group_name, self.filepath, self.label, points if update_visual else None)

@@ -111,6 +111,42 @@ FEATURE_MAP = {
     "test_crown_redraw": (
         "Find canopy: the registered crowns drawn again by Claude",
         "outline and status per date, gone trees not saved, price asked first, no answer = registered outline kept"),
+    "test_viewer_layers": (
+        "Layers over an image: where they lie, what is read",
+        "georeferences in any two projections, alignments, frames on a DSM, plain photos; part and detail read; the list kept"),
+    "test_viewer_layers_screen": (
+        "Layers over an image: on screen",
+        "drawn in their place, order, opacity, stretch and bands of each, zoomed in, saved with the project, the Layers window"),
+    "test_layers_panel": (
+        "The list of layers over a viewer",
+        "one line each, scrolls and folds, the frames of Find canopy in it"),
+    "test_layer_align": (
+        "A layer aligned to the image under it",
+        "found by itself or dragged into place, kept in the project, frames on a DSM moved over it"),
+    "test_layer_values": (
+        "Layers in the CSV, the tables and the shapefile",
+        "every kind of file against its own pixels, Layer columns, edits, NoData, what is left out is told"),
+    "test_layer_inspect_and_table": (
+        "Layers in Inspect and in the ML table",
+        "exact pixels under a click, L1_ columns in the three modes"),
+    "test_geotiff_georeference": (
+        "Georeference of a GeoTIFF",
+        "rotated, pixel is point, projections by code, by name or by their definition, against pyproj"),
+    "test_drop_files": (
+        "Images dropped on a tab",
+        "asked: only these or the folder, the root, inside a viewer, in place of the others"),
+    "test_remove_image": (
+        "An image taken out of CanoPie",
+        "the other windows stay, its polygons kept or not, whole roots, two folders, Ctrl+Z, saved project"),
+    "test_own_window": (
+        "A project in its own window",
+        "a tab per image, other roots, the shared zoom, what goes to one image, two projects, its windows, back, closing"),
+    "test_save_project": (
+        "Saving a project with many crowns",
+        "opens and writes only what was changed; another folder gets copies; the size of an image is asked for once"),
+    "test_refresh_viewer": (
+        "Refresh Viewer with many crowns",
+        "writes only what was changed, the overview later in the background; one window's crowns after the other"),
     "test_smart_canopy": (
         "Smart Canopy brush (paint a crown, Enter saves)",
         "crown selection IoU, erase, stop at neighbours, 16-bit/1-band input, viewer session keys"),
@@ -123,6 +159,9 @@ FEATURE_MAP = {
     "test_root_mapping": (
         "A project opens with the images, roots and pairs it was saved with",
         "several folders in a root, batch size, offset, filter, missing files, first formats, crowns shown"),
+    "test_batch_size": (
+        "Change Batch Size leaves the polygon files alone",
+        "no polygon file opened, crowns numbered by their image, undo, closed half way, late thumbnails"),
     "test_jpeg_compressed_tiff": (
         "JPEG-compressed TIFF / COG decoding",
         "shared JPEGTables forwarding, tile decode, real GDAL COG regression"),
@@ -215,12 +254,14 @@ FEATURE_MAP = {
         "the post-editor refresh reaches the stretch-aware renderer instead of silently falling back"),
     "test_fix_zoom_root_navigation": (
         "Fix Zoom anchor across root navigation",
-        "the pinned view center reads back exactly what centerOn set (sub-pixel), so N root changes with no panning never move it"),
+        "the pinned view center reads back exactly what centerOn set (sub-pixel), so N root changes with no panning never move it; "
+        "nor do scroll bars that come or go, pictures of other sizes or a root with fewer images; the wheel keeps its point"),
     "test_root_slider": (
         "The root slider and the grid end on the same root",
         "a slider move made while a root loads is carried out (the last one wins, the root in flight is not drawn); a move waiting its "
         "quarter-second survives a load that begins and is dropped only when the slider no longer shows it; keys during a load leave "
-        "the slider alone; one release is one load, none on the root shown"),
+        "the slider alone; one release is one load, none on the root shown; a cancelled loader says once that it is done (said twice, "
+        "CanoPie was gone without a message), and the next root does not wait for the others it still reads"),
     "test_classification_render_eligibility_fast_path": (
         "Classification render: eligible-rows fast path",
         "all-valid tiles skip the boolean-index copy and scatter; partly-invalid tiles still exclude NoData rows; offsets correct"),
@@ -461,6 +502,11 @@ FEATURE_MAP = {
     "test_polygon_coordinate_basis": (
         "Polygon coordinate basis (COG preview vs raster)",
         "image_ref_size is always the full raster, stable across preview levels; migration rescales and is idempotent"),
+    "test_polygon_outlines": (
+        "All polygons of a viewer are painted in one call",
+        "every state (hover, selected, dragged, resized, label, filter, mask, a vertex held, hidden, removed) is pixel for pixel what "
+        "the polygon painted itself, and whatever changes is painted again; the mouse asks only the polygons near it; a name is "
+        "drawn as text once and lies over the outlines; a moved view paints only what came into it"),
     "test_polygon_batch_layer": (
         "Tiled batch rendering above ~800 polygons",
         "items hidden not removed (no autosave purge), tight cullable tile rects, lazy LOD levels, 11x faster zoomed out"),

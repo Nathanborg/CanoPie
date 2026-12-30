@@ -84,6 +84,8 @@ class App:
         else:
             t.project_folder = self.project
             t.save_project_quick(skip_recompute=True)
+        if getattr(t, "_overview_future", None):
+            t._overview_future.result(10)                   # (written in the background; the tests take files away after a save)
         return t
 
     def opened(self):

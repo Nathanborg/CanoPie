@@ -40,6 +40,8 @@ import json
 import logging
 import math
 import os
+import pickle
+import shutil
 import threading
 from collections import OrderedDict
 
@@ -268,11 +270,13 @@ def level_for_scale(scale, available_levels):
 # ---------------------------------------------------------------------------
 # Per-polygon sidecar files
 # ---------------------------------------------------------------------------
-def dump_sidecar(path, data, remember=False):
+def dump_sidecar(path, data, remember=False, if_changed=False):
     """Write one polygon sidecar (`<group>_<image>_polygons.json`).
 
     remember=True keeps the written text in the write-through cache (see
     _remember_text) -- for bulk writers whose files this process reads back.
+    if_changed=True leaves a file that says exactly this already alone. Returns
+    whether it was written.
 
     Every sidecar writer goes through here. They used
     ``json.dump(data, f, indent=...)``, and that combination can never use
@@ -283,11 +287,27 @@ def dump_sidecar(path, data, remember=False):
     the C encoder in one shot -- same JSON, read back identically by
     ``json.load`` -- at a fraction of the time and about a third of the bytes.
 
+    A polygon without an outline never takes the place of a file: it comes from
+    a record whose file could not be read (LazyPolygonRecord.unread), OSError.
+
     Written to a temporary file and moved over the target, so a crash or a
     full disk mid-write can no longer leave a truncated sidecar (the old
     writers opened the real file with "w" and streamed into it).
     """
+    points = data.get('points')
+    if (points is None or not len(points)) and os.path.exists(path):
+        raise OSError("%s holds a polygon and was not replaced by one without an outline" % path)
     text = json.dumps(data, separators=(',', ':'))
+    if if_changed:
+        try:
+            old = cached_text(path)
+            if old is None:
+                with open(path, encoding='utf-8') as f:
+                    old = f.read()
+            if old == text:
+                return False
+        except (OSError, ValueError):
+            pass
     tmp = path + ".tmp"
     with open(tmp, 'w', encoding='utf-8') as f:
         f.write(text)
@@ -296,7 +316,7 @@ def dump_sidecar(path, data, remember=False):
             os.replace(tmp, path)
             if remember:
                 _remember_text(path, text)
-            return
+            return True
         except PermissionError:
             # Windows: the target is briefly held open (indexer, antivirus,
             # a reader thread). Back off a little and retry.
@@ -317,6 +337,7 @@ def dump_sidecar(path, data, remember=False):
         os.remove(tmp)
     except OSError:
         pass
+    return True
 
 
 def read_sidecar(path):
@@ -412,12 +433,30 @@ def forget_written():
 # ---------------------------------------------------------------------------
 # The consolidated overview file
 # ---------------------------------------------------------------------------
+_OVERVIEW_LOCK = threading.Lock()
+
+
 def overview_path(polygons_dir):
     return os.path.join(polygons_dir, OVERVIEW_NAME)
 
 
-def write_overview(polygons_dir, records, level=OVERVIEW_LEVEL):
+def folder_time(polygons_dir):
+    """The time it is for the files written here now (on a network drive: by the clock of its server)."""
+    path = overview_path(polygons_dir) + ".now"
+    with open(path, 'w'):
+        pass
+    now = os.path.getmtime(path)
+    os.remove(path)
+    return now
+
+
+def write_overview(polygons_dir, records, level=OVERVIEW_LEVEL, taken=None):
     """Write the coarse-geometry index every project open reads.
+
+    A sidecar newer than this file is read itself when the project is opened.
+    ``taken`` (folder_time): when the records were as given here, for a thread
+    that writes it a little later; it becomes the time of the file, so that a
+    polygon changed meanwhile is newer.
 
     `records` is an iterable of ``(group, filepath, polygon_data)``. Only the
     handful of fields the VIEWER needs are stored -- never the full
@@ -476,9 +515,15 @@ def write_overview(polygons_dir, records, level=OVERVIEW_LEVEL):
         parts.append(json.dumps(entries[i:i + 200], separators=(',', ':'))[1:-1])
     text = ('{"version":%d,"level":%d,"entries":[' % (OVERVIEW_VERSION, int(level))
             + ",".join(p for p in parts if p) + ']}')
-    with open(tmp, 'w', encoding='utf-8') as f:
-        f.write(text)
-    os.replace(tmp, overview_path(polygons_dir))
+    with _OVERVIEW_LOCK:               # (a save of the project and the background can come to it at one time)
+        if taken is not None and os.path.exists(overview_path(polygons_dir)) \
+                and os.path.getmtime(overview_path(polygons_dir)) > taken:
+            return len(entries)        # a later one is there already
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(text)
+        if taken is not None:
+            os.utime(tmp, (taken, taken))
+        os.replace(tmp, overview_path(polygons_dir))
     logging.info("[polygon_lod] overview: %d entries, %.2f MB, level %d",
                  len(entries),
                  os.path.getsize(overview_path(polygons_dir)) / 1e6, level)
@@ -507,6 +552,17 @@ def read_overview(polygons_dir, with_version=False):
 # ---------------------------------------------------------------------------
 # Lazy record
 # ---------------------------------------------------------------------------
+#: What a polygon file holds beside the outline and the properties, when the record has it: the Annotator's patches, when it
+#: was last changed, and "Find canopy" for an outline the user did not draw. One list for the three writers
+#: (ProjectTab.save_polygons_to_json and _sidecar_payload, polygon_bulk.sidecar_payload): a key one of them leaves out is lost.
+KEPT_KEYS = ('annotator_patches', 'last_modified', 'found_by')
+
+
+def kept(rec):
+    """The KEPT_KEYS a record has, for its file."""
+    return {k: rec[k] for k in KEPT_KEYS if rec.get(k)} if isinstance(rec, dict) else {}
+
+
 class LazyPolygonRecord(dict):
     """A polygon whose FULL coordinates are read from disk on first real use.
 
@@ -522,8 +578,12 @@ class LazyPolygonRecord(dict):
     """
 
     #: Keys that must never be answered from the coarse overview.
-    _EXACT_KEYS = frozenset({'points', 'coordinates', 'properties', 'lod', 'annotator_patches',
-                             'last_modified'})
+    _EXACT_KEYS = frozenset({'points', 'coordinates', 'properties', 'lod', *KEPT_KEYS})
+    #: About the outline on screen, which is not the file's: older versions wrote them there, for another outline maybe.
+    _SCREEN_KEYS = frozenset({'display_points', 'display_level', 'full_point_count'})
+    _unread = False
+    _points_read = None
+    _as_read = None
 
     def __init__(self, meta, source_path, pinned=()):
         super().__init__(meta)
@@ -548,37 +608,78 @@ class LazyPolygonRecord(dict):
         return self._materialised
 
     @property
+    def unread(self):
+        """Its file could not be read: it holds the coarse outline only, and must not be saved (need_outline)."""
+        return self._unread
+
+    @property
     def source_path(self):
         return self._source_path
+
+    @property
+    def unchanged(self):
+        """Its file says what it says: it was never read, or neither of the two was changed since."""
+        return not self._materialised or self._as_read == self._says()
+
+    def _says(self):
+        """What it says and which file that is from, in short. (Without its root's number, which no file is trusted for.)"""
+        try:
+            st = os.stat(self._source_path)
+            what = [(k, v) for k, v in dict.items(self) if k != 'root' and not k.startswith('display_')]
+            return st.st_mtime_ns, st.st_size, hash(pickle.dumps(what, -1))
+        except Exception:
+            return object()                # (its file is gone, for example: like nothing else)
+
+    def is_from(self, path):
+        """Is this its file?"""
+        return self._source_path == path or _written_key(self._source_path) == _written_key(path)
+
+    def copy_to(self, path):
+        """A copy of its file, in another folder (a project saved under another name): that is its file then."""
+        from PyQt5.QtCore import QFile
+        if not QFile.copy(self._source_path, path):      # (Windows' own copy, a third of the time; never over a file)
+            shutil.copyfile(self._source_path, path + ".tmp")
+            os.replace(path + ".tmp", path)
+        self._source_path = path
+
+    @property
+    def display_holds(self):
+        """True while `display_points` is the coarse level of its outline: until its points are others than its file's."""
+        return not self._materialised or dict.get(self, 'points') is self._points_read
 
     def _materialise(self):
         if self._materialised:
             return
         self._materialised = True          # set first: a failed read must not loop
-        full = read_sidecar(self._source_path)
-        if full is not None:
-            self._merge_full(full)
+        self._merge_full(read_sidecar(self._source_path))
 
     def materialise_from(self, full):
         """Materialise from an already-parsed sidecar (read off the GUI thread
         by the LOD refiner) -- no IO here. A no-op if anything materialised the
         record in the meantime: the first full read wins, and the record may
         have been edited since."""
-        if self._materialised:
+        if self._materialised and not self._unread:
             return
         self._materialised = True
-        if full is not None:
-            self._merge_full(full)
+        self._merge_full(full)
 
     def _merge_full(self, full):
-        if isinstance(full, dict):
-            display = dict.get(self, 'display_points')
-            keep = {k: dict.get(self, k) for k in self._pinned if dict.get(self, k) is not None}
-            dict.update(self, full)
-            if display is not None:
-                dict.__setitem__(self, 'display_points', display)
-            for k, v in keep.items():
-                dict.__setitem__(self, k, v)
+        if not isinstance(full, dict):
+            self._unread = True
+            return
+        late = self._unread
+        keep = {k: dict.get(self, k) for k in self._pinned if dict.get(self, k) is not None}
+        if late:                           # read at last: what was changed in the meantime stays
+            self._unread = False
+            since = {k: dict.get(self, k) for k in self._EXACT_KEYS}
+            keep.update({k: v for k, v in since.items() if v is not None and len(v)})
+            if 'properties' in keep:
+                keep['properties'] = {**(full.get('properties') or {}), **keep['properties']}
+        dict.update(self, {k: v for k, v in full.items() if k not in self._SCREEN_KEYS})
+        self._points_read = full.get('points')
+        for k, v in keep.items():
+            dict.__setitem__(self, k, v)
+        self._as_read = None if late else self._says()
 
     def __getitem__(self, key):
         if key in self._EXACT_KEYS and not self._materialised:
@@ -616,6 +717,26 @@ class LazyPolygonRecord(dict):
 
     def copy(self):
         return dict(self._full())
+
+
+def materialise_many(records, threads=8):
+    """Read the files of the lazy ones of these records, several at a time: one after the other 2,802 of them took 55 s.
+    Those that could not be read before are tried again."""
+    from concurrent.futures import ThreadPoolExecutor
+    todo = [r for r in records if isinstance(r, LazyPolygonRecord) and (r.unread or not r.is_materialised)]
+    if todo:
+        with ThreadPoolExecutor(threads) as pool:
+            for rec, full in zip(todo, pool.map(read_sidecar, [r.source_path for r in todo])):
+                rec.materialise_from(full)
+
+
+def need_outline(rec):
+    """For who saves a polygon: OSError when its file could not be read and cannot be now. Saved, the record would replace
+    it by a polygon without an outline. A file held by another program can be read a moment later."""
+    if getattr(rec, 'unread', False):
+        rec.materialise_from(read_sidecar(rec.source_path))
+        if rec.unread:
+            raise OSError("%s could not be read, so its polygon was not saved" % rec.source_path)
 
 
 def point_count(rec):

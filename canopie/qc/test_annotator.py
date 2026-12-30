@@ -680,3 +680,51 @@ def test_clicking_a_canopy_row_goes_to_it_like_the_polygon_manager(project_tab, 
         dlg.panel.filepath = fp
         dlg._on_tree_clicked(top, 0)
         assert calls[-1][1] == norm_fp(fp)
+
+
+def test_a_row_of_the_list_has_the_polygon_managers_menu_and_follows_the_keys(project_tab, qapp, monkeypatch):
+    """A right-click on a crown's row, or on one of its images, opens the Polygon Manager's menu for that crown; Up /
+    Down goes to a row as a click does. A polygon opened some other way only marks its row."""
+    from PyQt5.QtTest import QTest
+    pt = project_tab
+    dlg = pt.show_annotator()
+    g, f, lb, r = _first_polygon(pt)
+    _add_image_of_same_canopy(pt, g, f)
+    dlg.refresh()
+    dlg._fill_polygon_tree()
+    menus, went = [], []
+    monkeypatch.setattr(QtWidgets.QMenu, "exec_", lambda menu, *_a: menus.append([a.text() for a in menu.actions()]))
+    tree = dlg.tree
+    top = next(tree.topLevelItem(i) for i in range(tree.topLevelItemCount()) if tree.topLevelItem(i).data(0, dlg.ROLE_KEY) == lb)
+    top.setExpanded(True)
+    dlg.tabs.setCurrentIndex(next(i for i in range(dlg.tabs.count()) if dlg.tabs.tabText(i) == "Polygons"))
+    tree.resize(400, 400)
+    tree.scrollToItem(top)
+    for it in (top, top.child(0)):
+        tree.customContextMenuRequested.emit(tree.visualItemRect(it).center())
+    pm = pt.polygon_manager
+    pm.set_polygons(pt.all_polygons)
+    pm.highlight_group(g)
+    pm.show_context_menu(pm.list_widget.visualItemRect(pm.list_widget.currentItem()).center())
+    assert len(menus) == 3 and menus[0] == menus[1] == menus[2] and "Edit size" in menus[0]
+
+    monkeypatch.setattr(dlg, "open_polygon", lambda grp, fp, navigate=True: went.append((grp, norm_fp(fp), navigate)))
+    QTest.mouseClick(tree.viewport(), QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, tree.visualItemRect(top).center())
+    assert len(went) == 1, "a click goes to the crown once"
+    for i in (0, 1):
+        QTest.keyClick(tree, QtCore.Qt.Key_Down)
+        assert went[-1] == (g, norm_fp(top.child(i).data(0, dlg.ROLE_KEY)[1]), True) and len(went) == 2 + i
+    dlg.ensure_panel()
+    dlg.panel.group, dlg.panel.filepath = g, f
+    dlg._highlight_current()
+    assert tree.currentItem() is dlg._tree_rows[(g, norm_fp(f))] and len(went) == 3
+    # the row of one image: "Delete" there took the crown off the image on screen
+    asked = []
+    monkeypatch.setattr(pm, "open_group_menu", lambda *a: asked.append(a))
+    monkeypatch.setattr(dlg, "_viewer_for", lambda fp: (None, "a viewer" if norm_fp(fp) == norm_fp(f) else None))
+    for i in (0, 1):
+        fp = top.child(i).data(0, dlg.ROLE_KEY)[1]
+        tree.customContextMenuRequested.emit(tree.visualItemRect(top.child(i)).center())
+        assert asked[-1][0] == g and asked[-1][4] == [fp]
+        assert went[3:] == ([(g, norm_fp(fp), True)] if norm_fp(fp) != norm_fp(f) else went[3:])
+    assert len(went) == 4                                   # brought on screen, the one that was not

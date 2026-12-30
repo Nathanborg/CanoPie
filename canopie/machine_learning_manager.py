@@ -801,8 +801,10 @@ class _CsvExportWorker(QtCore.QThread):
 
     def __init__(self, mgr, output_path, all_entries, polygons_by_group,
                  extraction_mode, window_size, header, any_rgb, max_extras, max_small,
-                 prop_keys=(), parent=None, band_names=None):
+                 prop_keys=(), parent=None, band_names=None, layers=None):
         super().__init__(parent)
+        #: the layers over the images, whose values end each row (layer_values.Beside), or None
+        self.layers = layers
         self.mgr = mgr
         self.output_path = output_path
         self.all_entries = all_entries
@@ -937,6 +939,18 @@ class _CsvExportWorker(QtCore.QThread):
         if not shapes:
             return 0
 
+        chans = self._around(filepath, ax, info, chans, [p[0] for sh in shapes for p in sh],
+                             [p[1] for sh in shapes for p in sh], H, W)
+
+        if poly_type == "point":
+            return self._emit_points(group_name, filepath, shapes[0], chans, H, W, colmap,
+                                     writer, prop_vals)
+        return sum(self._emit_polygon(group_name, filepath, chans, H, W, sh, writer, colmap, prop_vals)
+                   for sh in shapes)
+
+    def _around(self, filepath, ax, info, chans, xs0, ys0, H, W):
+        """The bands of an analysis image, ready for these pixels of it."""
+        mgr = self.mgr
         # Lazily-read cubes: read the bounding box of the MAPPED pixels once.
         # It used to be built from the RAW stored points -- a different frame
         # whenever image_ref_size is not the export frame -- so edge-of-window
@@ -944,8 +958,6 @@ class _CsvExportWorker(QtCore.QThread):
         if hasattr(chans, "read_window_offset"):
             try:
                 pad = max(1, int(self.window_size or 1) // 2) + 1
-                xs0 = [p[0] for sh in shapes for p in sh]
-                ys0 = [p[1] for sh in shapes for p in sh]
                 x0 = max(0, min(xs0) - pad); y0 = max(0, min(ys0) - pad)
                 x1 = min(W, max(xs0) + pad + 1); y1 = min(H, max(ys0) + pad + 1)
                 if x1 > x0 and y1 > y0:
@@ -962,12 +974,87 @@ class _CsvExportWorker(QtCore.QThread):
                     hasattr(pt, "effective_nodata_values") else
                     (list(ax.get("nodata_values") or []) if ax.get("nodata_enabled", True) else []))
             chans = _csvexp_apply_nodata_rule(list(chans), rules_from_values(vals))
+        return chans
 
-        if poly_type == "point":
-            return self._emit_points(group_name, filepath, shapes[0], chans, H, W, colmap,
-                                     writer, prop_vals)
-        return sum(self._emit_polygon(group_name, filepath, chans, H, W, sh, writer, colmap, prop_vals)
-                   for sh in shapes)
+    # ---- the layers over an image (layer_values.Beside) ------------------
+    def _beside(self, group_name, filepath, ys=None, xs=None, H=0, W=0):
+        """The cells of the layers over this image: a list of them for each of these pixels of it, or (no pixels) one
+        list with the means of the polygon."""
+        parts, n = [], 1 if ys is None else len(ys)
+        for number, names, spot in self.layers.over(filepath):
+            wide = len(names) * (self.window_size ** 2 if self.window_size else 1)
+            cells = [[None] * wide] * n
+            if spot is not None and names and n:
+                try:
+                    if ys is None:
+                        cells = [self._mean_on(spot, self.layers.polygon(filepath, number, group_name), names)]
+                    else:
+                        cells = self._pixels_on(spot, names, np.asarray(ys), np.asarray(xs), H, W)
+                except Exception as e:
+                    logging.error(f"[CSV export] layer {spot.path} over {filepath}: {e}", exc_info=True)
+            parts.append([[spot.name if spot is not None else ""] + c for c in cells])
+        return [sum(row, []) for row in zip(*parts)] if parts else [[] for _ in range(n)]
+
+    def _bands_on(self, spot, names, ys, xs):
+        """(which band of a layer's file each of these names is, its bands ready for these pixels)."""
+        img, _C = self.mgr._get_export_image(spot.path)
+        if img is None:
+            raise ValueError("it could not be read")
+        info = self.mgr._export_info(spot.path)
+        chans, lay = self.mgr._channels_for_analysis(img, info), info.get("layout")
+        own = lay.names() if lay is not None else [f"band_{j + 1}" for j in range(len(chans))]
+        chans = self._around(spot.path, spot.layer_ax, info, chans, xs, ys, *img.shape[:2])
+        return [own.index(nm) if nm in own else None for nm in names], chans
+
+    def _mean_on(self, spot, record, names):
+        """The mean of each band over the layer's own pixels under a polygon."""
+        if record is None:                           # (it lies outside of the layer)
+            return [None] * len(names)
+        size = record["image_ref_size"]
+        ys, xs = self._inside(np.floor(record["points"]).astype(np.int64), size["w"], size["h"],
+                              [np.round(m).astype(np.int64) for m in record["_layer"].get("masks", ())])
+        if not ys.size:
+            return [None] * len(names)
+        colmap, chans = self._bands_on(spot, names, [ys.min(), ys.max()], [xs.min(), xs.max()])
+        return self._means(_csvexp_gather_by_map(colmap, chans, ys, xs))
+
+    def _pixels_on(self, spot, names, ys, xs, H, W):
+        """The layer's own pixel under the middle of each of these pixels, or of each in the window around it."""
+        r, n = (self.window_size or 1) // 2, len(ys)
+        around = [(dy, dx) for dy in range(-r, r + 1) for dx in range(-r, r + 1)]
+        yy = np.concatenate([_csvexp_reflect_index_vec(ys + dy, H) for dy, _dx in around])
+        xx = np.concatenate([_csvexp_reflect_index_vec(xs + dx, W) for _dy, dx in around])
+        ly, lx, on = self.layers.pixels(spot, yy, xx)
+        out = np.full((len(names), len(yy)), np.nan, np.float32)
+        if on.any():
+            ly, lx = ly[on], lx[on]
+            colmap, chans = self._bands_on(spot, names, [ly.min(), ly.max()], [lx.min(), lx.max()])
+            out[:, on] = np.stack(_csvexp_gather_by_map(colmap, chans, ly, lx))
+        return _csvexp_rows([band[k * n:(k + 1) * n] for band in out for k in range(len(around))],
+                            drop_all_nodata=False)[0]
+
+    @staticmethod
+    def _means(cols):
+        """Each band's mean over ITS valid pixels (NoData is NaN per band); a band with none is an empty cell."""
+        with np.errstate(all="ignore"):
+            return [float(np.nanmean(c)) if np.isfinite(c).any() else None for c in cols]
+
+    @staticmethod
+    def _inside(pts, W, H, holes=()):
+        """(rows, columns) of the pixels inside an outline. Rasterised inside its bounding box only (like the CSV); a
+        full-frame mask per polygon was 2.4 GB on a 48k x 50k raster."""
+        a = np.asarray(pts, dtype=np.int64).reshape(-1, 2)
+        x0 = max(0, int(a[:, 0].min())); y0 = max(0, int(a[:, 1].min()))
+        x1 = min(W, int(a[:, 0].max()) + 1); y1 = min(H, int(a[:, 1].max()) + 1)
+        if x1 <= x0 or y1 <= y0:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+        roi = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        if len(a) >= 3:
+            cv2.fillPoly(roi, [(a - (x0, y0)).astype(np.int32).reshape(-1, 1, 2)], 255)
+        for hole in holes:
+            cv2.fillPoly(roi, [(hole - (x0, y0)).astype(np.int32).reshape(-1, 1, 2)], 0)
+        ry, rx = np.nonzero(roi)
+        return ry + y0, rx + x0
 
     @staticmethod
     def _parse_point_list(mgr, raw_pts, filepath):
@@ -1015,6 +1102,9 @@ class _CsvExportWorker(QtCore.QThread):
         else:
             cols = _csvexp_gather_by_map(colmap, chans, yi_arr, xi_arr)
         value_rows, kept = _csvexp_rows(cols)
+        if self.layers is not None:
+            value_rows = [v + more for v, more in zip(
+                value_rows, self._beside(group_name, filepath, yi_arr[kept], xi_arr[kept], H, W))]
         pv = list(prop_vals or [])
         if mode == "Average Pixel Value":
             # "Average" for a POINT is the value AT that pixel (no x/y columns).
@@ -1038,29 +1128,16 @@ class _CsvExportWorker(QtCore.QThread):
                 return 0
             ys, xs = np.array([yi]), np.array([xi])
         else:
-            # Rasterise inside the polygon's bounding box only (like the CSV);
-            # a full-frame mask per polygon was 2.4 GB on a 48k x 50k raster.
-            a = np.asarray(pts_img, dtype=np.int64).reshape(-1, 2)
-            x0 = max(0, int(a[:, 0].min())); y0 = max(0, int(a[:, 1].min()))
-            x1 = min(W, int(a[:, 0].max()) + 1); y1 = min(H, int(a[:, 1].max()) + 1)
-            if x1 <= x0 or y1 <= y0:
-                ys = xs = np.zeros(0, dtype=np.int64)
-            else:
-                roi = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
-                if len(a) >= 3:
-                    cv2.fillPoly(roi, [(a - (x0, y0)).astype(np.int32).reshape(-1, 1, 2)], 255)
-                ry, rx = np.nonzero(roi)
-                ys, xs = ry + y0, rx + x0
+            ys, xs = self._inside(pts_img, W, H)
 
         if mode == "Average Pixel Value":
-            # One row per polygon; each band's mean over ITS valid pixels
-            # (NoData is NaN per band); a band with none is an empty cell.
+            # One row per polygon
             if ys.size:
-                cols = _csvexp_gather_by_map(colmap, chans, ys, xs)
-                with np.errstate(all="ignore"):
-                    means = [float(np.nanmean(c)) if np.isfinite(c).any() else None for c in cols]
+                means = self._means(_csvexp_gather_by_map(colmap, chans, ys, xs))
             else:
                 means = [None] * len(colmap)
+            if self.layers is not None:
+                means += self._beside(group_name, filepath)[0]
             writer.writerow([group_name, filepath] + means + pv)
             return 1
 
@@ -1071,6 +1148,9 @@ class _CsvExportWorker(QtCore.QThread):
         else:  # window
             cols = _csvexp_gather_window_by_map(colmap, chans, ys, xs, self.window_size, H, W)
         value_rows, kept = _csvexp_rows(cols)
+        if self.layers is not None:
+            value_rows = [v + more for v, more in zip(
+                value_rows, self._beside(group_name, filepath, ys[kept], xs[kept], H, W))]
         xs_list = xs[kept].astype(np.int64).tolist()
         ys_list = ys[kept].astype(np.int64).tolist()
         writer.writerows([group_name, filepath, x, y] + vals + pv
@@ -1201,14 +1281,11 @@ class MachineLearningManager(QtWidgets.QDialog):
         self.info_label = QLabel("Select polygon groups from the list:")
         self.main_layout.addWidget(self.info_label)
 
-        self.list_widget = QListWidget()
-        self.list_widget.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
-        self.main_layout.addWidget(self.list_widget)
-        # Like the Polygon Manager: a click, or Up / Down, moves the viewers to
-        # the polygon (same zoom); Ctrl / Shift add to the selection.
-        self.list_widget.itemClicked.connect(self._move_viewers_to_row)
-        from .polygon_manager import follow_keyboard_rows
-        self._row_keys = follow_keyboard_rows(self.list_widget, self._move_viewers_to_row)
+        # The rows, the clicks and the right-click menu of the Polygon Manager's list
+        from .polygon_list import PolygonList
+        self.polygons = PolygonList(self.parent(), self)
+        self.list_widget = self.polygons.list_widget
+        self.main_layout.addWidget(self.polygons)
 
         self.populate_polygon_groups()
 
@@ -5085,64 +5162,29 @@ class MachineLearningManager(QtWidgets.QDialog):
 
 
     def populate_polygon_groups(self):
-        self.list_widget.clear()
+        """The groups of the project, minus those an applied Polygon Manager
+        filter left out (the two lists show the same polygons). The selection
+        stays."""
         if not hasattr(self.parent(), 'all_polygons'):
             logging.warning("Parent does not have 'all_polygons'. Cannot populate polygon groups.")
             return
-        for group_name in self._listed_groups():
-            self.list_widget.addItem(QtWidgets.QListWidgetItem(group_name))
-
-    def _listed_groups(self):
-        """All polygon groups, minus those an applied Polygon Manager filter
-        left out (the two lists show the same polygons)."""
-        groups = sorted(getattr(self.parent(), "all_polygons", {}) or {})
+        groups = list(self.parent().all_polygons or {})
         pm = getattr(self.parent(), "polygon_manager", None)
         dropped = pm.list_filter_dropped() if pm is not None and hasattr(pm, "list_filter_dropped") else set()
-        return [g for g in groups if g not in dropped] if dropped else groups
+        listed = [g for g in groups if g not in dropped]
+        self.polygons.set_rows(listed, left_out=len(groups) - len(listed))
 
     def get_selected_groups(self):
-        return [item.text() for item in self.list_widget.selectedItems()]
+        return self.polygons.selected()
 
-    def _move_viewers_to_row(self, item):
-        """Select the row's polygon in the viewers and pan to it at the
-        current zoom -- the Polygon Manager's own list-click code."""
-        if item is None:
-            return
-        pm = getattr(self.parent(), "polygon_manager", None)
-        if pm is None or not hasattr(pm, "_select_group_in_viewers"):
-            return
-        mods = QtWidgets.QApplication.keyboardModifiers()
-        additive = bool(mods & (QtCore.Qt.ControlModifier | QtCore.Qt.ShiftModifier))
-        try:
-            pm._select_group_in_viewers(item.text(), additive=additive)
-        except Exception:
-            logging.debug("[ML manager] move to %s failed", item.text(), exc_info=True)
-
-    def highlight_group(self, group, additive=False):
-        """A polygon was clicked in a viewer: select its row and scroll to it."""
-        from .polygon_manager import highlight_list_row
-        return highlight_list_row(self.list_widget, group, lambda it: it.text(), additive)
+    def highlight_group(self, group, additive=False, on=True, chosen=None):
+        """A polygon was clicked in a viewer, or several taken in a box: select their rows."""
+        return self.polygons.highlight(group, additive, on, chosen)
 
     def refresh_polygon_groups(self):
-        """Re-list the groups (the window stays open now, so polygons can be
-        added or deleted meanwhile), keeping the current selection."""
-        keep = set(self.get_selected_groups())
-        cur = self.list_widget.currentItem()
-        cur_text = cur.text() if cur is not None else None
-        groups = self._listed_groups()
-        if [self.list_widget.item(i).text() for i in range(self.list_widget.count())] == groups:
-            return
-        blocker = QtCore.QSignalBlocker(self.list_widget)
-        try:
-            self.populate_polygon_groups()
-            for i in range(self.list_widget.count()):
-                it = self.list_widget.item(i)
-                if it.text() in keep:
-                    it.setSelected(True)
-                if it.text() == cur_text:
-                    self.list_widget.setCurrentItem(it, QtCore.QItemSelectionModel.NoUpdate)
-        finally:
-            del blocker
+        """Re-list the groups (the window stays open, so polygons can be added
+        or deleted meanwhile), keeping the current selection."""
+        self.populate_polygon_groups()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -5239,6 +5281,19 @@ class MachineLearningManager(QtWidgets.QDialog):
                     return
                 window_size = int(w_choice.split("x")[0])
 
+            # The layers over these images: further columns, if they are wanted
+            from . import layer_values
+            layers, layers_note, n_layers = None, "", 0
+            if self.parent_tab is not None and hasattr(self.parent_tab, "_has_layers"):
+                n_layers = layer_values.count(self.parent_tab, [fp for by in polygons_by_group.values() for fp in by])
+            if n_layers:
+                some = f"{n_layers} added layers lie" if n_layers > 1 else "An added layer lies"
+                if QtWidgets.QMessageBox.question(
+                        self, "Added layers", f"{some} over these images. Export the values of the added layers too?\n\n"
+                        "They go into further columns of the same rows: L1_… for the layer on top of an image, L2_… for "
+                        "the one below it, and so on.") != QtWidgets.QMessageBox.Yes:
+                    n_layers = 0
+
             # ---- 3) Destination file ----------------------------------------------
             save_path, _ = QFileDialog.getSaveFileName(
                 self, "Export CSV Data", "", "CSV Files (*.csv)"
@@ -5297,16 +5352,23 @@ class MachineLearningManager(QtWidgets.QDialog):
                     if nm not in band_names:
                         band_names.append(nm)
 
-            for _g, fp in all_entries:
+            def _names_of(fp):
+                """The bands of a file, () when it cannot be read."""
                 C = _channel_count_cheap(fp)
                 if C is not None and C > 0:
-                    _add_names(file_band_names(C))
-                else:
-                    img, C = self._get_export_image(fp)
-                    if img is None or C <= 0:
-                        continue
-                    lay = self._export_info(fp).get("layout")
-                    _add_names(lay.names() if lay is not None else [f"band_{j + 1}" for j in range(C)])
+                    return file_band_names(C)
+                img, C = self._get_export_image(fp)
+                if img is None or C <= 0:
+                    return ()
+                lay = self._export_info(fp).get("layout")
+                return lay.names() if lay is not None else [f"band_{j + 1}" for j in range(C)]
+
+            for _g, fp in all_entries:
+                names = _names_of(fp)
+                C = len(names)
+                if not C:
+                    continue
+                _add_names(names)
                 if C >= 3:
                     any_rgb = True
                     max_extras = max(max_extras, C - 3)
@@ -5331,6 +5393,29 @@ class MachineLearningManager(QtWidgets.QDialog):
             else:
                 header = list(prefix) + channel_names
 
+            # The added layers: L1_<band> ... after the bands of the image
+            if n_layers:
+                busy = QtWidgets.QProgressDialog("Finding the added layers…", "Cancel", 0, 0, self)
+                busy.setWindowModality(QtCore.Qt.WindowModal)
+                busy.setMinimumDuration(300)
+                got = layer_values.beside(self.parent_tab, [(g, fp, polygons_by_group[g][fp]) for g, fp in all_entries],
+                                          busy)
+                busy.close()
+                if got is None:
+                    return
+                layers, layers_note = got
+            if layers is not None:
+                from .canopy_finder import file_band_count
+                for number, fp, ax in layers.files():
+                    have = layers.bands[number]
+                    have += [nm for nm in (_names_of(fp) if ax else file_band_names(file_band_count(fp)))
+                             if nm not in have]
+                if extraction_mode == "All Pixels with Surrounding Window":
+                    header += layers.columns(lambda nm: [f"{nm}_w{w}" for w in range(window_size * window_size)])
+                else:
+                    header += layers.columns(
+                        "mean_{}".format if extraction_mode == "Average Pixel Value" else str)
+
             # Per-polygon `properties` -> extra trailing columns. The header
             # is a plain list decided BEFORE the worker starts and written
             # verbatim as run()'s first line, so the union has to be taken up
@@ -5354,7 +5439,7 @@ class MachineLearningManager(QtWidgets.QDialog):
             worker = _CsvExportWorker(
                 self, save_path, all_entries, polygons_by_group,
                 extraction_mode, window_size, header, any_rgb, max_extras, max_small,
-                prop_keys, band_names=channel_names,
+                prop_keys, band_names=channel_names, layers=layers,
             )
 
             loop = QtCore.QEventLoop(self)
@@ -5388,6 +5473,8 @@ class MachineLearningManager(QtWidgets.QDialog):
             if result.get("success"):
                 _refused = self._take_export_refusals()
                 _msg = result.get("message", "") + self._refusals_note(_refused)
+                if layers_note:
+                    _msg += "\n\n" + layers_note.replace("; ", "\n")
                 if _refused:
                     QtWidgets.QMessageBox.warning(self, "Export Complete", _msg)
                 else:
@@ -6376,6 +6463,23 @@ class AnalysisOptionsDialog(QtWidgets.QDialog):
         img_opts_group  = CollapsibleBox("Image Options")
         img_opts_layout = img_opts_group.content_layout
 
+        # The layers added over the images (layer_values.py)
+        n_layers = 0
+        try:
+            from . import layer_values
+            n_layers = layer_values.count(parent) if hasattr(parent, "_has_layers") else 0
+        except Exception:
+            logging.warning("[AnalysisOptionsDialog] the added layers were not counted", exc_info=True)
+        self.chk_layers = QtWidgets.QCheckBox(
+            "Also the values of the added layer, in rows of its own" if n_layers == 1 else
+            f"Also the values of the {n_layers} added layers, in rows of their own")
+        self.chk_layers.setToolTip("Each polygon is carried to every layer over its image, shown or hidden, and measured "
+                                   "there on the layer's own pixels.\nThe column \"Layer\" says which one a row is of; "
+                                   "it is empty for the image itself.")
+        self.chk_layers.setChecked(True)
+        self.chk_layers.setVisible(n_layers > 0)
+        img_opts_layout.addWidget(self.chk_layers)
+
         # 1. NoData UI (Moved here)
         nodata_frame = QtWidgets.QGroupBox("NoData masking")
         nodata_layout = QtWidgets.QGridLayout(nodata_frame)
@@ -6746,5 +6850,8 @@ class AnalysisOptionsDialog(QtWidgets.QDialog):
 
             # Shapefile export option
             "export_shapefile": self.chk_shapefile.isChecked(),
+
+            # the values of the added layers too (layer_values.py)
+            "layers": self.chk_layers.isChecked(),
         }
         return opts

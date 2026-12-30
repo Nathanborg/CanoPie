@@ -61,7 +61,8 @@ logging.basicConfig = _no_file_basicConfig
 # Import necessary classes from our package
 from .machine_learning_manager import MachineLearningManager
 from .loaders import ImageProcessor
-from . import polygon_lod
+from . import own_window, polygon_lod
+from .image_viewer import index_scene
 
 from .utils import *
 
@@ -924,25 +925,44 @@ class PolygonFilterWorker(QtCore.QObject):
             self.error.emit(str(e))
 
 
-class _MouseDownTracker(QtCore.QObject):
-    """Event filter on a list's viewport: is a mouse button down right now?
-    A click moves the list's current row on PRESS, before itemClicked fires;
-    the row-changed handler uses this to leave clicks to itemClicked and act
-    only on keyboard moves (Up / Down / Page / Home / End).
-    QApplication.mouseButtons() is not reliable for that."""
+class _RowFollower(QtCore.QObject):
+    """See follow_keyboard_rows. The list's current row also changes on the
+    PRESS of a click (left to itemClicked), when the list is filled, and when
+    it gets the focus without one: Qt then takes the first row, and the
+    viewers went to that polygon although the user had only come to the
+    window. So a key must be down."""
 
-    def __init__(self, list_widget):
+    def __init__(self, list_widget, on_row, drags):
         super().__init__(list_widget)
-        self.down = False
-        list_widget.viewport().installEventFilter(self)
+        self._list, self._on_row, self._drags = list_widget, on_row, drags
+        self._key, self._pressed = False, None
+        list_widget.installEventFilter(self)                # its keys and its focus,
+        list_widget.viewport().installEventFilter(self)     # its mouse
+        list_widget.currentItemChanged.connect(self._changed)
 
     def eventFilter(self, obj, ev):
         t = ev.type()
-        if t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
-            self.down = True
-        elif t == QtCore.QEvent.MouseButtonRelease:
-            self.down = False
+        if t in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease, QtCore.QEvent.FocusIn):
+            self._key = t == QtCore.QEvent.KeyPress
+        elif t == QtCore.QEvent.MouseButtonPress and self._drags and ev.button() == Qt.LeftButton:
+            self._pressed = self._list.indexAt(ev.pos()).row()
+        elif t == QtCore.QEvent.MouseButtonRelease and self._pressed is not None:
+            if self._list.indexAt(ev.pos()).row() != self._pressed:
+                QtCore.QTimer.singleShot(0, self._tell)     # (once the list has had the release)
+            self._pressed = None
         return False
+
+    def _changed(self, current, _previous):
+        if current is None or not self._key:
+            return
+        if QtWidgets.QApplication.keyboardModifiers() & Qt.ShiftModifier:
+            QtCore.QTimer.singleShot(0, self._tell)         # (the rows between are selected after this signal)
+        else:
+            self._on_row(current)
+
+    def _tell(self):
+        if self._list.currentItem() is not None:
+            self._on_row(self._list.currentItem())
 
 
 def _filter_key(fp):
@@ -1020,15 +1040,18 @@ def polygons_in_view(project_tab, cache=None):
     """{group} drawn in the part of a viewer on screen (at its pan and zoom),
     over the project's viewers -- a polygon a filter hid is not. `cache`
     (dict, the caller's) keeps each viewer's polygon bounds until its
-    polygons change (the key: the viewer's item list)."""
+    polygons change (the viewer's item list, look_again)."""
     out = set()
+    drawn = getattr(project_tab, "_polygons_drawn", 0)
     for vw in getattr(project_tab, "viewer_widgets", None) or []:
         v = vw.get("viewer") if isinstance(vw, dict) else None
         if v is None:
             continue
         try:
+            if not v.isEnabled():       # behind another tab of the project's own window
+                continue
             items = v.get_all_polygons()
-            sig = (len(items), id(items[0]) if items else 0, id(items[-1]) if items else 0)
+            sig = (drawn, len(items), id(items[0]) if items else 0, id(items[-1]) if items else 0)
             hit = cache.get(id(v)) if cache is not None else None
             if hit is None or hit[0] != sig:
                 names, boxes = [], []
@@ -1053,8 +1076,80 @@ def polygons_in_view(project_tab, cache=None):
     return out
 
 
-#: QSettings key of "List only the polygons in view" (Polygon Manager and Configuration menu)
+def look_again(project_tab):
+    """The polygons drawn are others, were hidden or shown by a filter, or got
+    another outline: every list that marks or lists those in view looks at the
+    viewers again (views_key, polygons_in_view)."""
+    if project_tab is not None:             # (a manager without a project has no viewers)
+        project_tab._polygons_drawn = getattr(project_tab, "_polygons_drawn", 0) + 1
+
+
+def views_key(project_tab):
+    """What the project's viewers show: another when one moved, zoomed, came to
+    another image, got or lost a polygon, or after look_again. () with no viewer."""
+    key = []
+    for vw in getattr(project_tab, "viewer_widgets", None) or []:
+        v = vw.get("viewer") if isinstance(vw, dict) else None
+        if v is None:
+            continue
+        try:
+            r = v.mapToScene(v.viewport().rect()).boundingRect()
+            fp = getattr(getattr(v, "image_data", None), "filepath", None)
+            key.append((id(v), fp, round(r.left()), round(r.top()), round(r.width()), round(r.height()),
+                        len(getattr(v, "polygons", None) or ()), v.isEnabled()))
+        except RuntimeError:
+            continue
+    return tuple(key) + ((getattr(project_tab, "_polygons_drawn", 0),) if key else ())
+
+
+def mark_rows_in_view(list_widget, groups, mark, only, force=False, found=None, always=()):
+    """Bold and tint the rows of ``groups`` (``mark``) and hide the others
+    (``only``; those of ``always`` stay), as well as those ``found(item)`` says
+    no to (a search box). How many rows are of ``groups``. Marking alone does
+    not scroll the list: the user browses it freely."""
+    lw = list_widget
+    tint = QtGui.QBrush(QtGui.QColor(255, 241, 196))
+    shown = 0
+    rows_changed = False
+    lw.setUpdatesEnabled(False)
+    blocker = QtCore.QSignalBlocker(lw)
+    try:
+        for i in range(lw.count()):
+            it = lw.item(i)
+            name = it.data(QtCore.Qt.UserRole)
+            on = name in groups
+            shown += on
+            bold = mark and on
+            f = it.font()
+            if force or f.bold() != bold:
+                f.setBold(bold)
+                it.setFont(f)
+                it.setBackground(tint if bold else QtGui.QBrush())
+            hide = (only and not on and name not in always) or (found is not None and not found(it))
+            if lw.isRowHidden(i) != hide:
+                lw.setRowHidden(i, hide)
+                rows_changed = True
+    finally:
+        del blocker
+        lw.setUpdatesEnabled(True)
+    if rows_changed:            # rows came and went: keep the current one in sight
+        cur = lw.currentItem()
+        if cur is not None and not cur.isHidden():
+            lw.scrollToItem(cur)
+    return shown
+
+
+#: QSettings key of "List only the polygons in view" (every list of polygons, and the Configuration menu)
 LIST_IN_VIEW_KEY = "polygon_manager/list_in_view_only"
+MARK_IN_VIEW_KEY = "polygon_manager/mark_in_view"
+
+
+def mark_in_view_setting():
+    """The saved "Mark the polygons in view" choice (on by default)."""
+    try:
+        return str(QtCore.QSettings("CanoPie", "CanoPie").value(MARK_IN_VIEW_KEY, "true")).lower() == "true"
+    except Exception:
+        return True
 
 
 def list_in_view_only_setting():
@@ -1072,47 +1167,90 @@ def set_list_in_view_only_setting(on):
         pass
 
 
-def follow_keyboard_rows(list_widget, on_row):
+@functools.lru_cache(maxsize=16384)
+def norm_fp(fp):
+    """One spelling per file: shapefile imports store os.path.normpath
+    (backslashes) while project.json and the viewer use forward slashes."""
+    return os.path.normcase(os.path.normpath(str(fp))) if fp else ""
+
+
+def follow_keyboard_rows(list_widget, on_row, drags=False):
     """Call on_row(item) when the current row of `list_widget` is moved by
-    the KEYBOARD -- the same thing a click on that row does."""
-    tracker = _MouseDownTracker(list_widget)
-
-    def _changed(current, _previous):
-        if current is not None and not tracker.down:
-            on_row(current)
-    list_widget.currentItemChanged.connect(_changed)
-    return tracker
+    the KEYBOARD (Up / Down / Page / Home / End) -- the same thing a click on
+    that row does -- and, with `drags`, when the mouse was drawn over several
+    rows, which is no click."""
+    return _RowFollower(list_widget, on_row, drags)
 
 
-def highlight_list_row(list_widget, key, key_of, additive=False):
-    """Select the row of `list_widget` whose key_of(item) == key, make it
-    current and scroll it to the middle -- without emitting the list's
-    signals (a programmatic highlight must not trigger the row's own click
-    behaviour). Used by the Polygon Manager and the ML manager when a
-    polygon is clicked in a viewer. Returns the row item, or None."""
+# A list of polygons (this window's, polygon_list.PolygonList) and the viewers
+# hold the SAME selection: a click in the list is carried to the viewers by
+# rows_picked and _select_group_in_viewers, one in a viewer to the lists by
+# ProjectTab._select_in_lists and highlight_rows.
+def rows_picked(list_widget):
+    """What the viewers are to select after a click in a list of polygons:
+    None when the row clicked is the only one selected (that one alone), else
+    {polygon: selected} for the rows on show -- with Ctrl a row may just have
+    been taken out, Shift takes a range. (Ctrl + click on a selected row used
+    to unselect it here only, and Delete on the image then deleted it too.)"""
     lw = list_widget
-    target = None
-    for i in range(lw.count()):
-        it = lw.item(i)
-        if key_of(it) == key:
-            target = it
-            break
-    if target is None:
+    selected = lw.selectedItems()
+    if len(selected) == 1 and lw.row(selected[0]) == lw.currentRow():
         return None
+    return {lw.item(i).data(Qt.UserRole): lw.item(i).isSelected() for i in range(lw.count()) if not lw.isRowHidden(i)}
+
+
+def select_rows(list_widget, names, current=None):
+    """Select exactly the rows of these polygons, in one operation (row by
+    row: 1.6 s for 2,300 of them). `current`: the item the keyboard goes on
+    from. The caller blocks the list's signals."""
+    lw, model = list_widget, list_widget.model()
+    names, sel, start = set(names), QtCore.QItemSelection(), None
+    for i in range(lw.count() + 1):
+        on = i < lw.count() and lw.item(i).data(Qt.UserRole) in names
+        if on and start is None:
+            start = i
+        elif not on and start is not None:
+            sel.select(model.index(start, 0), model.index(i - 1, 0))
+            start = None
+    lw.selectionModel().select(sel, QtCore.QItemSelectionModel.ClearAndSelect)
+    if current is not None:
+        lw.setCurrentItem(current, QtCore.QItemSelectionModel.NoUpdate)
+
+
+def highlight_rows(list_widget, names, additive=False, on=True, chosen=None, found=None):
+    """Polygons were clicked, or taken in a box, in a viewer: select their rows
+    (`names`: one or several) and scroll to the first, without emitting the
+    list's signals: it must not do what a click on the row does. A row "Only in
+    view" hid is shown (the timer had not looked yet), one that `found(item)`,
+    a search, says no to stays hidden and is not selected.
+    `additive`, with Ctrl: the other rows stay as they are; on=False takes
+    these out. `chosen`: all that the viewers have selected. A list with every
+    row selected goes by it: so it opens, and Ctrl + click on a first crown
+    left the 3,000 others selected with it. The first row, or None."""
+    lw = list_widget
+    names = {names} if isinstance(names, str) else set(names)
+    rows = [lw.item(i) for i in range(lw.count())]
+    hit = [it for it in rows if it.data(Qt.UserRole) in names and (not it.isHidden() or found is None or found(it))]
+    if not hit:
+        return None
+    names = {it.data(Qt.UserRole) for it in hit}
+    if additive:
+        if chosen is not None and all(it.isSelected() for it in rows if not it.isHidden()):
+            names = set(chosen)
+        else:
+            before = {it.data(Qt.UserRole) for it in lw.selectedItems()}
+            names = before | names if on else before - names
     blocker = QtCore.QSignalBlocker(lw)
-    sm_blocker = QtCore.QSignalBlocker(lw.selectionModel()) if lw.selectionModel() else None
+    model_blocker = QtCore.QSignalBlocker(lw.selectionModel())
     try:
-        if not additive:
-            lw.clearSelection()
-        target.setSelected(True)
-        lw.setCurrentItem(target, QtCore.QItemSelectionModel.NoUpdate)
-        lw.scrollToItem(target, QtWidgets.QAbstractItemView.PositionAtCenter)
+        for it in hit:
+            it.setHidden(False)
+        select_rows(lw, names, hit[0])
+        lw.scrollToItem(hit[0], QtWidgets.QAbstractItemView.PositionAtCenter)
     finally:
-        del blocker
-        if sm_blocker is not None:
-            del sm_blocker
+        del blocker, model_blocker
     lw.viewport().update()
-    return target
+    return hit[0]
 
 
 class PolygonManager(QtWidgets.QDialog):
@@ -1213,18 +1351,15 @@ class PolygonManager(QtWidgets.QDialog):
         self.cb_in_view.setToolTip(
             "The rows of the polygons drawn in the part of a viewer on screen, at its pan and zoom, "
             "are bold and tinted -- the list itself does not move, so you can browse it.")
-        try:
-            self.cb_in_view.setChecked(str(QtCore.QSettings("CanoPie", "CanoPie").value(
-                "polygon_manager/mark_in_view", "true")).lower() == "true")
-        except Exception:
-            self.cb_in_view.setChecked(True)
+        self.cb_in_view.setChecked(mark_in_view_setting())
         self.cb_in_view.toggled.connect(self._in_view_toggled)
         # ... or only those rows listed (also under Configuration in the main window)
         self.cb_list_in_view = QtWidgets.QCheckBox("List only the polygons in view")
         self.cb_list_in_view.setToolTip(
             "List only the polygons drawn in the part of a viewer on screen; the list follows as "
             "you pan and zoom (zoom out to list every polygon of the images shown). Actions on the "
-            "selected rows act on the rows listed. Also under Configuration in the main window.")
+            "selected rows act on the rows listed. The same choice in every list of polygons; also "
+            "under Configuration in the main window.")
         self.cb_list_in_view.setChecked(list_in_view_only_setting())
         self.cb_list_in_view.toggled.connect(self._list_in_view_toggled)
         in_view_row = QtWidgets.QHBoxLayout()
@@ -1342,7 +1477,7 @@ class PolygonManager(QtWidgets.QDialog):
         self.delete_all_polygons_button.clicked.connect(self.on_delete_all_polygons)
         self.list_widget.itemClicked.connect(self.on_item_clicked_select_in_viewers)
         # Up / Down arrows behave like a click: move the viewers to the row's polygon
-        self._row_keys = follow_keyboard_rows(self.list_widget, self.on_item_clicked_select_in_viewers)
+        self._row_keys = follow_keyboard_rows(self.list_widget, self.on_item_clicked_select_in_viewers, drags=True)
 
     def _on_show_labels_changed(self):
         """
@@ -1689,7 +1824,7 @@ class PolygonManager(QtWidgets.QDialog):
         # of CanoPie goes by the same (PolygonFilter, polygon_filter).
         flt = PolygonFilter(style_map)
         self._polygon_filter = flt
-        self._forget_in_view()          # (what a filter hides is not in view)
+        look_again(parent)              # (what a filter hides is not in view)
         try:
             self.set_list_filter(flt.dropped_groups)
         except Exception:
@@ -1707,16 +1842,17 @@ class PolygonManager(QtWidgets.QDialog):
                 viewer.clear_polygon_style()
         self._last_filter_style_map = None
         self._polygon_filter = None
-        self._forget_in_view()
+        look_again(self.parent())
         self.set_list_filter(None)
         self.filter_status_label.setText("Filters cleared.")
 
-    def _select_group_in_viewers(self, group_name: str, additive: bool = False, center: bool = True):
+    def _select_group_in_viewers(self, group_name: str, center: bool = True, rows=None):
         """
-        Select only the polygons named `group_name` in all viewers.
-        If additive is False, clear any previous polygon selections first.
-        If center is True, perform "Zoom to Polygon" logic (Fit + Padding)
-        and then ZOOM OUT by 10% (scale 0.9) as requested.
+        Select the polygons named `group_name`, and only them, in all viewers
+        -- or, with `rows` (rows_picked: several rows of a list are selected),
+        what those rows say; a polygon they do not list stays as it is.
+        If center is True, go to `group_name` at the zoom the viewers have
+        (not to one that was just taken out of the selection).
         """
         if not group_name:
             return
@@ -1727,36 +1863,28 @@ class PolygonManager(QtWidgets.QDialog):
         for vw_widget, viewer in self._iter_viewers():
             bulk = viewer.bulk_selection() if hasattr(viewer, "bulk_selection")                 else contextlib.nullcontext()
             with bulk:
-                # Clear previous selections (only polygon items) unless additive
-                if not additive and hasattr(viewer, "get_all_polygons"):
+                for it in viewer.get_all_polygons() if hasattr(viewer, "get_all_polygons") else ():
                     try:
-                        for it in viewer.get_all_polygons():
-                            try:
-                                if it.isSelected():
-                                    it.setSelected(False)
-                            except Exception:
-                                pass
-                    except Exception:
+                        name, was = getattr(it, "name", None), it.isSelected()
+                        on = name == group_name if rows is None else rows.get(name, was)
+                        if on == was:
+                            continue
+                        # works zoomed out too (tiles hide the items)
+                        if hasattr(viewer, "select_polygon_item"):
+                            viewer.select_polygon_item(it, on)
+                        else:
+                            it.setSelected(on)
+                    except RuntimeError:            # (deleted meanwhile)
                         pass
+        if rows is not None and not rows.get(group_name):
+            return
 
-                # Select the requested group
-                if hasattr(viewer, "get_all_polygons"):
-                    for it in viewer.get_all_polygons():
-                        if getattr(it, "name", None) == group_name:
-                            try:
-                                # works zoomed out too (tiles hide the items)
-                                if hasattr(viewer, "select_polygon_item"):
-                                    viewer.select_polygon_item(it, True)
-                                else:
-                                    it.setSelected(True)
-                            except Exception:
-                                pass
-        
         # Second pass: pan to the group at whatever zoom the viewer already
         # has. Delegates to ImageViewer.smart_zoom_to_scene_rect, shared
         # with zoom_to_groups below -- see its docstring: this is pan-only
         # by design, it never changes the current zoom level.
         if center:
+            shown = []
             for vw_widget, viewer in self._iter_viewers():
                 r = self._get_polygon_scene_rect(vw_widget, viewer, group_name)
                 logging.debug(f"_select_group_in_viewers: group={group_name}, rect={r}")
@@ -1765,6 +1893,8 @@ class PolygonManager(QtWidgets.QDialog):
                 # "no rect at all" is skipped.
                 if r is not None:
                     viewer.smart_zoom_to_scene_rect(r)
+                    shown.append(viewer)
+            own_window.to_front(*shown)
 
     def _get_polygon_scene_rect(self, viewer_widget, viewer, group_name, _keys=None):
         """
@@ -1914,14 +2044,9 @@ class PolygonManager(QtWidgets.QDialog):
         return None
 
     def on_item_clicked_select_in_viewers(self, item: QtWidgets.QListWidgetItem):
-        """
-        Single click in the list -> select ONLY that polygon in viewers,
-        unless Ctrl/Shift are held (additive selection).
-        """
-        group_name = item.data(QtCore.Qt.UserRole)
-        mods = QtWidgets.QApplication.keyboardModifiers()
-        additive = bool(mods & (Qt.ControlModifier | Qt.ShiftModifier))
-        self._select_group_in_viewers(group_name, additive=additive)
+        """A row was clicked, or reached with Up / Down: the viewers go to its
+        polygon and select what the list has selected."""
+        self._select_group_in_viewers(item.data(QtCore.Qt.UserRole), rows=rows_picked(self.list_widget))
 
     def _infer_image_type_from_group(self, group_name: str, default: str = "RGB") -> str:
         """
@@ -3516,7 +3641,8 @@ class PolygonManager(QtWidgets.QDialog):
             except RuntimeError:
                 pass
         # the annotator and the Find canopy window list the polygons kept too
-        for name, method in (("annotator", "refresh"), ("_canopy_finder_dialog", "polygon_filter_changed")):
+        for name, method in (("annotator", "refresh"), ("_canopy_finder_dialog", "refresh_crowns"),
+                             ("_crown_annotate_dialog", "refresh_crowns")):
             dlg = getattr(parent, name, None)
             fn = getattr(dlg, method, None) if dlg is not None else None
             if fn is None:
@@ -3547,40 +3673,13 @@ class PolygonManager(QtWidgets.QDialog):
             timer.stop()
         super().hideEvent(ev)
 
-    def polygons_drawn(self, viewer=None):
-        """A viewer's polygons were drawn again (ProjectTab._viewer_polygons_drawn):
-        the polygons in view are looked at again."""
-        if getattr(self, "_in_view_timer", None) is not None:
-            self._in_view_key = None
-
-    def _forget_in_view(self):
-        """Look at the polygons in view afresh (a filter applied or cleared)."""
-        self._in_view_key = None
-        cache = getattr(self, "_in_view_cache", None)
-        if cache is not None:
-            cache.clear()
-
-    def _views_key(self):
-        key = []
-        for vw in getattr(self.parent(), "viewer_widgets", None) or []:
-            v = vw.get("viewer") if isinstance(vw, dict) else None
-            if v is None:
-                continue
-            try:
-                r = v.mapToScene(v.viewport().rect()).boundingRect()
-                fp = getattr(getattr(v, "image_data", None), "filepath", None)
-                key.append((id(v), fp, round(r.left()), round(r.top()), round(r.width()), round(r.height())))
-            except RuntimeError:
-                continue
-        return tuple(key)
-
     def _watch_views(self):
         """The timer (while the window is shown): when a viewer moved, zoomed,
         came to another image or drew its polygons again, mark the rows of the
         polygons now in view."""
         if not self._in_view_wanted():
             return
-        key = self._views_key()
+        key = views_key(self.parent())
         if key == self._in_view_key:
             return
         self._in_view_key = key
@@ -3610,8 +3709,7 @@ class PolygonManager(QtWidgets.QDialog):
     def _mark_in_view(self, groups, force=False):
         """Bold and tint the rows of `groups` (Mark the polygons in view) and,
         with List only the polygons in view, hide the other rows -- once the
-        viewers were looked at (before, or with no viewer, every row stays).
-        Marking alone does not scroll the list: the user browses it freely."""
+        viewers were looked at (before, or with no viewer, every row stays)."""
         if getattr(self, "cb_in_view", None) is None:   # (the Annotator: no such list)
             return
         groups = set(groups or ())
@@ -3622,33 +3720,7 @@ class PolygonManager(QtWidgets.QDialog):
                 and state == getattr(self, "_in_view_state", None):
             return
         lw = self.list_widget
-        tint = QtGui.QBrush(QtGui.QColor(255, 241, 196))
-        shown = 0
-        rows_changed = False
-        lw.setUpdatesEnabled(False)
-        blocker = QtCore.QSignalBlocker(lw)
-        try:
-            for i in range(lw.count()):
-                it = lw.item(i)
-                on = it.data(QtCore.Qt.UserRole) in groups
-                shown += on
-                bold = mark and on
-                f = it.font()
-                if force or f.bold() != bold:
-                    f.setBold(bold)
-                    it.setFont(f)
-                    it.setBackground(tint if bold else QtGui.QBrush())
-                hide = only and not on
-                if lw.isRowHidden(i) != hide:
-                    lw.setRowHidden(i, hide)
-                    rows_changed = True
-        finally:
-            del blocker
-            lw.setUpdatesEnabled(True)
-        if rows_changed:            # rows came and went: keep the current one in sight
-            cur = lw.currentItem()
-            if cur is not None and not cur.isHidden():
-                lw.scrollToItem(cur)
+        shown = mark_rows_in_view(lw, groups, mark, only, force)
         self._in_view = groups
         self._in_view_state = state
         self.cb_in_view.setText(f"Mark the polygons in view ({shown:,})" if mark and groups
@@ -3660,7 +3732,7 @@ class PolygonManager(QtWidgets.QDialog):
 
     def _in_view_toggled(self, on):
         try:
-            QtCore.QSettings("CanoPie", "CanoPie").setValue("polygon_manager/mark_in_view", "true" if on else "false")
+            QtCore.QSettings("CanoPie", "CanoPie").setValue(MARK_IN_VIEW_KEY, "true" if on else "false")
         except Exception:
             pass
         self._restart_in_view()
@@ -3668,6 +3740,8 @@ class PolygonManager(QtWidgets.QDialog):
     def _list_in_view_toggled(self, on):
         set_list_in_view_only_setting(on)
         self._restart_in_view()
+        from .polygon_list import list_only_in_view
+        list_only_in_view(on)                       # the lists of the other windows
 
     def _restart_in_view(self):
         """A box ticked or unticked: watch the viewers (shown, either box on)
@@ -3815,27 +3889,37 @@ class PolygonManager(QtWidgets.QDialog):
                 selected_items = [it for it in selected_items if not it.isHidden()]
             return [item.data(QtCore.Qt.UserRole) for item in selected_items]
 
-    def highlight_group(self, group, additive=False):
-        """A polygon was clicked in a viewer: select its row here and scroll
-        to it. Signals are blocked, so this does not zoom the viewers the way a
-        click in this list does. Ctrl (additive) keeps the other rows."""
-        if self._listing_in_view_only():
-            lw = self.list_widget
-            for i in range(lw.count()):
-                if lw.isRowHidden(i) and lw.item(i).data(QtCore.Qt.UserRole) == group:
-                    lw.setRowHidden(i, False)   # (clicked, so in view: the timer had not looked yet)
-                    break
-        return highlight_list_row(self.list_widget, group,
-                                  lambda it: it.data(QtCore.Qt.UserRole), additive)
+    def highlight_group(self, group, additive=False, on=True, chosen=None):
+        """A polygon was clicked in a viewer, or several taken in a box: their
+        rows are selected here, which does not move the viewers the way a click
+        in this list does. See highlight_rows."""
+        return highlight_rows(self.list_widget, group, additive, on, chosen)
 
     def show_context_menu(self, position):
         item = self.list_widget.itemAt(position)
         if not item:
             return
+        self.open_group_menu(item.data(QtCore.Qt.UserRole), self.get_selected_polygon_groups(),
+                             self.list_widget.viewport().mapToGlobal(position), self)
 
-        clicked_group = item.data(QtCore.Qt.UserRole)
-        selected_groups = self.get_selected_polygon_groups()
-        target_groups = selected_groups if clicked_group in selected_groups else [clicked_group]
+    def _follow_current_root(self):
+        """The root on screen, which "Edit" and "Delete" keep to. This window
+        follows it only while it is shown (ProjectTab.update_polygon_manager),
+        and its menu opens from the lists of other windows too."""
+        parent = self.parent()
+        names = getattr(parent, "root_names", None) or []
+        i = getattr(parent, "current_root_index", None)
+        if isinstance(i, int) and 0 <= i < len(names):
+            self.current_root = names[i]
+            self.current_root_filepaths = set((getattr(parent, "image_data_groups", None) or {}).get(names[i], []))
+
+    def open_group_menu(self, clicked_group, selected_groups, global_pos, parent=None, files=None):
+        """The right-click menu of a row in a list of polygons, here and in the
+        other windows that list them (polygon_list.PolygonList): for the rows
+        selected, or for the one clicked when it is not among them. `files`:
+        the row is the polygon on these images, not on all of the root shown."""
+        self._follow_current_root()
+        target_groups = list(selected_groups) if clicked_group in selected_groups else [clicked_group]
 
         many = f" ({len(target_groups)} selected)" if len(target_groups) > 1 else ""
         single = len(target_groups) == 1
@@ -3843,14 +3927,17 @@ class PolygonManager(QtWidgets.QDialog):
         # The SAME entries, in the same order, as a polygon's right-click menu
         # in a viewer (image_viewer._polygon_context_menu), plus this list's
         # own (Move, exports).
-        menu = QtWidgets.QMenu(self)
+        menu = QtWidgets.QMenu(parent or self)
+        menu.setToolTipsVisible(True)
         zoom_action = menu.addAction("Zoom to Polygon Points")
         menu.addSeparator()
         edit_action = menu.addAction("Edit")
         vertices_action = menu.addAction("Edit vertices")
+        size_action = menu.addAction("Edit size" + many)
         props_action = menu.addAction("Edit properties")
         find_action = menu.addAction("Find canopy in other images…")
-        for a_ in (vertices_action, props_action):
+        edit_action.setToolTip("Draw it again on the image shown (Ctrl+Z gives the old outline back)")
+        for a_ in (edit_action, vertices_action, props_action):
             a_.setEnabled(single)
             if not single:
                 a_.setToolTip("Select one polygon")
@@ -3874,14 +3961,22 @@ class PolygonManager(QtWidgets.QDialog):
         thumbs_action     = menu.addAction("Generate Thumbnails (ML)")
         masks_action      = menu.addAction("Generate Segmentation Masks (ML)")
         menu.addSeparator()
-        delete_action = menu.addAction("Delete")
-        delete_all_action = menu.addAction("Delete All Polygons")
+        delete_action = menu.addAction("Delete" + many)
+        delete_action.setToolTip("On the image shown")
+        delete_all_action = menu.addAction("Delete All Polygons" + many)
+        delete_all_action.setToolTip("On every image")
 
-        action = menu.exec_(self.list_widget.viewport().mapToGlobal(position))
+        action = menu.exec_(global_pos)
+        if action is None:
+            return
         if action == edit_action:
             self.edit_selected_polygons(target_groups)
         elif action == vertices_action:
             self._with_group_item(clicked_group, lambda v, it: v.start_vertex_editing(it))
+        elif action == size_action:
+            wanted = set(target_groups)
+            self._with_group_item(clicked_group, lambda v, it: v.start_size_editing(
+                it, [x for x in v.get_all_polygons() if hasattr(x, "polygon") and getattr(x, "name", None) in wanted]))
         elif action == props_action:
             self._with_group_item(clicked_group, lambda v, it: v.edit_polygon_properties(it))
         elif action == find_action:
@@ -3890,7 +3985,7 @@ class PolygonManager(QtWidgets.QDialog):
             else:
                 self.find_canopy_for_group(clicked_group)
         elif action == delete_action:
-            self.delete_selected_polygons(target_groups)
+            self.delete_selected_polygons(target_groups, files)
         elif action == copy_action:
             self.copy_selected_polygons(target_groups)
         elif action == move_action:
@@ -3938,7 +4033,8 @@ class PolygonManager(QtWidgets.QDialog):
         need the polygon drawn)."""
         found = self._group_items(group)
         if found:
-            viewer, it = found[0]
+            viewer, it = next((f for f in found if f[0].isEnabled()), found[0])     # (the image in front, if it is on it)
+            own_window.to_front(viewer)
             fn(viewer, it)
             return True
         parent = self.parent()
@@ -4235,6 +4331,7 @@ class PolygonManager(QtWidgets.QDialog):
         if not groups:
             return
         parent = self.parent()
+        shown = []
         for vw_widget, viewer in self._iter_viewers():
             combined = None
             _idata = vw_widget.get("image_data") if isinstance(vw_widget, dict) else None
@@ -4268,6 +4365,7 @@ class PolygonManager(QtWidgets.QDialog):
                         combined = QtCore.QRectF(x0, y0, x1 - x0, y1 - y0)
 
             if combined is not None:
+                shown.append(viewer)
                 logging.info(f"zoom_to_groups: combined rect center=({combined.center().x():.1f}, {combined.center().y():.1f})")
                 # A near-zero-area combined rect (a single point, or several
                 # points with no real polygon among them) has no natural
@@ -4286,6 +4384,7 @@ class PolygonManager(QtWidgets.QDialog):
                     except Exception:
                         logging.debug("zoom_to_groups: polygon_basis_hw failed", exc_info=True)
                     viewer.smart_fit_to_scene_rect(combined, native_hw)
+        own_window.to_front(*shown)
 
 
     def _export_shapefile(self, groups):
@@ -4748,7 +4847,7 @@ class PolygonManager(QtWidgets.QDialog):
         #
         # Pre-build name-to-item index per viewer for O(1) duplicate removal,
         # avoiding an O(N * M) scene item scan per imported feature.
-        touched = {}   # id(viewer) -> (viewer, scene, old_idx_method, existing_by_name)
+        touched = {}   # id(viewer) -> (viewer, scene, existing_by_name, old_vp_mode)
         added = 0
         skipped = 0
         for group_name, file_dict in imported_data.items():
@@ -4789,7 +4888,6 @@ class PolygonManager(QtWidgets.QDialog):
 
                     if id(viewer) not in touched:
                         scene = getattr(viewer, "_scene", None)
-                        old_idx = scene.itemIndexMethod() if scene else None
                         viewer.blockSignals(True)
                         if scene:
                             scene.blockSignals(True)
@@ -4816,9 +4914,9 @@ class PolygonManager(QtWidgets.QDialog):
                                 nm = getattr(item, "name", None)
                                 if nm:
                                     existing_by_name.setdefault(nm, []).append(item)
-                        touched[id(viewer)] = (viewer, scene, old_idx, existing_by_name, old_vp_mode)
+                        touched[id(viewer)] = (viewer, scene, existing_by_name, old_vp_mode)
                     else:
-                        existing_by_name = touched[id(viewer)][3]
+                        existing_by_name = touched[id(viewer)][2]
 
                     try:
                         # O(1) removal of every existing item with this name.
@@ -4856,7 +4954,7 @@ class PolygonManager(QtWidgets.QDialog):
                             "[ImportShapefile] Failed to draw '%s' onto open viewer for %s: %s",
                             group_name, os.path.basename(filepath), e)
 
-        for viewer, scene, old_idx, _, old_vp_mode in touched.values():
+        for viewer, scene, _, old_vp_mode in touched.values():
             # Same-group items replaced above were taken out of the scene but
             # not out of viewer.polygons, which feeds the zoomed-out tiles.
             try:
@@ -4866,13 +4964,10 @@ class PolygonManager(QtWidgets.QDialog):
                 logging.debug("[ImportShapefile] pruning replaced records failed: %s", e)
             try:
                 if scene is not None:
-                    # Restore the pre-batch index method. NoIndex is only for
-                    # the add loop itself -- as a steady state it makes every
-                    # repaint and hit-test a linear scan. See the matching
-                    # comment in ProjectTab.load_polygons.
-                    if old_idx is not None:
-                        scene.setItemIndexMethod(old_idx)
+                    # NoIndex is only for the add loop itself -- as a steady
+                    # state it makes every repaint and hit-test a linear scan.
                     scene.blockSignals(False)
+                    index_scene(scene)
                 viewer.blockSignals(False)
                 if old_vp_mode is not None:
                     viewer.setViewportUpdateMode(old_vp_mode)
@@ -5210,22 +5305,41 @@ class PolygonManager(QtWidgets.QDialog):
 
         logging.info(f"[PolygonManager] Deleted group '{group_name}' via UndoStack.")
 
-    def delete_selected_polygons(self, groups=None):
-        if groups is None:
-            groups = self.get_selected_polygon_groups()
-        if not groups:
-            return  # Do nothing if no selection
-
+    def delete_selected_polygons(self, groups=None, files=None):
+        """"Delete": these polygons, on the images of the root shown (or on
+        `files`). Those that are on none of these images are deleted from the
+        images they are on, after a question: random shapes made on other
+        roots could not be deleted otherwise, but a crown was also deleted on
+        every date, without a word, when the root shown did not have it."""
+        groups = list(dict.fromkeys(self.get_selected_polygon_groups() if groups is None else groups))
         parent = self.parent()
-        if not parent: return
+        if not groups or not parent:
+            return
+        jobs, elsewhere = [], []
+        here = {norm_fp(fp) for fp in (files or getattr(self, "current_root_filepaths", None) or ())}
+        for group_name in groups:
+            fps = list(parent.all_polygons.get(group_name) or ())
+            shown = [fp for fp in fps if norm_fp(fp) in here]
+            (jobs if shown else elsewhere).extend((group_name, fp) for fp in shown or fps)
+        if elsewhere:
+            n, images = len({g for g, _fp in elsewhere}), len({norm_fp(fp) for _g, fp in elsewhere})
+            what = f"'{elsewhere[0][0]}' is" if n == 1 else f"{n:,} of these polygons are"
+            answer = QtWidgets.QMessageBox.question(
+                QtWidgets.QApplication.activeWindow() or self, "Delete",
+                f"{what} not on the image shown.\n\nDelete {'it' if n == 1 else 'them'} from the {images:,} other "
+                f"image{'s' if images > 1 else ''} {'it is' if n == 1 else 'they are'} on?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if answer == QtWidgets.QMessageBox.Yes:
+                jobs += elsewhere
+        self._delete_records(jobs, "Delete Selected Polygons")
 
+    def _delete_records(self, jobs, text):
+        """Delete these (group, filepath) records, in one undo step."""
         from canopie.project_tab import DeletePolygonCommand
-
-        # Determine the polygons to delete
-        groups_to_delete = set(groups)
-        current_root_fps = getattr(self, "current_root_filepaths", None) or set()
-
-        parent.undo_stack.beginMacro("Delete Selected Polygons")
+        parent = self.parent()
+        if not jobs:
+            return
+        parent.undo_stack.beginMacro(text)
         try:
             # See ProjectTab._bulk_polygon_delete. Without this, deleting a
             # multi-thousand-polygon selection runs a full scene scan AND a
@@ -5233,94 +5347,25 @@ class PolygonManager(QtWidgets.QDialog):
             # command's redo() fires during push() -- that is what made a
             # large "Delete Selected" take forever instead of being instant.
             bulk_cm = getattr(parent, "_bulk_polygon_delete", None)
-            ctx = bulk_cm() if bulk_cm is not None else nullcontext()
-            with ctx:
-                for group_name in groups_to_delete:
-                    if group_name not in parent.all_polygons:
-                        continue
-                    # All filepaths this group has polygons on.
-                    filepaths = list(parent.all_polygons[group_name].keys())
-
-                    # For a group shared across roots, "Delete" removes only the
-                    # current-root instances (use "Delete All Polygons" for the rest).
-                    # BUT if the group has NO polygons in the current root — e.g. random
-                    # shapes generated on other roots via a batch scope — restricting to
-                    # the current root would silently delete nothing and leave them
-                    # undeletable, so fall back to deleting the whole group.
-                    in_root = [fp for fp in filepaths if fp in current_root_fps]
-                    fps_to_delete = in_root if in_root else filepaths
-
-                    for filepath in fps_to_delete:
-                        cmd = DeletePolygonCommand(parent, group_name, filepath)
-                        parent.undo_stack.push(cmd)
+            with bulk_cm() if bulk_cm is not None else nullcontext():
+                for group_name, filepath in jobs:
+                    parent.undo_stack.push(DeletePolygonCommand(parent, group_name, filepath))
         finally:
             parent.undo_stack.endMacro()
 
-        # UI update is handled by commands (flushed once by _bulk_polygon_delete)
-
-
     def edit_selected_polygons(self, groups=None):
-        if groups is None:
-            groups = self.get_selected_polygon_groups()
-        if not groups:
-            return  # Do nothing if no selection
-
-        # Determine the polygons to edit
-        groups_to_edit = set(groups)
-
-        # Determine the polygons directory
-        polygons_dir = os.path.join(
-            self.parent().project_folder, 'polygons') if self.parent().project_folder else os.path.join(os.getcwd(), 'polygons')
-
-        for group_name in groups_to_edit:
-            if group_name not in self.parent().all_polygons:
-                continue
-            # Iterate over all filepaths associated with the group
-            for filepath in list(self.parent().all_polygons[group_name].keys()):
-                if filepath not in self.current_root_filepaths:
-                    continue  # Skip if not in current root
-
-                viewer = self.parent().get_viewer_by_filepath(filepath)
-                if viewer:
-                    if hasattr(viewer, "get_all_polygons"):
-                        for item in list(viewer.get_all_polygons()):
-                            if getattr(item, "name", None) == group_name:
-                                try:
-                                    viewer._scene.removeItem(item)
-                                except Exception:
-                                    pass
-                                break  # Assuming one polygon per group per image
-                    if hasattr(viewer, "prune_detached_polygon_records"):
-                        viewer.prune_detached_polygon_records()
-
-                # Determine the JSON file path
-                base_filename = os.path.splitext(os.path.basename(filepath))[0]
-                polygon_filename = f"{group_name}_{base_filename}_polygons.json"
-                polygon_filepath = os.path.join(polygons_dir, polygon_filename)
-
-                # Delete the JSON file if it exists
-                if os.path.exists(polygon_filepath):
-                    try:
-                        os.remove(polygon_filepath)
-                        print(f"Deleted polygon file: {polygon_filepath}")
-                    except Exception as e:
-                        print(f"Failed to delete polygon file {polygon_filepath}: {e}")
-
-                # Remove the polygon from the in-memory data structure
-                self.parent().all_polygons[group_name].pop(filepath, None)
-
-        # If the group has no more polygons, remove it from the dictionary
-        for group_name in list(self.parent().all_polygons.keys()):
-            if not self.parent().all_polygons[group_name]:
-                self.parent().all_polygons.pop(group_name, None)
-
-        self.parent().update_polygon_manager()
-
-        # Emit signal to start editing (automatic drawing)
-        for group_name in groups_to_edit:
-            self.edit_group_signal.emit(group_name)
-
-        print("Edit mode activated. Please redraw the selected polygons.")
+        """"Edit": the polygon is taken off the images shown and drawn again
+        there. Ctrl+Z gives the old outline back. One polygon only: a viewer
+        draws one at a time, so of several all were deleted and the last could
+        be drawn."""
+        groups = list(dict.fromkeys(self.get_selected_polygon_groups() if groups is None else groups))
+        parent = self.parent()
+        if len(groups) != 1 or not parent:
+            return
+        here = {norm_fp(fp) for fp in self.current_root_filepaths}
+        self._delete_records([(groups[0], fp) for fp in list(parent.all_polygons.get(groups[0]) or ()) if norm_fp(fp) in here],
+                             f"Edit '{groups[0]}'")
+        self.edit_group_signal.emit(groups[0])
 
     def save_polygons_to_json(self, root_name=None):
         """
@@ -5876,24 +5921,14 @@ class PolygonManager(QtWidgets.QDialog):
         self.clear_all_polygons_signal.emit()  # Emit the signal
 
     def on_item_double_clicked(self, item):
-        group_name = item.data(QtCore.Qt.UserRole)
-        print(f"[PolygonManager] Double-clicked group: {group_name}")
-        if group_name:
-            parent = self.parent()
-            # Debug: show what filepaths exist for this group
-            if hasattr(parent, 'all_polygons') and group_name in parent.all_polygons:
-                fps = list(parent.all_polygons[group_name].keys())
-                print(f"[PolygonManager] Group '{group_name}' has {len(fps)} filepath(s):")
-                for fp in fps:
-                    root_data = parent.all_polygons[group_name][fp].get('root', '?')
-                    root_via_fp = parent.get_root_by_filepath(fp) if hasattr(parent, 'get_root_by_filepath') else '(no method)'
-                    print(f"  -> {fp}  root_field={root_data}  root_via_filepath={root_via_fp}")
-            
-            # Switch to the root group associated with the group_name
-            parent.switch_to_group(group_name)
-            # Use proper zoom_to_groups for zoom and fit
-            self.zoom_to_groups([group_name])
-            # Select the polygons (without re-centering since zoom already did it)
-            self._select_group_in_viewers(group_name, additive=False, center=False)
-        else:
-            pass  # Handle cases where group_name is invalid if necessary
+        self.go_to_group(item.data(QtCore.Qt.UserRole))
+
+    def go_to_group(self, group_name):
+        """A double-click on a row, here and in the other lists of polygons:
+        the root its polygon is on, zoomed onto it, with it selected."""
+        if not group_name:
+            return
+        self.parent().switch_to_group(group_name)
+        self.zoom_to_groups([group_name])
+        # Select the polygons (without re-centering since zoom already did it)
+        self._select_group_in_viewers(group_name, center=False)

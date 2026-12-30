@@ -24,6 +24,7 @@ into one file per (CRS, geometry type) -- the same reason Point and Polygon
 were already split.
 """
 import os
+import threading
 
 import numpy as np
 import pytest
@@ -245,6 +246,30 @@ def test_prj_is_pure_ascii(tmp_path):
     raw.decode("ascii")            # must not raise
     assert b"\xb0" not in raw, "a cp1252 degree sign leaked into the .prj"
     assert raw.decode("ascii").startswith(("PROJCS", "PROJCRS", "GEOGCS", "GEOGCRS"))
+
+
+@pytest.mark.parametrize("name, what", [("wkt_for_epsg", (32617,)), ("_crs_by_name", ("WGS 84 / UTM zone 17N", True))])
+def test_an_image_loader_does_not_ask_pyproj_itself(qapp, monkeypatch, name, what):
+    """pyproj 3.7 ended the program when a thread of Qt's pool, in which the images are loaded, asked it in a second job."""
+    import pyproj
+    from PyQt5 import QtCore
+    from .. import shapefile_io
+    asked, got = [], []
+    for way in ("from_epsg", "from_user_input"):
+        real = getattr(pyproj.CRS, way)
+        monkeypatch.setattr(pyproj.CRS, way, lambda *a, real=real: (asked.append(threading.current_thread()), real(*a))[1])
+    ask = getattr(shapefile_io, name)
+    ask.cache_clear()
+
+    class Job(QtCore.QRunnable):
+        def run(self):
+            got.append((threading.current_thread(), ask(*what)))
+    pool = QtCore.QThreadPool()
+    pool.start(Job())
+    pool.waitForDone()
+    [(loader, answer)] = got
+    assert asked and loader not in asked and not any(isinstance(t, threading._DummyThread) for t in asked)
+    assert "PROJCS" in str(answer) and answer == ask(*what)
 
 
 def test_prj_is_wkt1_not_wkt2(tmp_path):

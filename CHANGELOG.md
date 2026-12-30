@@ -5,6 +5,63 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 ## Unreleased
 
 ### Added
+- **Layers over an image**: other images can be laid over the image of a viewer, each in its place. Use the layers
+  button on the zoom bar (beside ⌖), right-click > *Layers…*, **View > Image Layers…**, or drop the files on the
+  viewer. GeoTIFFs, plain TIFF stacks, JPEG, PNG and BMP can be mixed, with other pixel sizes and other numbers of
+  bands, also from a server (`.cogref`). The project keeps them.
+  - **A list on the viewer** has a line for each layer. Press a name to see that layer alone, or the last line to see
+    the image alone; the boxes, or Ctrl, show several at once. The percentage sets the opacity, and a right-click moves
+    a layer up or down, stretches it, aligns it or takes it away. In the *Layers* window the lines can be dragged into
+    another order.
+  - **Only the layers on screen are read and drawn.** Of several files added the first is shown and the others wait in
+    the list, so *Refresh Viewer*, zooming and moving cost what one layer costs.
+  - **Each layer has a stretch and bands of its own.** The stretch bar, the band buttons and the Stretch window act on
+    the layer whose name was pressed. Press the last line, the image, to put them back on it.
+  - **Values from the layers.** The CSV export and *Polygon Stats* measure each polygon on every layer too, on the
+    layer's own pixels, and write them as rows of their own. Three new columns say where a row comes from: *Layer*,
+    *Layer Folder* and *Layer Placement* (how the layer was put in its place). They are empty in the rows of the image.
+    The shapefile has the same statistics as fields `L1_…`, `L2_…`; the CSV of the ML Manager has the layers' bands as
+    columns `L1_…`, `L2_…`; and **Inspect** shows the values of the layers on screen. A tick in the export window
+    leaves the layers out.
+  - **Projections.** The image at the bottom is the reference. A place in it is converted to the coordinate system of
+    the layer and read there: no file is changed or resampled. The *Layers* window shows the projection of each file
+    (of a layer, once it was on screen). A layer whose projection cannot be related to that of the image is not drawn,
+    and its line says why.
+  - **Images without a place in the world** (a JPEG, a PNG, a plain stack) are laid over the whole image when they have
+    its shape, else in the middle until they are aligned. A raw drone frame is laid with its GPS and camera angles on
+    the DSM of *Find canopy* or the Annotator, or one beside the orthomosaic; without a DSM its place is approximate.
+  - **Align to this image…** (right-click a layer) finds the same spots in the two pictures and lays the layer by them.
+    **Place by hand…** is for when they are too different: drag something in the layer onto the same thing in the
+    image; a second point turns and scales the layer. Without either, a layer lies as well as the georeferences
+    agree: with two orthomosaics 4 m apart it is 4 m off.
+  - **Align the layers of this viewer…** (⌖) does it for all the layers in one window, on screen or not. It is the
+    window of *Align viewers*, and its *Images* list has the layers too. The layers whose spots agree are ticked, and
+    **Apply** lays the ticked ones.
+  - A layer is drawn from its file, without the edits of the Image Editor. When it is an image of the project too, it
+    is measured with them, as in its own rows.
+- **A project in its own window**: **F11**, or ❐ beside the name of an image, moves the project into a window of its own,
+  maximized, with a tab for each image of the root. The root changes as in the grid (*Previous* / *Next*, the slider,
+  **A** / **D**), the image with a click on its tab or **W** / **S**. With **Fix** on, all tabs show the same place at the
+  same zoom. F11 again, or closing the window, brings the project back. Nothing is read again on the way, and only the
+  tab in front reads sharp detail. Another project can stay open in the main window beside it.
+- **Remove an image from CanoPie**: ✕ beside its name, or right-click > *Remove this image from CanoPie…*. You are always
+  asked first, and, when polygons are drawn on the image, whether to keep them. The file stays on the disk, and **Ctrl+Z**
+  brings the image back. The other viewers keep their zoom and their layers, and the image stays out when the project is opened again.
+- **Edit size** (right-click a polygon, under *Edit vertices*): a box with a handle at each corner makes the
+  polygon larger or smaller and keeps its shape; the size is shown in % of what it was. **+** and **-** work too,
+  **Enter** keeps the new size and **Esc** takes it back. Several selected polygons are resized together, each
+  about its own middle. It works on any image, GeoTIFF and COG included, and each drag is one step for **Ctrl+Z**.
+- **Delete all selected** (right-click, under *Delete all polygons in this group*, when several polygons are
+  selected in a viewer; also with a right-click beside them): deletes them on that image, in one undo step. Their
+  outlines on the other images stay.
+- **The lists of polygons work alike.** The ML Manager, *Find canopy* and *Annotate crowns with Claude* have the
+  Polygon Manager's list: click a polygon to select it and see it in the viewers, Ctrl or Shift + click and Ctrl+A
+  for several, up and down arrows, double-click to zoom, and the same right-click menu. Each has a search and
+  *Only in view*, and leaves out what a filter of the Polygon Manager left out. The Annotator's list has the
+  right-click menu and the arrow keys as well.
+- **A list and the images show the same selection.** What you select in a list is selected in the viewers: a range,
+  the rows the mouse is drawn over, and a row taken out with Ctrl. What you select in a viewer, with a click, Ctrl +
+  click or a Ctrl + drag box, is selected in every open list. (Ctrl+A in a list selects its rows only.)
 - **Find canopy: Use outline crowns to correct canopy registration** (a tick above *Find*, off each
   time the window opens). When the search ends, Claude sees your outline on the source image and a
   close-up of the same place on each date, draws the crown as it is on that date and says whether the
@@ -16,9 +73,9 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   Sonnet and 0.78 with Haiku, both at low effort (one run each).
 - **Claude connection** (Modules menu, and a button in each window that asks Claude): choose an API key
   or your Claude login in one place, sign in without typing commands, and *Test* whether it works.
-- **The API key is saved as soon as it is given** (*Remember on this computer* ticked), in *Outline
-  crowns with Claude* and *Annotate crowns with Claude*. It was saved only when a run started: pasted,
-  ticked and closed, it was lost. The window now says whether the key is saved.
+- **The API key is saved as soon as it is given**, in *Claude connection* and in *Outline crowns with Claude*
+  (*Remember on this computer* ticked). It was saved only when a run started: pasted, ticked and closed, it was
+  lost. The window now says whether the key is saved.
 - **Outline crowns with Claude** (Modules menu): Claude finds the trees in an area and Smart Canopy
   draws their edges. The area is what is on screen, the inside of a polygon or the whole image. The
   window gives the number of pictures, the time and the price, shows what will be sent, and asks
@@ -75,7 +132,7 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   check, for every crown of the list whenever it was matched, is under **Missing crowns…** in the
   Find canopy window and **Missing…** in the Canopy browser. The window filters to the crowns
   missing somewhere, saved everywhere or all, finds a crown by name, copies the table, and
-  **Tick these crowns** ticks the listed crowns in the *Polygons* list so the next **Find** searches
+  **Select these crowns** selects the listed crowns in the *Polygons* list so the next **Find** searches
   them alone; a double-click shows the crown (on that image when it is saved there). A crown
   counts as in a georeferenced image when a quarter of it lies on the image's data, as the search
   has it -- not merely inside the raster's frame: on a project of 2,004 crowns and four
@@ -100,7 +157,124 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   Polygon Manager: the row is selected, scrolled to and becomes the highlighted crown (the one the
   image list is for); the viewers are not moved. While a search runs the row is only shown.
 
+### Changed
+- **Dropping images asks what to do with them.** In an empty tab: open only those files, or all the images of their
+  folder (it used to open the whole folder without asking). With images open: add them to the root on screen, put them
+  inside a viewer as layers (the one they were dropped on, or one you choose), or open them in place of the others. A
+  drop on a viewer did nothing before. An image added to a root keeps the polygons and layers of the others, and one
+  that is in the project already is not added twice.
+- **What is laid over a viewer is listed one per line**, with its whole name, a tick and its opacity, in a list that
+  scrolls and folds. The ticks of the raw frames laid by *Find canopy* and the Annotator were on top of each other,
+  without their names, as soon as there were more than a few.
+- **Annotate crowns with Claude was made again**, simpler, and it asks the way that worked in *Find canopy*. Claude
+  follows a crown through its dates, five at a time and in order, from the outline you drew first, and sees its
+  earlier answers and the last picture. *Sonnet* at low effort is the default.
+  - Two things are filled in: **leaf cover (%)** and the **status** (alive, leafless, dead or gone). The other
+    fields (flowers, fruit, lianas, leaf age, your own...) are under *More fields*, off in a new project; a
+    project that uses them keeps them.
+  - When a tree died is no longer asked: it is read from its whole series and kept as *dead since*. Dates that do
+    not agree with the others are marked to check.
+  - The crowns are the rows selected in the list. The window gives the number of crown-dates and **the price**
+    before anything is sent, and *Stop* keeps what was answered.
+  - Only what is missing is asked for. Values already there, typed or imported, are changed only with *Ask again*
+    ticked, and a tree you marked *Dead* counts as dead. What Claude said of a crown in *Find canopy* is taken over
+    for free.
+  - Gone from the window: the key (now in *Modules > Claude connection*), the matching of colours, the reminders and
+    the rules about wet months and later images.
+- **+ and - keep the shape of a polygon.** They added or took off a margin of the same width all round, which made
+  a crown rounder at each press, closed its bays and lost its narrow parts. They now make it 5 % larger, or as much
+  smaller, and - takes a + back exactly. With many selected it is much faster: 700 crowns took a minute, now 3 seconds
+  the first time and 1 after that.
+- **Delete and Backspace delete every selected polygon** of the image, in one undo step. With several selected, only
+  the first was deleted.
+- **Find canopy: the crowns to search are the rows selected** in the *Polygons* list; there are no ticks any more. A
+  click shows the crown at the zoom you have, and a double-click zooms onto it.
+- *Configuration > Polygon Lists: Only the Polygons in View* (it was *Polygon Manager: List Only...*) now holds for
+  all the lists.
+
 ### Fixed
+- **With *Fix* on, the view stays where you put it, from root to root.** It moved at each new root: by half a scroll bar
+  (13 pixels on a screen at 150 %) when its viewers got or lost one, by up to a pixel when the pictures have another size,
+  and further after a root with fewer images. It stays now with aligned viewers and in the project's own window too, and
+  no pixel is lost on the way into that window and back, or with *Fix* off when an image is read again after an edit. A
+  viewer also keeps what is in its middle when the window is made larger or smaller.
+- **Save Project, and closing a project with Yes, write only the polygons that were changed.** Every polygon of the project
+  was read and written again. With 32,769 of them that took more than 8 minutes, in which the window did not answer; now
+  about 1 s, and 2 to 3 s when all of them have been read (by a CSV export, for example). Saved into another folder, the
+  files of the polygons are copied as they are: about half a minute.
+- **Align viewers works when one of the images cannot be read** (the link of a remote image is dead, for example). The
+  window ended in an error after the search, and nothing could be applied. Now the others are aligned, and the line of that
+  image says that it cannot be read.
+- **Refresh Viewer (E), Ctrl+Q and going to another root are quick in a project with many polygons.** Each wrote more
+  than was needed before the image came: the files of all the crowns you had zoomed on, and a list of every polygon of
+  the project (35 MB for 32,770 polygons), the refresh even when nothing had been changed. Now only the polygons you
+  changed are written, and the list a little later, in the background. In that project a refresh shows the image after
+  0.2 s (it was 1 to 7 s), and Ctrl+Q, the automatic save and the way to the next root no longer stop the window for 5 s
+  or more after an edit.
+- **Zooming and moving over an image with polygons is fluid.** Each polygon was drawn by itself, and every step of the
+  wheel asked all of them where they are. On a hyperspectral image with 1,307 crowns a step showed after 30 to 220 ms, and
+  the window stood still again and again while zooming in; now after about 15 ms, with hardly a stop. The outlines are drawn as
+  before, but a selected polygon lies over the others, so that a selection is seen also when zoomed far out. With *Show
+  Labels* on, the names lie over all outlines, and a step takes a quarter of the time (100 ms with 1,307 names before).
+- **Crowns dragged together, and polygons copied to the next tab, keep their whole outline.** Zoomed out, a polygon is
+  drawn with fewer points. Only the one under the mouse was saved with its real outline; those selected with it, and every
+  polygon copied to the next tab, were saved as they were drawn, and Ctrl+Z did not bring the points back. Letting go of
+  300 crowns takes half a second now; it held the window for 4.
+- **A polygon used as a mask gets its colour at once**, not at the next refresh.
+- **CanoPie is no longer gone without a message when another root is asked for while a project still opens.** An image
+  loader stopped halfway said twice that it was done.
+- **CanoPie no longer ends without a message while GeoTIFFs load, under Python 3.10 or 3.11.** The newest pyproj for
+  these (3.7) used memory it had freed when an image loader asked it a second time, for example about images in two
+  coordinate systems. The Windows app has a pyproj without this fault.
+- **The outlines of the polygons appear sooner.** The windows of a root were filled side by side, so all of them stood
+  empty until the end; now one after the other, the one under the mouse first, and each outline takes about half the
+  work. With 15,300 outlines in eight windows, the last is complete after 4 to 9 s (it was 7 to 24 s) and CanoPie
+  answers meanwhile.
+- **A remote image that is gone from its server is told once.** At every refresh, and each time you came back to its
+  root, all the images waited for the server's answer and a message asked for another OK. The others no longer wait, the
+  status bar says it from the second time on, and the image comes back when the file is there again. Everything else that
+  wants such an image (a save, *Align viewers*...) asks its server once a minute at most; a refresh, and *Reload* in the
+  *Layers* window, ask at once. The message, and the line of a layer from such a link, give the reason (*HTTP 404 Not Found*) without the web page around it.
+- **A rotated GeoTIFF has its place in the world.** Such a file gives its position as a matrix (frames exported as
+  `..._aligned.cog.tif`, for example), which was not read: its polygons went into the shapefile without coordinates on
+  the ground, and nothing could be related to it. A GeoTIFF whose coordinates are those of the middle of the pixel was
+  half a pixel off. Both now lie where GDAL and QGIS have them.
+- **A projection without an EPSG code is used** when the GeoTIFF gives its name or its definition, also for the `.prj`
+  of the shapefile. A file in metres whose projection was not known got a `.prj` that said degrees (WGS 84).
+- **Random shapes have the right size on very fine images.** Pixels smaller than a centimetre were taken for degrees.
+- **Large photos no longer stop the window.** The size of a JPEG was found by reading all of it, about 4 s each time
+  for 128 megapixels; it is now read from the start of the file.
+- **An image added to a root from another folder is there when the project is opened again.**
+- **Opening one image after a folder shows it.** With one root open, a file dropped or opened next left the tab empty:
+  the root was looked up among the names of the one before.
+- **A dropped folder without images leaves the tab as it was**; it emptied it.
+- **A project keeps its viewer alignments (⌖).** Those made before the first save, or before the project was saved in
+  another folder, did not get into it. And in a tab that had held another project, the alignments of that one stayed:
+  those of the loaded project were not used, and the next alignment made there replaced them in its `global.ax`.
+- **A band keeps the stretch you gave it.** When the image's `.ax` was written twice within one tick of the clock, the
+  content in between came back, and with it the stretch from before.
+- **Ctrl + click selects several polygons on the image.** Only the first one was selected: it kept the mouse, so
+  each next click went to it, and a plain click after that picked the wrong polygon. Every Ctrl + click now adds
+  the polygon under the pointer, or takes it out again, and the open lists follow. A Ctrl + drag box can start on
+  a polygon: it used to shift that polygon on the screen, without saving it. Locked polygons can be selected
+  this way without unlocking them. Zoomed out, a box with no height or no width selects what it crosses.
+- **The rows of the Polygon Manager and the polygons selected on the image agree.** A row taken out with Ctrl + click
+  stayed selected on the image, and of a range only the two ends were selected there. A short, quick drag of the image
+  lost the selection. Coming back to the Polygon Manager's window moved the image to the first polygon of the list.
+- **"Edit" in the Polygon Manager takes one polygon and can be undone.** With several selected it deleted all of them
+  for good and let you draw the last one only.
+- **"Delete" in the Polygon Manager keeps to the image shown.** A polygon imported from a shapefile was deleted on
+  every date, without a word. Polygons that are not on the image shown are now deleted from the others only after a
+  question.
+- **A polygon whose file cannot be read for a moment is no longer lost.** When another program held the file (a sync
+  program, for example), the next save wrote the polygon back without its outline. The file is now left alone, and the
+  change is kept and saved when the file can be read again. A save that fails is tried again as well.
+- **A changed polygon is drawn as it is when the project is opened again.** Zoomed out, it had its outline of the last
+  full save, though the file held the new one.
+- **An older project keeps all its polygons.** Such a project has them inside `project.json` and no `polygons`
+  folder. The first polygon drawn there made the folder, which from then on is all that is read: at the next opening
+  every other polygon was gone. Changes to the polygons it had were lost too, without a message. Now the first
+  change gives each of them its file, and changes and deletions are saved at once, as in any project.
 - **CanoPie no longer risks crashing after a CSV export.** The export turned on Python's crash
   log (faulthandler) and left it on for the rest of the session, set to write out every thread.
   Windows raises harmless notices on its own threads, for instance as a window closes, and the
@@ -131,15 +305,25 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   found (an unplugged drive), an empty tab stayed, and answering *Yes* to "save before closing?" wrote
   that empty tab over the project: no folder, no roots. Nothing is saved from such a tab now, and a
   message says so.
-- **File > Change Folders Path shows the images of the new folder.** In a project with one folder the
-  roots kept the images of the old one, also after the project was saved and opened again. Now they
-  hold those of the new folder, in batches of the size asked for, and crowns go to the images of the
-  same file name. A crown without one is kept but not drawn, and is back when a folder with its image
-  is chosen. A project whose folder was not found gets its crowns, batch size and coordinates back too.
-  Cancelling, or choosing a folder without images, changes nothing.
+- **File > Change Folders Path shows the images of the new folder.** In a project with one folder
+  the roots kept the images of the old one, also after the project was saved and opened again. Now
+  they hold those of the new folder, in batches of the size asked for, and crowns go to the images
+  of the same file name. A crown without one is kept but not drawn, and is back when a folder with
+  its image is chosen. The layers over an image and the alignments (⌖) go along too. A project whose
+  folder was not found gets its crowns, batch size and coordinates back too. Cancelling, or choosing
+  a folder without images, changes nothing.
 - **Crowns no longer vanish after Filter Similar Images took out a whole root.** The later roots have
   another number then, but the file of a crown brought its old one back, and from the second visit on
   the crown was not drawn until the project was opened again.
+- **Change Batch Size takes seconds, not minutes, with tens of thousands of crowns.** It wrote the new
+  root number into every polygon file, and the window did not answer until that was done: 14 minutes for
+  32,000 files, most of it Windows' virus scanner, which checks a file when it is first opened. The files
+  stay as they are now, and CanoPie takes the root of a crown from its image. Two crowns that could stay
+  hidden are drawn now: one deleted before the change, when the delete is undone after it, and one of a
+  filtered-out image, when the image is back (the crowns of IMG_10 were given the root of IMG_1).
+- **CanoPie no longer crashes now and then just after a project was opened or its batch size changed.** The
+  small pictures over the root slider are made in the background. When Python freed memory between the
+  last of them and its arrival in the window, the program went down.
 - **The quick Save no longer deletes the crowns of an older project whose folder was not found.** Such a
   project can have its crowns in project.json only, and *Save* in the toolbar of its empty tab, or the
   autosave, wrote the empty tab over them. Nothing is written now, and *Save* says so.

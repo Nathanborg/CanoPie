@@ -437,6 +437,14 @@ def test_a_band_comes_back_with_the_stretch_it_was_left_with(band_viewer):
     assert str(sp.display_mode).lower() == "single"
 
 
+def test_a_band_comes_back_after_writes_within_one_tick_of_the_clock(band_viewer, monkeypatch):
+    """The cache of the .ax files knows a file by its time. Two writes in the same tick looked like one, so now and
+    then (1 run in 6) the test above got the stretch from before the user's."""
+    import os
+    monkeypatch.setattr(os.path, "getmtime", lambda path: 1.0)
+    test_a_band_comes_back_with_the_stretch_it_was_left_with(band_viewer)
+
+
 def test_auto_forgets_the_bands_stretch(band_viewer):
     pt, viewer, fp = band_viewer
     pt._on_band_bar_clicked(viewer, "root_x", 1)

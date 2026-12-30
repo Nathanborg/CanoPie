@@ -841,7 +841,7 @@ def ask_claude(client, text, images, opt, stopper, kind="", size=0.0, read=None)
         raise RuntimeError("Claude declined to answer for this picture")
     trees = (read or parse_answer)(answer.text)
     if trees is None:
-        raise RuntimeError("the answer held no list of trees: %s" % (" ".join(answer.text.split())[:120] or "empty"))
+        raise RuntimeError("the answer could not be read: %s" % (" ".join(answer.text.split())[:120] or "empty"))
     if opt.cache_dir and kind and size:
         _note_usage(client, answer, opt, kind, size, len(trees))
     if path and answer.stop_reason in ("", "end_turn"):

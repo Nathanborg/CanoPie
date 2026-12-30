@@ -378,6 +378,48 @@ def test_ctrl_drag_selects_several_crowns_while_zoomed_out(zoomed_out_viewer, qa
     assert QtWidgets.QApplication.keyboardModifiers() == QtCore.Qt.NoModifier
 
 
+def test_ctrl_clicks_and_a_box_from_a_crown_while_zoomed_out(zoomed_out_viewer, qapp):
+    """A crown already selected is drawn on its own over the tiles: with Ctrl it
+    kept the mouse, and the next clicks went to it."""
+    from PyQt5.QtTest import QTest
+    v = zoomed_out_viewer
+    z = v._batch_scale_threshold() * 0.9
+    v.resetTransform()
+    v.scale(z, z)
+    v._sync_polygon_batch()
+    v.centerOn(QtCore.QPointF(150, 30))
+    qapp.processEvents()
+    assert v._batch_active
+    by = {i.name: i for i in v.get_all_polygons()}
+    told = []
+    v.polygon_click_listener = lambda it, viewer, additive: told.append((it.name, it.isSelected()))
+
+    def click(name, mods=QtCore.Qt.ControlModifier):
+        QTest.mouseClick(v.viewport(), QtCore.Qt.LeftButton, mods, _crown_centre_on_screen(v, by[name]))
+        qapp.processEvents()
+        assert v._scene.mouseGrabberItem() is None
+        return sorted(n for n, i in by.items() if i.isSelected())
+    assert click("p3") == ["p3"]
+    assert click("p4") == ["p3", "p4"]
+    assert click("p5") == ["p3", "p4", "p5"]
+    assert click("p4") == ["p3", "p5"], "a second Ctrl+click must take the crown out"
+    assert told == [("p3", True), ("p4", True), ("p5", True), ("p4", False)], "the lists were not told"
+    assert click("p6", QtCore.Qt.NoModifier) == ["p6"]
+
+    # a box that starts on the crown selected
+    where = by["p6"].pos()
+    a, b = _crown_centre_on_screen(v, by["p6"]), _crown_centre_on_screen(v, by["p3"])
+    QTest.mousePress(v.viewport(), QtCore.Qt.LeftButton, QtCore.Qt.ControlModifier, a)
+    for k in (.4, .8, 1.0):
+        QtWidgets.QApplication.sendEvent(v.viewport(), QtGui.QMouseEvent(
+            QtCore.QEvent.MouseMove, QtCore.QPointF(a + (b - a) * k), QtCore.Qt.NoButton, QtCore.Qt.LeftButton,
+            QtCore.Qt.ControlModifier))
+    QTest.mouseRelease(v.viewport(), QtCore.Qt.LeftButton, QtCore.Qt.ControlModifier, b)
+    qapp.processEvents()
+    assert {"p3", "p4", "p5", "p6"} <= {n for n, i in by.items() if i.isSelected()} and by["p6"].pos() == where
+    click("p3", QtCore.Qt.NoModifier)       # (keyboardModifiers() back to none for the next test)
+
+
 def test_a_deleted_crown_never_stays_in_the_tiles(zoomed_out_viewer, qapp):
     """THE remnant: the delete paths filtered viewer.polygons by p['name'],
     which is the LABEL for imported crowns, not the group the item is named
@@ -401,6 +443,7 @@ def test_applied_filter_narrows_the_polygon_and_ml_lists(qapp, monkeypatch):
     filter kept (coloured and visible; or visible when rules only hide); a
     polygon drawn afterwards still shows; Clear Filters shows all again."""
     from types import SimpleNamespace
+    from canopie.polygon_list import PolygonList
     from canopie.polygon_manager import PolygonManager
     from canopie.machine_learning_manager import MachineLearningManager
 
@@ -422,8 +465,11 @@ def test_applied_filter_narrows_the_polygon_and_ml_lists(qapp, monkeypatch):
     def rows():
         return [pm.list_widget.item(i).data(QtCore.Qt.UserRole) for i in range(pm.list_widget.count())]
 
+    ml = SimpleNamespace(parent=lambda: owner, polygons=PolygonList(owner, owner))
+
     def ml_rows():
-        return MachineLearningManager._listed_groups(SimpleNamespace(parent=lambda: owner))
+        MachineLearningManager.populate_polygon_groups(ml)
+        return ml.polygons.names()
 
     assert rows() == ["a", "b", "c", "d"] and pm.list_filter_label.isHidden()
     # a and c match (coloured), b doesn't, d matches but is hidden
@@ -432,6 +478,7 @@ def test_applied_filter_narrows_the_polygon_and_ml_lists(qapp, monkeypatch):
                             ("c", "f"): {"visible": True, "color": "#0f0"},
                             ("d", "f"): {"visible": False, "color": "#f00"}}, {}, [])
     assert rows() == ["a", "c"] and ml_rows() == ["a", "c"]
+    assert "2 left out" in ml.polygons.count.text()
     assert refreshed, "the ML list was not refreshed"
     assert not pm.list_filter_label.isHidden() and "2 of 4" in pm.list_filter_label.text()
 

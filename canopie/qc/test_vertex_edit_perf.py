@@ -92,10 +92,10 @@ def test_set_vertex_point_leaves_cached_shape_and_brect_stale():
     only happens once, via _invalidate_geometry_cache (stop_vertex_editing),
     not on every frame."""
     item = EditablePolygonItem(_big_ring(200), "crown")
-    shape_before = item._cached_shape
+    shape_before = item.shape()                  # (made when it is first asked for)
     brect_before = item._cached_brect
     item._set_vertex_point(0, QtCore.QPointF(99999.0, 99999.0))
-    assert item._cached_shape is shape_before
+    assert item.shape() is shape_before is not None
     assert item._cached_brect is brect_before
 
 
@@ -109,6 +109,7 @@ def test_invalidate_geometry_cache_resyncs_after_vertex_edits():
     br = item.boundingRect()
     assert br.right() >= 99999.0 - 100, (
         "boundingRect was not resynced to include the moved vertex")
+    assert item.shape().boundingRect().right() == 99999.0
 
 
 def test_set_vertex_point_out_of_range_falls_back_safely():
