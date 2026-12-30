@@ -260,7 +260,8 @@ FEATURE_MAP = {
         "The root slider and the grid end on the same root",
         "a slider move made while a root loads is carried out (the last one wins, the root in flight is not drawn); a move waiting its "
         "quarter-second survives a load that begins and is dropped only when the slider no longer shows it; keys during a load leave "
-        "the slider alone; one release is one load, none on the root shown"),
+        "the slider alone; one release is one load, none on the root shown; a cancelled loader says once that it is done (said twice, "
+        "CanoPie was gone without a message), and the next root does not wait for the others it still reads"),
     "test_classification_render_eligibility_fast_path": (
         "Classification render: eligible-rows fast path",
         "all-valid tiles skip the boolean-index copy and scatter; partly-invalid tiles still exclude NoData rows; offsets correct"),
@@ -501,6 +502,11 @@ FEATURE_MAP = {
     "test_polygon_coordinate_basis": (
         "Polygon coordinate basis (COG preview vs raster)",
         "image_ref_size is always the full raster, stable across preview levels; migration rescales and is idempotent"),
+    "test_polygon_outlines": (
+        "All polygons of a viewer are painted in one call",
+        "every state (hover, selected, dragged, resized, label, filter, mask, a vertex held, hidden, removed) is pixel for pixel what "
+        "the polygon painted itself, and whatever changes is painted again; the mouse asks only the polygons near it; a name is "
+        "drawn as text once and lies over the outlines; a moved view paints only what came into it"),
     "test_polygon_batch_layer": (
         "Tiled batch rendering above ~800 polygons",
         "items hidden not removed (no autosave purge), tight cullable tile rects, lazy LOD levels, 11x faster zoomed out"),

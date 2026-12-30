@@ -71,6 +71,10 @@ class _ImageLoadRunnable(QtCore.QRunnable):
     """
     Loads one image (and applies aux mods) in a worker thread.
     Emits signals when finished. No UI calls here!
+
+    `done_one` comes once, at the end, whatever happened. A cancelled one said it twice. The window handles events while it
+    counts the first (the progress window does that), so the second was answered inside the first, and PyQt freed what
+    receives it twice: CanoPie was gone without a message when the root was changed while the first one still loaded.
     """
     def __init__(self, tab_ref, filepath, index, project_folder, global_mods, stop_event):
         super().__init__()
@@ -105,8 +109,6 @@ class _ImageLoadRunnable(QtCore.QRunnable):
             imgd = self._tab._imagedata_or_fallback(self._filepath)
 
             if self._stop.is_set():
-                try: self.signals.done_one.emit()
-                except RuntimeError: pass
                 return
 
             # 2) Apply aux mods (no UI here)
@@ -139,8 +141,6 @@ class _ImageLoadRunnable(QtCore.QRunnable):
                 pass
 
             if self._stop.is_set():
-                try: self.signals.done_one.emit()
-                except RuntimeError: pass
                 return
 
             # 4) Success

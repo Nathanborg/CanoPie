@@ -6,6 +6,8 @@ import math
 import json
 import hashlib
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from collections import OrderedDict
 import functools
@@ -25,7 +27,22 @@ _WGS84_GEOGCS = ('GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",'
                  'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]')
 
 
+def _asked_by_python(ask):
+    """An image loader has its questions to pyproj asked by a thread of Python's own.
+
+    A thread of Qt's pool loses Python's side of it after every job. pyproj 3.7 frees its data for the thread with that,
+    but keeps the pointer: the next question from the same thread ended the program. (3.8 does not.)"""
+    @functools.wraps(ask)
+    def asked(*args):
+        if threading.current_thread() is threading.main_thread():
+            return ask(*args)
+        with ThreadPoolExecutor(1) as one:
+            return one.submit(ask, *args).result()
+    return asked
+
+
 @functools.lru_cache(maxsize=128)
+@_asked_by_python
 def wkt_for_epsg(code):
     """
     Best-effort WKT for an EPSG code, for writing the ``.prj`` sidecar.
@@ -121,6 +138,7 @@ def geotiff_crs(keys):
 
 
 @functools.lru_cache(maxsize=64)
+@_asked_by_python
 def _crs_by_name(text, projected):
     """(EPSG code or None, WKT or None) of what a GeoTIFF calls its coordinate system: "WGS 84 / UTM zone 17N", ArcGIS's
     "PCS Name = WGS_1984_UTM_Zone_17N", or a whole definition ("ESRI PE String = PROJCS[...]", "+proj=...")."""

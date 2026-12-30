@@ -13,6 +13,7 @@ These tests pin the three things that can go wrong:
      (a single scene-wide item was measured 10x SLOWER zoomed in)
   3. the tiled path is actually faster, and the geometry it draws is current
 """
+import contextlib
 import time
 
 import numpy as np
@@ -558,6 +559,8 @@ def _fake_project_owner(qapp):
         def __init__(self):
             self.undo_stack = QtWidgets.QUndoStack()
             self.calls = []
+
+        _outlines_together = staticmethod(contextlib.nullcontext)
 
         def modify_polygon_command(self, item, old_pts, new_pts, viewer=None):
             self.calls.append(item)

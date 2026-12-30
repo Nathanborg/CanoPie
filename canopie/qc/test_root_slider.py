@@ -252,6 +252,70 @@ def test_a_slider_set_while_the_first_root_loads_is_where_the_grid_ends(nav):
     nav.wait("R2")
 
 
+# ───────────────────────── a load that is cancelled ───────────────────────────
+@pytest.mark.parametrize("cancelled", ["before", "while it reads", "while it works", "never", "no file"])
+def test_a_loader_says_once_that_it_is_done(cancelled, qapp):
+    """One cancelled while it read said it twice. The progress window of a project that opens handles events while the
+    first is counted, so the second was answered inside it, PyQt freed what receives them twice, and CanoPie was gone
+    without a message: half of the times that another root was asked for while the first one still loaded."""
+    from types import SimpleNamespace
+    from ..loaders import _ImageLoadRunnable
+    stop, said = threading.Event(), []
+
+    class Tab:
+        def _imagedata_or_fallback(self, fp):
+            if cancelled == "while it reads":
+                stop.set()
+            if cancelled == "no file":
+                raise OSError("no such file")
+            return SimpleNamespace(image=np.zeros((4, 4, 3), np.uint8))
+
+        @staticmethod
+        def apply_aux_modifications(fp, image, *a, **k):
+            if cancelled == "while it works":
+                stop.set()
+            return image
+
+    if cancelled == "before":
+        stop.set()
+    loader = _ImageLoadRunnable(Tab(), "a.tif", 0, "", False, stop)
+    loader.signals.result.connect(lambda i, image: said.append("image"))
+    loader.signals.error.connect(lambda i, why: said.append("error"))
+    loader.signals.done_one.connect(lambda: said.append("done"))
+    loader.run()
+    assert said == {"never": ["image", "done"], "no file": ["error", "done"]}.get(cancelled, ["done"])
+
+
+def test_the_next_root_does_not_wait_for_all_that_a_cancelled_one_reads(nav, monkeypatch):
+    """R2 has three slow images. R3, asked for meanwhile, comes when the first of them is through; what the other two
+    bring later is not shown."""
+    import shutil
+    pt = nav.pt
+    r2 = [nav.imgs["R2"]] + [nav.imgs["R2"].replace("r2.png", "r2%s.png" % x) for x in "ab"]
+    for p in r2[1:]:
+        shutil.copy(r2[0], p)
+    pt.multispectral_image_data_groups["R2"] = r2
+    read, reading, gate = pt._imagedata_or_fallback, [], {p: threading.Event() for p in r2}
+
+    def slow(fp):
+        if fp in gate:
+            reading.append(fp)
+            gate[fp].wait(30)
+        return read(fp)
+    monkeypatch.setattr(pt, "_imagedata_or_fallback", slow, raising=False)
+    try:
+        pt._jump_to_index(1)
+        assert _pump(nav.qapp, 5.0, lambda: len(reading) == 3)
+        pt._jump_to_index(2)
+        gate[r2[0]].set()
+        nav.wait("R3", 5.0)
+    finally:
+        for g in gate.values():
+            g.set()
+    _pump(nav.qapp, 0.3)
+    assert nav.shown() == "R3" and nav.drawn == ["R3"], "roots drawn: %s" % nav.drawn
+
+
 # ───────────────────────── the quarter-second before a move ───────────────────
 def test_a_move_waiting_its_quarter_second_survives_a_load_that_begins(nav):
     """The slider is moved at once and the root is loaded a quarter of a

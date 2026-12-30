@@ -379,6 +379,7 @@ def warp_inverse(warp, pts, iters=8):
     P = apply(Mi, Q)
     loc = warp.get("local")
     if loc:
+        loc = {**loc, **{k: np.asarray(loc[k], np.float64) for k in ("pts", "res", "q")}}      # (not in every round)
         for _ in range(int(iters)):
             P = apply(Mi, Q - _field(loc, P))
     return P

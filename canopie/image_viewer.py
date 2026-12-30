@@ -396,6 +396,22 @@ def outline_color_for(is_rgb):
     return _style_color("outline_color", QtCore.Qt.red if is_rgb else QtCore.Qt.blue)
 
 
+_outline_pens = {}
+
+
+def _outline_pen(color):
+    """The pen outlines of this colour are drawn with: as wide on the screen at every zoom."""
+    key = (QtGui.QColor(color).rgba(), _style_version[0])
+    pen = _outline_pens.get(key)
+    if pen is None:
+        if len(_outline_pens) > 500:
+            _outline_pens.clear()
+        pen = _outline_pens[key] = QtGui.QPen(QtGui.QColor(color))
+        pen.setCosmetic(True)
+        pen.setWidthF(float(POLYGON_STYLE.get("outline_width", 1.0)))
+    return pen
+
+
 _label_font_cache = {}
 
 
@@ -404,6 +420,7 @@ def _screen_label_font():
     f = _label_font_cache.get(key)
     if f is None:
         _label_font_cache.clear()
+        _label_pictures.clear()
         f = QtGui.QFont()
         f.setPixelSize(int(POLYGON_STYLE["label_px"]))
         f.setBold(bool(POLYGON_STYLE["label_bold"]))
@@ -434,6 +451,37 @@ def label_scene_rect(item, anchor, text):
     return QtCore.QRectF(anchor.x(), anchor.y() - h, w, h + h * 0.4)
 
 
+_label_pictures = {}
+
+
+def _label_picture(text, color):
+    """(a name with its halo, where that lies from the start of the line). Drawn as text it takes 0.1 ms, in every frame."""
+    key = (text, QtGui.QColor(color).rgba(), _style_version[0])
+    got = _label_pictures.get(key)
+    if got is None:
+        if len(_label_pictures) >= 5000:
+            _label_pictures.clear()
+        box = QtGui.QFontMetrics(_screen_label_font()).boundingRect(text).adjusted(-3, -3, 3, 3)
+        img = QtGui.QImage(box.size(), QtGui.QImage.Format_ARGB32_Premultiplied)
+        img.fill(QtCore.Qt.transparent)
+        painter = QtGui.QPainter(img)
+        painter.translate(-box.topLeft())
+        _draw_label_text(painter, text, color)
+        painter.end()
+        got = _label_pictures[key] = (img, box.topLeft())
+    return got
+
+
+def _draw_label_text(painter, text, color):
+    painter.setFont(_screen_label_font())
+    if POLYGON_STYLE["label_halo"]:
+        painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 200)))
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            painter.drawText(QtCore.QPointF(dx, dy), text)
+    painter.setPen(QtGui.QPen(color))
+    painter.drawText(QtCore.QPointF(0, 0), text)
+
+
 def draw_item_label(item, painter, anchor, scale):
     """Draw an item's name label next to scene point `anchor` (the polygon's
     top-right / the point set's top-left) in the current style."""
@@ -462,19 +510,22 @@ def draw_item_label(item, painter, anchor, scale):
     # font cannot be smaller than 1 unit, and on a COG at 800x one unit is 800
     # screen pixels). Below the show-threshold (a hovered / selected label
     # when zoomed far out) it is drawn no larger than its reserved rect.
-    s = max(float(scale), float(getattr(item, "_LABEL_SCALE_THRESHOLD", 0.35)))
+    t = painter.worldTransform()
+    small = float(getattr(item, "_LABEL_SCALE_THRESHOLD", 0.35))
+    if scale >= small and painter.device().devicePixelRatioF() == 1.0:
+        img, start = _label_picture(text, color)
+        at = t.map(anchor)
+        painter.setWorldTransform(QtGui.QTransform())
+        painter.drawImage(QtCore.QPoint(math.floor(at.x()) + 6, round(at.y()) - 4) + start, img)     # (as Qt places text)
+        painter.setWorldTransform(t)
+        return
+    s = max(float(scale), small)
     painter.save()
     try:
         painter.translate(anchor)
         painter.scale(1.0 / s, 1.0 / s)
         painter.translate(6, -4)             # offset in SCREEN pixels
-        painter.setFont(_screen_label_font())
-        if POLYGON_STYLE["label_halo"]:
-            painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 200)))
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                painter.drawText(QtCore.QPointF(dx, dy), text)
-        painter.setPen(QtGui.QPen(color))
-        painter.drawText(QtCore.QPointF(0, 0), text)
+        _draw_label_text(painter, text, color)
     finally:
         painter.restore()
 
@@ -828,8 +879,27 @@ class PolygonPropertiesDialog(QtWidgets.QDialog):
 # -------------------------------------------------------------------
 # Editable overlay items
 # -------------------------------------------------------------------
+def index_scene(scene):
+    """Let Qt look for the items of `scene` by their place, after many of them were added or removed without an index.
+
+    A new index hears how large the scene is only from this signal. Without it all items lay in one cell of its tree, and
+    every move of the mouse and every step of the wheel asked each of thousands of crowns for its box."""
+    scene.setItemIndexMethod(QtWidgets.QGraphicsScene.BspTreeIndex)
+    scene.sceneRectChanged.emit(scene.sceneRect())
+
+
 _POSITION_CHANGES = QtWidgets.QGraphicsItem.ItemPositionChange
 _POSITION_CHANGED = QtWidgets.QGraphicsItem.ItemPositionHasChanged
+_SELECTED = QtWidgets.QGraphicsItem.ItemSelectedHasChanged
+_SHOWN = QtWidgets.QGraphicsItem.ItemVisibleHasChanged
+_SCENE_CHANGES = QtWidgets.QGraphicsItem.ItemSceneChange
+_SCENE_CHANGED = QtWidgets.QGraphicsItem.ItemSceneHasChanged
+# (Edit size draws a polygon larger or smaller by its scale)
+_PLACE_CHANGES = frozenset((_POSITION_CHANGES, QtWidgets.QGraphicsItem.ItemScaleChange,
+                            QtWidgets.QGraphicsItem.ItemTransformOriginPointChange))
+_PLACE_CHANGED = frozenset((_POSITION_CHANGED, QtWidgets.QGraphicsItem.ItemScaleHasChanged,
+                            QtWidgets.QGraphicsItem.ItemTransformOriginPointHasChanged))
+_NOTICED = _PLACE_CHANGES | _PLACE_CHANGED | {_SELECTED, _SHOWN, _SCENE_CHANGES, _SCENE_CHANGED}
 
 
 class EditablePolygonItem(QtWidgets.QGraphicsObject):
@@ -841,13 +911,20 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
     # of drawing thousands of labels when zoomed out.
     _LABEL_SCALE_THRESHOLD = 0.35
 
+    #: In a viewer: its PolygonOutlines, which paints this polygon with all the others and is told of every change.
+    _painter = None
+    _look = None            # the pen of a plain outline, False when there is more to paint, None: to be found (_find_look)
+    _place = None           # its sceneTransform() while it is dragged, or drawn at another size; None: where its points are
+    _hovered = False
+
     @property
     def label_text(self):
         """What the label shows: the display name, else the identity."""
         return getattr(self, "display_name", None) or self.name
 
-    def __init__(self, polygon, name="", is_rgb=False, parent=None, is_mask_polygon=False):
+    def __init__(self, polygon, name="", is_rgb=False, parent=None, is_mask_polygon=False, painter=None):
         super(EditablePolygonItem, self).__init__(parent)
+        self._painter = painter
         self._polygon = polygon
         # `name` is the polygon's IDENTITY -- its group key in
         # ProjectTab.all_polygons. Every lookup (delete, sync, save, select,
@@ -893,12 +970,11 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         # the overlay as soon as a zoom refined the view.
         self.setZValue(POLYGON_Z)
 
-        self.setFlags(
-            QtWidgets.QGraphicsItem.ItemIsSelectable |
-            QtWidgets.QGraphicsItem.ItemIsMovable |
-            QtWidgets.QGraphicsItem.ItemSendsGeometryChanges |
-            QtWidgets.QGraphicsItem.ItemIsFocusable
-        )
+        flags = (QtWidgets.QGraphicsItem.ItemIsSelectable |
+                 QtWidgets.QGraphicsItem.ItemIsMovable |
+                 QtWidgets.QGraphicsItem.ItemSendsGeometryChanges |
+                 QtWidgets.QGraphicsItem.ItemIsFocusable)
+        self.setFlags(flags if painter is None else flags | QtWidgets.QGraphicsItem.ItemHasNoContents)
         self.setAcceptHoverEvents(True)
         # No caching - cache invalidation on zoom causes more overhead than it saves
         self.setCacheMode(QtWidgets.QGraphicsItem.NoCache)
@@ -948,6 +1024,7 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         # ---- Geometry cache (invalidated via polygon property setter) ----
         self._cached_brect = None          # full bounding rect (with label)
         self._cached_brect_drag = None     # tight bounding rect (no label)
+        self._outline_rect = None          # that of the outline alone
         self._cached_shape = None          # QPainterPath from addPolygon, made when first asked for
 
         #: True while ImageViewer.start_vertex_editing has handles up for
@@ -967,6 +1044,39 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
 
         # Pre-compute cached geometry
         self._invalidate_geometry_cache()
+
+    # ---- painted by the viewer's PolygonOutlines ----
+    # Qt repaints an item by itself when it is moved, selected, shown or removed, or says it changes. One that does not
+    # paint gets none of that, so each of these tells the painter: these two, _update_bounding_rect and itemChange.
+    def update(self, *rect):
+        if self._painter is None:
+            super().update(*rect)
+        else:
+            self._painter.changed(self)
+
+    def prepareGeometryChange(self):
+        super().prepareGeometryChange()
+        if self._painter is not None:
+            self._painter.repaint(self)             # where it is until now
+
+    def _box(self):
+        """What it covers in the scene, with its label, without the width of the pen."""
+        # (_set_vertex_point leaves the stored one as it was until the editing ends)
+        box = self._with_label(self._polygon.boundingRect()) if self._vertex_editing_active else self._cached_brect
+        return box if self._place is None else self._place.mapRect(box)
+
+    def _with_label(self, rect):
+        if (self._show_label or self._hover_label) and self.label_text:
+            return rect.united(label_scene_rect(self, rect.topRight(), self.label_text))
+        return QtCore.QRectF(rect)
+
+    def _find_look(self):
+        """The pen when a plain outline is all there is to paint, else False."""
+        plain = not (self._hovered or self._hover_label or self.is_mask_polygon or self._place is not None or self.isSelected())
+        if plain:
+            self._ensure_pens()
+        self._look = self._pen_base if plain else False
+        return self._look
 
     # ---- label-visibility properties ----
     # These are PROPERTIES rather than plain attributes because boundingRect
@@ -1222,12 +1332,14 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         self._cached_brect_drag = raw.adjusted(-margin_tight, -margin_tight,
                                                margin_tight, margin_tight)
 
-        full = QtCore.QRectF(raw)
-        if (self._show_label or self._hover_label) and self.label_text:
-            label_rect = label_scene_rect(self, full.topRight(), self.label_text)
-            full = full.united(label_rect)
-        margin = 50
-        self._cached_brect = full.adjusted(-margin, -margin, margin, margin)
+        box = self._with_label(raw)
+        if self._painter is None:
+            box.adjust(-50, -50, 50, 50)
+        if self._cached_brect is not None and (box != self._cached_brect or raw != self._outline_rect):
+            self.prepareGeometryChange()    # (Qt looks for it at its old place when it takes it out of its index)
+        self._outline_rect, self._cached_brect = raw, box
+        if self._painter is not None:
+            self._painter.changed(self)
 
     def _get_image_size(self):
         """Get image dimensions, cached to avoid scene iteration on every paint."""
@@ -1265,6 +1377,10 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         return None, None
 
     def boundingRect(self):
+        if self._painter is not None:
+            # It paints nothing itself: this is where the mouse can find it. With room for a pen, the boxes of 666 of the
+            # 1,307 crowns of a hyperspectral scene lay under the mouse, and each of them was asked for its shape.
+            return self._outline_rect
         # During active dragging, return the FULL cached rect (not the tight
         # one).  Keeping the bounding rect stable prevents Qt from thinking
         # the item has moved outside its old rect, which would force
@@ -1283,7 +1399,24 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
 
     def itemChange(self, change, value):
         """Notify scene of geometry changes to ensure proper repainting."""
-        if change == _POSITION_CHANGES:
+        if change not in _NOTICED:
+            pass                    # (a new outline gets eight of these notices)
+        elif self._painter is not None:
+            if change in _PLACE_CHANGES:
+                self._painter.repaint(self)
+            elif change in _PLACE_CHANGED:
+                place = self.sceneTransform()
+                self._place = None if place.isIdentity() else place
+                self._painter.changed(self)
+            elif change == _SELECTED:
+                self._painter.changed(self)
+            elif change == _SHOWN:
+                self._painter.look_again(self)
+            elif change == _SCENE_CHANGES:
+                self._painter.drop(self)
+            elif value is not None:         # _SCENE_CHANGED
+                self._painter.take(self)
+        elif change == _POSITION_CHANGES:
             # During active dragging, skip expensive scene updates - Qt handles basic redraw
             # The full cleanup happens in mouseReleaseEvent when dragging ends
             if not self.is_moving:
@@ -1302,14 +1435,15 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         return value
 
     def _ensure_pens(self):
-        """Lazily build cached QPen objects.  Called once or after geometry invalidation."""
+        """Lazily build cached QPen objects.  Called once or after geometry invalidation.
+        The pen of the outline is one object for all polygons of its colour (_outline_pen)."""
         if self._pen_base is not None and getattr(self, "_pens_style_version", None) == _style_version[0]:
             return
         self._pens_style_version = _style_version[0]
         sel = _style_color("selected_color", QtCore.Qt.magenta)
         if self.current_color is None and self.status_color is not None and not self.is_mask_polygon:
             # a tool's mark (the crown is already found): the outline alone
-            self._pen_base = QtGui.QPen(self.status_color)
+            self._pen_base = _outline_pen(self.status_color)
             self._fill_base = QtCore.Qt.transparent
             self._pen_highlight = QtGui.QPen(sel)
             self._fill_highlight = QtCore.Qt.transparent
@@ -1317,7 +1451,7 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
             # A filter rule assigned an explicit color -- it wins over both
             # the mask-polygon orange and the default red/blue, so the user's
             # rule is always visibly in effect.
-            self._pen_base = QtGui.QPen(self.current_color)
+            self._pen_base = _outline_pen(self.current_color)
             self._fill_base = (QtGui.QColor(self.current_color.red(), self.current_color.green(),
                                              self.current_color.blue(), 80)
                                 if self.is_mask_polygon else QtCore.Qt.transparent)
@@ -1325,12 +1459,12 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
             self._fill_highlight = (QtGui.QColor(255, 0, 255, 100) if self.is_mask_polygon
                                      else QtCore.Qt.transparent)
         elif self.is_mask_polygon:
-            self._pen_base = QtGui.QPen(QtGui.QColor(255, 165, 0))
+            self._pen_base = _outline_pen(QtGui.QColor(255, 165, 0))
             self._fill_base = QtGui.QColor(255, 165, 0, 80)
             self._pen_highlight = QtGui.QPen(sel)
             self._fill_highlight = QtGui.QColor(255, 0, 255, 100)
         else:
-            self._pen_base = QtGui.QPen(outline_color_for(self.is_rgb))
+            self._pen_base = _outline_pen(outline_color_for(self.is_rgb))
             self._fill_base = QtCore.Qt.transparent
             self._pen_highlight = QtGui.QPen(sel)
             self._fill_highlight = QtCore.Qt.transparent
@@ -1426,16 +1560,15 @@ class EditablePolygonItem(QtWidgets.QGraphicsObject):
         painter.drawPolygon(self._display_polygon(scale))
 
         # ---- zoom + resolution aware label ----
-        # Skip label during active dragging to prevent ghost marks.
         # Smart suppression: skip label rasterisation when zoomed out
         # (scale < _LABEL_SCALE_THRESHOLD) unless the item is hovered or
         # selected.  This dramatically reduces paint time at low zoom.
-        should_show = self.show_label or self._hover_showing_label
-        if self.label_text and not self.is_moving and should_show:
-            # Smart zoom suppression
-            if scale < self._LABEL_SCALE_THRESHOLD and not highlighted:
-                return
+        if highlighted or scale >= self._LABEL_SCALE_THRESHOLD:
+            self._paint_label(painter, scale)
 
+    def _paint_label(self, painter, scale):
+        # Skip label during active dragging to prevent ghost marks.
+        if self.label_text and not self.is_moving and (self._show_label or self._hover_label):
             self._get_image_size()             # caches _cached_res_boost ("zoom" mode)
             draw_item_label(self, painter, self._polygon.boundingRect().topRight(), scale)
 
@@ -1866,7 +1999,7 @@ class PolygonTileItem(QtWidgets.QGraphicsItem):
         self._cache = {}                   # level -> {color_key: (QPainterPath, QColor)}
         self._is_rgb = is_rgb
         self._default_color = outline_color_for(is_rgb)
-        self.setZValue(POLYGON_Z)
+        self.setZValue(POLYGON_Z - 0.001)       # (a selected polygon is drawn over it)
         # Purely decorative: hit-testing and editing go through the real
         # EditablePolygonItem that gets promoted on click.
         self.setAcceptHoverEvents(False)
@@ -1930,6 +2063,120 @@ class PolygonTileItem(QtWidgets.QGraphicsItem):
             pen.setWidthF(float(POLYGON_STYLE.get("outline_width", 1.0)))
             painter.setPen(pen)
             painter.drawPath(path)
+
+
+class PolygonOutlines(QtWidgets.QGraphicsItem):
+    """Paints all polygons of a viewer, in one call.
+
+    A polygon that paints itself costs ~45 us a frame, in Python and in Qt's care for one item more, whatever it draws. The
+    1,307 crowns of a hyperspectral scene are 5 of its pixels wide, so all of them are in view even at 800 %: 30 to 60 ms
+    for every step of the wheel. Painted here they take 5. The polygons stay in the scene as they were, for the mouse, the
+    selection and the lists; Qt is told that they paint nothing (ItemHasNoContents), and they tell this item what changes."""
+
+    _ROOM = 50.0            # scene units around the polygons for their pens
+
+    def __init__(self):
+        super().__init__()
+        self.all = {}                       # the polygons, in the order they came
+        self._table = None                  # those that are shown, their places in it and their boxes: made when painted
+        self._rect = QtCore.QRectF()
+        self.setZValue(POLYGON_Z)
+        self.setFlag(QtWidgets.QGraphicsItem.ItemUsesExtendedStyleOption)      # (it is told what to paint)
+        self.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+
+    def boundingRect(self):
+        return self._rect
+
+    def shape(self):
+        return QtGui.QPainterPath()         # nothing for the mouse
+
+    def _pen_room(self, t):
+        """How far a line can reach out of its polygon, in scene units: its width is in pixels of the screen."""
+        return min(self._ROOM, (float(POLYGON_STYLE.get("outline_width", 1.0)) + 3.0) / (math.hypot(t.m11(), t.m12()) or 1.0))
+
+    def take(self, item):
+        self.all[item] = None
+        self._cover(item._box())
+        self.look_again(item)
+
+    def drop(self, item):
+        if item in self.all:
+            self.repaint(item)
+            del self.all[item]
+            self._table = None
+
+    def look_again(self, item):
+        """`item` was added, shown or hidden: thousands in a row, when an image opens or the zoomed-out tiles take over."""
+        if item in self.all:
+            self._table = None
+            self.update()
+
+    def _cover(self, box):
+        room = box.adjusted(-self._ROOM, -self._ROOM, self._ROOM, self._ROOM)
+        if not self._rect.contains(room):
+            self.prepareGeometryChange()
+            self._rect = self._rect.united(room)
+
+    def repaint(self, item):
+        views = self.scene().views() if item in self.all else ()
+        if views:
+            m = self._pen_room(views[0].transform())
+            self.update(item._box().adjusted(-m, -m, m, m))
+
+    def changed(self, item):
+        """`item` looks different or is somewhere else (where it was is said before: prepareGeometryChange)."""
+        if item not in self.all:
+            return
+        item._look = None
+        box = item._box()
+        self._cover(box)
+        if self._table is not None:
+            i = self._table[1].get(item)
+            if i is not None:
+                self._table[2][i] = box.getCoords()
+        self.repaint(item)
+
+    def paint(self, painter, option, widget=None):
+        if self._table is None:
+            shown = [it for it in self.all if not sip.isdeleted(it) and it.isVisible()]
+            self._table = (shown, {it: i for i, it in enumerate(shown)},
+                           np.array([it._box().getCoords() for it in shown], dtype=np.float64).reshape(-1, 4))
+        items, _places, boxes = self._table
+        t = painter.worldTransform()
+        m, scale = self._pen_room(t), math.hypot(t.m11(), t.m12()) or 1.0
+        # A view that was moved needs two strips at its edges. The box around both, exposedRect, is the whole view.
+        areas = getattr(widget and widget.parent(), "_to_paint", None) or ()
+        areas = [t.inverted()[0].mapRect(QtCore.QRectF(r)) for r in areas] if 1 < len(areas) < 9 else [option.exposedRect]
+        seen = np.zeros(len(items), bool)
+        for area in areas:
+            x0, y0, x1, y1 = area.adjusted(-m, -m, m, m).getCoords()
+            seen |= (boxes[:, 0] <= x1) & (boxes[:, 2] >= x0) & (boxes[:, 1] <= y1) & (boxes[:, 3] >= y0)
+        painter.setBrush(QtCore.Qt.NoBrush)
+        pen, named, more, draw = None, [], [], painter.drawPolygon
+        for i in np.flatnonzero(seen).tolist():
+            it = items[i]
+            look = it._look
+            if look is None:
+                look = it._find_look()
+            if look is False:
+                more.append(it)
+                continue
+            if look is not pen:
+                painter.setPen(look)
+                pen = look
+            draw(it._polygon if it._pts_np is None else it._display_polygon(scale))
+            if it._show_label:
+                named.append(it)
+        if scale >= EditablePolygonItem._LABEL_SCALE_THRESHOLD:
+            for it in named:
+                it._paint_label(painter, scale)
+        for it in more:                     # over the others: selected, under the mouse, filled, dragged
+            if it._place is not None:
+                painter.save()
+                painter.setTransform(it._place, True)
+            it.paint(painter, option, widget)
+            if it._place is not None:
+                painter.restore()
 
 
 class EditablePointItem(QtWidgets.QGraphicsObject):
@@ -2154,7 +2401,10 @@ class EditablePointItem(QtWidgets.QGraphicsObject):
         # Generous fixed padding: paint() adds a COSMETIC outline (constant
         # device pixels), which in scene units grows as the view zooms out.
         pad = max(50, 8 * max(self._cell_size()))
-        self._cached_brect = full.adjusted(-pad, -pad, pad, pad)
+        box = full.adjusted(-pad, -pad, pad, pad)
+        if self._cached_brect is not None and box != self._cached_brect:
+            self.prepareGeometryChange()    # (as for a polygon)
+        self._cached_brect = box
 
     def _get_res_boost(self):
         """Get resolution boost factor, cached."""
@@ -3817,7 +4067,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
             self._scene.setItemIndexMethod(QtWidgets.QGraphicsScene.NoIndex)
             self._hover_inspect_enabled = True # Keep enabled, just use NoIndex
         else:
-            self._scene.setItemIndexMethod(QtWidgets.QGraphicsScene.BspTreeIndex)
+            index_scene(self._scene)
             self._hover_inspect_enabled = True
 
         # PERFORMANCE: Reuse existing pixmap item if possible instead of scene.clear()
@@ -5373,15 +5623,38 @@ class ImageViewer(QtWidgets.QGraphicsView):
             return False
         return True
 
+    def read_outlines(self, items):
+        """Before `ensure_full_geometry` of many: their files read together (one after the other 300 took seconds)."""
+        owner = self._find_project_owner()
+        names = [item.name for item in items if getattr(item, "is_lod_geometry", False)]
+        if owner is not None and names:
+            from .polygon_lod import materialise_many
+            materialise_many([owner._record_for_item(name, self.image_data.filepath) for name in names])
+
+    _outlines = None
+
+    def _polygon_outlines(self):
+        """The item that paints the polygons of this scene."""
+        try:
+            if self._outlines is not None and self._outlines.scene() is self._scene:
+                return self._outlines
+        except RuntimeError:            # the scene was cleared
+            pass
+        self._outlines = PolygonOutlines()
+        self._scene.addItem(self._outlines)
+        return self._outlines
+
     def add_polygon_to_scene(self, polygon, name="", is_mask_polygon=False, is_lod=False):
         is_rgb = False
         if hasattr(self, 'image_data') and self.image_data is not None and self.image_data.image is not None:
             if len(self.image_data.image.shape) == 3 and self.image_data.image.shape[2] == 3:
                 is_rgb = True
-        polygon_item = EditablePolygonItem(polygon, name, is_rgb, is_mask_polygon=is_mask_polygon)
+        polygon_item = EditablePolygonItem(polygon, name, is_rgb, is_mask_polygon=is_mask_polygon,
+                                           painter=self._polygon_outlines())
         polygon_item.is_lod_geometry = bool(is_lod)
         polygon_item.is_locked = self.global_polygons_locked
         self._scene.addItem(polygon_item)
+        self._lod_refined_sig = self._lod_left = None       # (it has to be looked at too)
         polygon_item.polygon_modified.connect(self.on_polygon_modified)
         self.polygons.append({'polygon': polygon, 'name': name, 'item': polygon_item, 'type': 'polygon', 'is_mask_polygon': is_mask_polygon})
         # PERFORMANCE: Update polygon count for fast panning detection
@@ -5952,19 +6225,21 @@ class ImageViewer(QtWidgets.QGraphicsView):
         """
         owner = self._find_project_owner()
         if owner and hasattr(owner, 'modify_polygon_command') and hasattr(owner, 'undo_stack'):
-             owner.undo_stack.beginMacro("Move Polygons")
-             try:
-                 for item, start_pos, end_pos in changes:
-                     delta = end_pos - start_pos
-                     new_points_scene = item.mapToScene(item.polygon)
-
-                     old_points_scene = QtGui.QPolygonF()
-                     for p in new_points_scene:
-                         old_points_scene.append(p - delta)
-
-                     owner.modify_polygon_command(item, old_points_scene, new_points_scene, viewer=self)
-             finally:
-                 owner.undo_stack.endMacro()
+             # Only the one under the mouse got its real outline before the drag (mousePressEvent). The others can be drawn
+             # from their simplified one, and were saved like that.
+             self.read_outlines([c[0] for c in changes])
+             with owner._outlines_together():
+                 owner.undo_stack.beginMacro("Move Polygons")
+                 try:
+                     for item, start_pos, end_pos in changes:
+                         if not self.ensure_full_geometry(item):
+                             item.setPos(start_pos)         # its file cannot be read: it stays where it was
+                             continue
+                         new_points_scene = item.mapToScene(item.polygon)
+                         owner.modify_polygon_command(item, new_points_scene.translated(start_pos - end_pos),
+                                                      new_points_scene, viewer=self)
+                 finally:
+                     owner.undo_stack.endMacro()
              # Taking this branch SUPPRESSES polygon_modified (see
              # EditablePolygonItem.mouseReleaseEvent's moved_via_undo), which is
              # what would otherwise have dropped the LOD tiles. Without this the
@@ -6374,6 +6649,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
                     (getattr(item, 'display_name', None) or '') in mask_names
                 if item.is_mask_polygon != new_is_mask:
                     item.is_mask_polygon = new_is_mask
+                    item._pen_base = None       # clear the pen cache -- see _ensure_pens
                     item.update()  # Trigger repaint
 
     def clear_polygons(self):
@@ -6967,7 +7243,9 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 self.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, want_smooth)
         except Exception:
             pass
+        self._to_paint = event.region().rects()         # (for PolygonOutlines)
         super().paintEvent(event)
+        self._to_paint = None
 
     # ---- QGIS-style on-the-fly level of detail --------------------------------
     #
@@ -6980,6 +7258,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
     # VIEW to the coarsest level that is still under one device pixel, or to
     # their exact geometry. See ProjectTab._refine_visible_polygon_lod.
     _LOD_REFINE_DEBOUNCE_MS = 150
+    _lod_left = None            # (view, crowns) a pass left over for the next one, see _refine_visible_polygon_lod
 
     def set_lod_refine_callback(self, cb):
         self._lod_refine_callback = cb
@@ -7031,10 +7310,15 @@ class ImageViewer(QtWidgets.QGraphicsView):
             if cont is None:
                 cont = QtCore.QTimer(self)
                 cont.setSingleShot(True)
-                cont.setInterval(15)
-                cont.timeout.connect(self._run_lod_refine)
+                cont.setInterval(30)
+                cont.timeout.connect(self._continue_lod_refine)
                 self._lod_continue_timer = cont
             cont.start()
+
+    def _continue_lod_refine(self):
+        """(Zoomed or moved since: the repaint of the new view has asked for a run of its own, once the view is at rest.)"""
+        if self._view_signature() == self._lod_refined_sig:
+            self._run_lod_refine()
 
     def _deferred_batch_sync(self):
         self._batch_sync_queued = False
@@ -8276,7 +8560,6 @@ class ImageViewer(QtWidgets.QGraphicsView):
                 # Collect items first, then batch-remove with indexing disabled
                 items_to_remove = [it for it in list(sc.items()) if _is_target(it)]
                 if items_to_remove:
-                    old_idx = sc.itemIndexMethod()
                     sc.setItemIndexMethod(QtWidgets.QGraphicsScene.NoIndex)
                     try:
                         for it in items_to_remove:
@@ -8285,7 +8568,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
                             except Exception:
                                 pass
                     finally:
-                        sc.setItemIndexMethod(old_idx)
+                        index_scene(sc)
 
                 # Single scene invalidation after all removals
                 try:
@@ -9434,7 +9717,7 @@ class _ZoomBar(QtWidgets.QFrame):
                 # 1. Store the new center from source
                 cls._store_scroll_position(source_viewer)
                 center_norm = cls._fixed_center_norm
-                cls._align_anchor_from(source_viewer)   # viewer alignment: where it looks
+                aligned = cls._align_anchor_from(source_viewer)   # viewer alignment: where it looks (once for all)
                 
                 if not center_norm:
                     return
@@ -9445,7 +9728,7 @@ class _ZoomBar(QtWidgets.QFrame):
                 for viewer in cls._get_all_viewers():
                     if viewer == source_viewer:
                         continue
-                    if cls._pose_aligned(source_viewer, viewer):
+                    if aligned and cls._pose_from_anchor(viewer):
                         continue                 # aligned: the same ground
                     try:
                         img_rect = viewer._get_image_rect()
@@ -9547,8 +9830,7 @@ class _ZoomBar(QtWidgets.QFrame):
         if _ZoomBar._zoom_sync_enabled:
             _ZoomBar._fixed_zoom = zoom_factor / self._view.fix_scale
             _ZoomBar._store_scroll_position(self._view)
-            _ZoomBar._align_anchor_from(self._view)  # viewer alignment: where it looks
-            
+        aligned = _ZoomBar._align_anchor_from(self._view)  # viewer alignment: where it looks (once for all)
         center_norm = _ZoomBar._fixed_center_norm
         
         _ZoomBar._syncing = True
@@ -9575,7 +9857,7 @@ class _ZoomBar(QtWidgets.QFrame):
                 try:
                     if sip.isdeleted(viewer): continue
                     
-                    if _ZoomBar._pose_aligned(self._view, viewer):
+                    if aligned and _ZoomBar._pose_from_anchor(viewer):
                         continue                 # aligned: the same ground
                     # Suppress sync timer to prevent infinite ping-pong loops
                     viewer._suppress_sync = True

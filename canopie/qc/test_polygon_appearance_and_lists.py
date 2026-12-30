@@ -14,6 +14,10 @@ ML manager.
   open Polygon Manager and ML manager; Ctrl adds to the selection.
 * The ML manager opens non-modal (the canvas stays usable), one per tab.
 """
+import os
+
+import matplotlib
+import numpy as np
 import pytest
 from PyQt5 import QtCore, QtGui, QtWidgets
 
@@ -69,28 +73,66 @@ def _screen_px(view_scale):
     return font_px * painter_scale * view_scale       # device pixels
 
 
-@pytest.mark.parametrize("zoom", [0.5, 1.0, 8.0, 50.0, 800.0])
-def test_screen_labels_keep_their_size_at_any_zoom(zoom):
+@pytest.fixture
+def font(qapp):
+    """(Qt's "offscreen" screen has none on Windows)"""
+    n = QtGui.QFontDatabase.addApplicationFont(os.path.join(matplotlib.get_data_path(), "fonts", "ttf", "DejaVuSans.ttf"))
+    yield
+    QtGui.QFontDatabase.removeApplicationFont(n)
+
+
+def _painted(view_scale, at=(20.3, 200.2), as_text=False):
+    """A name as it comes on screen at this zoom: (its place and size in pixels, its pixels as blue, green, red, opaque)."""
+    img = QtGui.QImage(300, 300, QtGui.QImage.Format_ARGB32_Premultiplied)
+    img.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(img)
+    p.translate(*at)
+    if as_text:
+        p.translate(6, -4)
+        iv._draw_label_text(p, _Item.label_text, QtGui.QColor(POLYGON_STYLE["label_color"]))
+    else:
+        p.scale(view_scale, view_scale)
+        iv.draw_item_label(_Item(), p, QtCore.QPointF(0, 0), view_scale)
+    p.end()
+    b = img.constBits()
+    b.setsize(img.byteCount())
+    a = np.frombuffer(b, np.uint8).reshape(300, 300, 4).astype(int)
+    y, x = np.nonzero(a[:, :, 3])
+    return (x.min(), y.min(), np.ptp(x) + 1, np.ptp(y) + 1), a[a[:, :, 3] > 0]
+
+
+@pytest.mark.parametrize("zoom", [0.36, 0.5, 8.0, 50.0, 800.0])
+def test_screen_labels_keep_their_size_at_any_zoom(font, zoom):
     assert POLYGON_STYLE["label_mode"] == "screen"
-    assert _screen_px(zoom) == pytest.approx(POLYGON_STYLE["label_px"], rel=0.01), (
-        f"at zoom {zoom} the label is {_screen_px(zoom):.0f} px on screen")
+    (x, y, w, h), _ink = _painted(zoom)
+    assert (x, y, w, h) == _painted(1.0)[0]
+    assert 20 <= x <= 30 and 180 <= y < y + h <= 202 and 0.6 * POLYGON_STYLE["label_px"] < h < 1.5 * POLYGON_STYLE["label_px"]
+
+
+@pytest.mark.parametrize("at", [(20, 200), (20.4, 200.4), (20.6, 200.6), (20.9, 200.1)])
+def test_the_picture_of_a_name_lies_where_its_text_would(font, at):
+    assert _painted(3.0, at)[0] == _painted(3.0, at, as_text=True)[0]
+
+
+def test_a_label_shown_when_zoomed_far_out_stays_in_its_room(font):
+    """(Of a polygon that is selected or under the mouse.) It gets smaller, or it would be cut off."""
+    assert _painted(0.35 / 2)[0][2] < 0.65 * _painted(1.0)[0][2]
 
 
 def test_old_labels_grew_with_zoom_and_zoom_mode_still_does():
     apply_polygon_style(dict(POLYGON_STYLE, label_mode="zoom"), save=False)
     assert _screen_px(50.0) >= 14 * 50 * 0.99, "zoom mode must keep the old scene-unit size"
-    apply_polygon_style(dict(POLYGON_STYLE, label_mode="screen"), save=False)
-    assert _screen_px(50.0) == pytest.approx(14, rel=0.01)
 
 
-def test_label_colour_and_size_follow_the_style():
-    apply_polygon_style(dict(POLYGON_STYLE, label_px=22, label_color="#00ff00", label_halo=False), save=False)
-    p = _RecordingPainter()
-    iv.draw_item_label(_Item(), p, QtCore.QPointF(0, 0), 3.0)
-    font_px, sc, color = p.drawn[-1]
-    assert font_px * sc * 3.0 == pytest.approx(22, rel=0.01)
-    assert color == "#00ff00"
-    assert len(p.drawn) == 1, "no halo passes when the halo is off"
+def test_label_colour_and_size_follow_the_style(font):
+    apply_polygon_style(dict(POLYGON_STYLE, label_color="#00ff00", label_halo=False), save=False)
+    (_x, _y, w, h), ink = _painted(3.0)
+    assert (ink[:, 0] == 0).all() and (ink[:, 2] == 0).all() and (ink[:, 1] == ink[:, 3]).all(), "green, and no halo when it is off"
+    apply_polygon_style(dict(POLYGON_STYLE, label_px=28), save=False)
+    (_x, _y, w2, h2), _ink = _painted(3.0)
+    assert w2 == pytest.approx(2 * w, rel=0.08) and h2 == pytest.approx(2 * h, abs=3)
+    apply_polygon_style(dict(POLYGON_STYLE, label_halo=True), save=False)
+    assert (_painted(3.0)[1][:, 1] < 60).any(), "the dark halo"
 
 
 @pytest.fixture
@@ -123,9 +165,9 @@ def test_style_reaches_outline_pens_and_label_space(viewer):
 
     it.show_label = True
     it._update_bounding_rect()
-    small = it.boundingRect()
+    small = it._box()               # (what is painted again when it changes; boundingRect() is for the mouse)
     apply_polygon_style(dict(POLYGON_STYLE, label_px=40), save=False)
-    big = it.boundingRect()
+    big = it._box()
     assert big.height() > small.height(), "a bigger label must reserve more space (or it is clipped)"
 
 

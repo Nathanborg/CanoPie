@@ -65,7 +65,7 @@ def _no_file_basicConfig(*args, **kwargs):
 logging.basicConfig = _no_file_basicConfig
 
 from .image_viewer import (ImageViewer, EditablePolygonItem, EditablePointItem, _ZoomBar, image_points_to_scene,
-                           qpolygonf_from_xy, ring_array, xy_from_qpolygonf)
+                           index_scene, qpolygonf_from_xy, ring_array, xy_from_qpolygonf)
 from .image_editor_dialog import ImageEditorDialog
 from .polygon_manager import PolygonManager, look_again, norm_fp
 from .machine_learning_manager import MachineLearningManager, AnalysisOptionsDialog, RootOffsetDialog
@@ -8953,7 +8953,6 @@ class ProjectTab(QtWidgets.QWidget):
             
             # Disable Scene Indexing and Updates for massive performance boost during add
             scene = getattr(viewer, "_scene", None)
-            old_idx_method = scene.itemIndexMethod() if scene else None
             old_update_mode = viewer.viewportUpdateMode() if hasattr(viewer, "viewportUpdateMode") else None
 
             viewer.blockSignals(True)
@@ -9261,24 +9260,14 @@ class ProjectTab(QtWidgets.QWidget):
                 t_draw = time.perf_counter() - t0
                 
                 if scene:
-                    if old_idx_method is not None:
-                        # Restore whatever the scene had. NoIndex is used only
-                        # DURING the bulk add above (where it avoids per-insert
-                        # tree maintenance); it is the wrong steady state,
-                        # because every viewport repaint and every hit-test then
-                        # costs a linear scan of the whole scene.
-                        #
-                        # An earlier revision of this line forced NoIndex
-                        # permanently above 1000 items, on the theory that the
-                        # BspTree rebuild was what made large imports slow.
-                        # Measured, that theory is wrong: building the tree for
-                        # 3000 items costs 3.5 ms and for 6000 items 16.7 ms
-                        # (negligible), while NoIndex makes viewport queries
-                        # 2.7x SLOWER at 3000 items. The real cost was the
-                        # inflated item boundingRect -- see
-                        # EditablePolygonItem._invalidate_geometry_cache.
-                        scene.setItemIndexMethod(old_idx_method)
+                    # NoIndex is used only DURING the bulk add above (where it
+                    # avoids per-insert tree maintenance); it is the wrong
+                    # steady state, because every viewport repaint and every
+                    # hit-test then costs a linear scan of the whole scene.
+                    # Building the tree for 3000 items costs 3.5 ms, for 6000
+                    # items 16.7 ms.
                     scene.blockSignals(False)
+                    index_scene(scene)
                 
                 if old_update_mode is not None and hasattr(viewer, "setViewportUpdateMode"):
                     viewer.setViewportUpdateMode(old_update_mode)
@@ -11012,7 +11001,10 @@ class ProjectTab(QtWidgets.QWidget):
             if not polygons:
                 continue
 
+            source_viewer.read_outlines(polygons)
             for polygon_item in polygons:
+                if not source_viewer.ensure_full_geometry(polygon_item):
+                    continue                # (its file cannot be read; drawn, it is only its simplified outline)
                 # Source scene points - must use mapToScene to get actual scene coordinates
                 # because polygon_item.polygon contains LOCAL coordinates, and the item
                 # may have been moved (which changes its scene position but not its local polygon)
@@ -12797,7 +12789,7 @@ class ProjectTab(QtWidgets.QWidget):
                     QtWidgets.QApplication.processEvents()
                 except Exception:
                     pass
-            if done_count >= total:
+            if done_count >= total or stop_event.is_set():     # (the next root does not wait for all that a cancelled one still reads)
                 finalize()
 
         finalized = {"done": False}
@@ -25081,14 +25073,13 @@ class ProjectTab(QtWidgets.QWidget):
                 # taken away sent its own, which walks every crown: 6 of the
                 # 10 s of "Delete all selected" with 3,500 of them)
                 if items_to_remove:
-                    old_idx = sc.itemIndexMethod()
                     sc.setItemIndexMethod(_QtW.QGraphicsScene.NoIndex)
                     try:
                         with viewer.bulk_selection() if hasattr(viewer, 'bulk_selection') else nullcontext():
                             for it in items_to_remove:
                                 sc.removeItem(it)
                     finally:
-                        sc.setItemIndexMethod(old_idx)
+                        index_scene(sc)
 
                 if hasattr(viewer, 'polygons'):
                     # By the removed ITEMS, not only by p['name']: a record's
@@ -30576,15 +30567,8 @@ class ProjectTab(QtWidgets.QWidget):
                 pass
             
         # Map scene points directly back to image coordinates for storage
-        old_img_pts = []
-        for p in old_points:
-            ip = self.scene_to_image_coords(viewer, p)
-            old_img_pts.append((float(ip.x()), float(ip.y())))
-
-        new_img_pts = []
-        for p in new_points:
-            ip = self.scene_to_image_coords(viewer, p)
-            new_img_pts.append((float(ip.x()), float(ip.y())))
+        old_img_pts, new_img_pts = (self._scene_to_image_xy(viewer, [(p.x(), p.y()) for p in points])
+                                    for points in (old_points, new_points))
 
         label = getattr(item, "name", "") or ""
         group_name = label # Simplify
@@ -32791,7 +32775,7 @@ class ProjectTab(QtWidgets.QWidget):
 
     #: GUI time one refine pass may take; the viewer schedules another pass when
     #: it runs out, so a dense view refines progressively instead of stalling.
-    _LOD_REFINE_TIME_BUDGET_S = 0.040
+    _LOD_REFINE_TIME_BUDGET_S = 0.015
     #: Sidecar reads in flight at once. Reads run on a small thread pool, like
     #: QGIS fetching features off the render thread: on Windows each open() of
     #: a fresh sidecar measured ~5.5 ms (1.1 s of a 1.6 s pass for 205 crowns
@@ -32864,7 +32848,6 @@ class ProjectTab(QtWidgets.QWidget):
         img = getattr(idata, "image", None)
         img_w = int(img.shape[1]) if getattr(img, "ndim", 0) >= 2 else 0
 
-        view_rect = viewer.mapToScene(viewer.viewport().rect()).boundingRect()
         editing = getattr(viewer, "_vertex_editing_item", None)
         ov = polygon_lod.OVERVIEW_LEVEL
         deadline = _time.perf_counter() + self._LOD_REFINE_TIME_BUDGET_S
@@ -32881,12 +32864,24 @@ class ProjectTab(QtWidgets.QWidget):
                     logging.debug("[polygon_lod] background read of %s failed: %s", src, e)
                     r.materialise_from(None)
         swapped = 0
-        more = False
-        for it in viewer._scene.items(view_rect, QtCore.Qt.IntersectsItemBoundingRect):
+        # All crowns in view once, then those the pass before left over: out of time, or their file still being read. All
+        # of them again in every pass, for 25 passes, was more than half of the work.
+        view = viewer._view_signature()
+        seen, todo = viewer._lod_left or (None, ())
+        if seen != view:
+            rect = viewer.mapToScene(viewer.viewport().rect()).boundingRect()
+            todo = [(it, None) for it in viewer._scene.items(rect, QtCore.Qt.IntersectsItemBoundingRect)]
+        left = []
+        for n, (it, src) in enumerate(todo):
+            if src in pending:
+                left.append((it, src))
+                continue
             if _time.perf_counter() > deadline:
-                more = True
+                left.extend(todo[n:])
                 break
             if not isinstance(it, EditablePolygonItem) or not getattr(it, "is_lod_geometry", False):
+                continue
+            if sip.isdeleted(it) or it.scene() is not viewer._scene:
                 continue
             if it is editing or getattr(it, "is_moving", False) or not it.isVisible():
                 continue
@@ -32947,7 +32942,7 @@ class ProjectTab(QtWidgets.QWidget):
                     src = rec.source_path
                     if src not in pending and len(pending) < self._LOD_IO_MAX_PENDING:
                         pending[src] = (pool.submit(polygon_lod.read_sidecar, src), rec)
-                    more = True
+                    left.append((it, src))
                     continue
                 full = rec.get('points') or []                       # in memory by now
                 if not full:
@@ -32973,9 +32968,9 @@ class ProjectTab(QtWidgets.QWidget):
             # The zoomed-out tiles are NOT invalidated: a refined crown is the
             # same outline with more vertices, invisible at tile scale, and
             # rebuilding the tiles on every zoom-in would make zooming out slow.
-            logging.debug("[polygon_lod] refined %d crown(s) in view%s", swapped,
-                          " (more pending)" if more else "")
-        return more
+            logging.debug("[polygon_lod] refined %d crown(s) in view, %d left", swapped, len(left))
+        viewer._lod_left = (view, left) if left else None
+        return bool(left)
 
     def _image_points_to_scene_polygon(self, viewer, polygon_data, pts):
         """Image-space points -> scene QPolygonF, matching load_polygons."""
@@ -36730,20 +36725,12 @@ class ProjectTab(QtWidgets.QWidget):
                     stops[v] = stop
                     return
 
-            sc = getattr(v, "scene", lambda: None)()
-            old_index = sc.itemIndexMethod() if sc else None
             old_mode  = v.viewportUpdateMode() if hasattr(v, "viewportUpdateMode") else None
             try:
-                if sc: sc.setItemIndexMethod(QtWidgets.QGraphicsScene.NoIndex)
                 if hasattr(v, "setViewportUpdateMode"):
                     v.setViewportUpdateMode(QtWidgets.QGraphicsView.NoViewportUpdate)
                 self.load_polygons(v, idata, ax_cfg=(getattr(idata, '_ax_cfg', None) or getattr(idata, 'ax_cfg', None)))
             finally:
-                try:
-                    if sc and old_index is not None:
-                        sc.setItemIndexMethod(old_index)
-                except Exception:
-                    pass
                 try:
                     if hasattr(v, "setViewportUpdateMode") and old_mode is not None:
                         v.setViewportUpdateMode(old_mode)

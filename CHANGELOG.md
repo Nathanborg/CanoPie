@@ -211,6 +211,21 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   changed are written, and the list a little later, in the background. In that project a refresh shows the image after
   0.2 s (it was 1 to 7 s), and Ctrl+Q, the automatic save and the way to the next root no longer stop the window for 5 s
   or more after an edit.
+- **Zooming and moving over an image with polygons is fluid.** Each polygon was drawn by itself, and every step of the
+  wheel asked all of them where they are. On a hyperspectral image with 1,307 crowns a step showed after 30 to 220 ms, and
+  the window stood still again and again while zooming in; now after about 15 ms, with hardly a stop. The outlines are drawn as
+  before, but a selected polygon lies over the others, so that a selection is seen also when zoomed far out. With *Show
+  Labels* on, the names lie over all outlines, and a step takes a quarter of the time (100 ms with 1,307 names before).
+- **Crowns dragged together, and polygons copied to the next tab, keep their whole outline.** Zoomed out, a polygon is
+  drawn with fewer points. Only the one under the mouse was saved with its real outline; those selected with it, and every
+  polygon copied to the next tab, were saved as they were drawn, and Ctrl+Z did not bring the points back. Letting go of
+  300 crowns takes half a second now; it held the window for 4.
+- **A polygon used as a mask gets its colour at once**, not at the next refresh.
+- **CanoPie is no longer gone without a message when another root is asked for while a project still opens.** An image
+  loader stopped halfway said twice that it was done.
+- **CanoPie no longer ends without a message while GeoTIFFs load, under Python 3.10 or 3.11.** The newest pyproj for
+  these (3.7) used memory it had freed when an image loader asked it a second time, for example about images in two
+  coordinate systems. The Windows app has a pyproj without this fault.
 - **The outlines of the polygons appear sooner.** The windows of a root were filled side by side, so all of them stood
   empty until the end; now one after the other, the one under the mouse first, and each outline takes about half the
   work. With 15,300 outlines in eight windows, the last is complete after 4 to 9 s (it was 7 to 24 s) and CanoPie

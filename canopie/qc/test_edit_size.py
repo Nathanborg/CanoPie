@@ -419,6 +419,53 @@ def test_esc_after_several_were_moved_keeps_the_move(reopened):
         assert np.allclose(_middle(after[g]), _middle(moved[g]), atol=1e-6)
 
 
+def test_crowns_dragged_along_keep_their_whole_outline(reopened, tmp_path):
+    """Only the crown under the mouse got its real outline before a drag. Those selected with it were saved as they were
+    drawn, simplified: of 40 crowns of a hyperspectral image dragged together 12 lost points, for good. One whose file
+    cannot be read stays where it was."""
+    pt, v, fp, stored = reopened
+    before = stored()
+    gone = next((tmp_path / "polygons").glob("crown07_*"))
+    gone.rename(gone.with_suffix(".away"))
+    _select_all(v)
+    items = {i.name: i for i in v.get_all_polygons()}
+    c = QtCore.QPointF(v.mapFromScene(items["crown00"].mapToScene(items["crown00"].polygon).boundingRect().center()))
+    _drag(v, c, c + QtCore.QPointF(30, 0))
+    assert items["crown07"].pos().isNull() and not items["crown06"].pos().isNull()
+    gone.with_suffix(".away").rename(gone)
+    moved = stored()
+    way = moved["crown00"][0] - before["crown00"][0]
+    assert way[0] > .5
+    for g in before:
+        assert moved[g].shape == before[g].shape, "%s has another outline" % g
+        assert np.allclose(moved[g] - before[g], (0, 0) if g == "crown07" else way, atol=1e-6), g
+    pt.undo()
+    after = stored()
+    assert all(np.allclose(after[g], before[g], atol=1e-6) for g in before)
+
+
+def test_a_copy_to_the_next_tab_has_the_whole_outlines(reopened, viewer_factory, monkeypatch):
+    """It got them as they are drawn, simplified."""
+    pt, v, _fp, stored = reopened
+    w = viewer_factory()
+    w.image_data = v.image_data
+    w.set_image(v._image.pixmap())
+    nxt = QtWidgets.QWidget()
+    nxt.project_name, nxt.all_polygons = "next", {}
+    nxt.viewer_widgets = [{"viewer": w, "image_data": w.image_data}]
+
+    class Tabs(QtWidgets.QTabWidget):
+        indexOf, count, widget = (lambda self, _tab: 0), (lambda self: 2), (lambda self, _i: nxt)
+    monkeypatch.setattr(pt, "tab_widget", Tabs())
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", staticmethod(lambda *a, **k: QtWidgets.QMessageBox.Yes))
+    pt.copy_polygons_to_next_tab()
+    want = stored()
+    assert len(want) == 12 and set(nxt.all_polygons) == set(want) == {i.name for i in w.get_all_polygons()}
+    for g, on_images in nxt.all_polygons.items():
+        (rec,) = on_images.values()
+        assert np.shape(rec["points"]) == want[g].shape and np.allclose(rec["points"], want[g], atol=1e-6), g
+
+
 def test_a_resize_of_many_writes_each_file_once(reopened, monkeypatch):
     """Each was written twice, one after the other, with the window standing still: 20 s for 3,500."""
     from canopie import polygon_lod

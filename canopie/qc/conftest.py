@@ -9,10 +9,13 @@ this environment, so forcing a platform override here would be an untested
 behavior change, not a fix for an actual problem. If a future environment
 needs it, set the env var before the test process starts rather than here.
 """
+import contextlib
+import functools
 import os
 import shutil
 import sys
 import tempfile
+import weakref
 
 import pytest
 from PyQt5 import QtCore, QtWidgets
@@ -174,6 +177,7 @@ def qapp():
     from ..app import use_pyqt_qt_plugins
     use_pyqt_qt_plugins()                    # a full opencv-python on Linux (see canopie/app.py)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["canopie-qc"])
+    _exit_status["app"] = app                # kept until os._exit: PyQt crashes while it frees it with windows still alive
     yield app
 
 
@@ -234,6 +238,28 @@ def _never_ask_for_exiftool(monkeypatch):
     configured exiftool (CI) that file dialog blocked forever. Whether exiftool
     is installed must not decide whether a test can finish."""
     monkeypatch.setattr(project_tab_module.ProjectTab, "_exiftool_prompt_declined", True, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _tabs_a_test_leaves_are_quiet(monkeypatch):
+    """The timers of a project tab stop with the test that made it.
+
+    In the app they are long done when a closed tab is cleared. Between two tests no event loop runs: the garbage
+    collection, in whichever thread it came, emptied the function that such a tab's waiting "load the polygons" timer
+    was to call, and the next processEvents() ended the whole run (exit code 0xC0000409, no message)."""
+    made, init = [], project_tab_module.ProjectTab.__init__
+
+    @functools.wraps(init)
+    def noted(self, *args, **kw):
+        init(self, *args, **kw)
+        made.append(weakref.ref(self))
+    monkeypatch.setattr(project_tab_module.ProjectTab, "__init__", noted)
+    yield
+    for tab in filter(None, [ref() for ref in made]):
+        with contextlib.suppress(RuntimeError):         # (Qt has deleted it)
+            for timer in tab.findChildren(QtCore.QTimer):
+                timer.stop()
+                timer.blockSignals(True)                # (images still being read start it again)
 
 
 @pytest.fixture(autouse=True)

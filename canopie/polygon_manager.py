@@ -62,6 +62,7 @@ logging.basicConfig = _no_file_basicConfig
 from .machine_learning_manager import MachineLearningManager
 from .loaders import ImageProcessor
 from . import own_window, polygon_lod
+from .image_viewer import index_scene
 
 from .utils import *
 
@@ -4846,7 +4847,7 @@ class PolygonManager(QtWidgets.QDialog):
         #
         # Pre-build name-to-item index per viewer for O(1) duplicate removal,
         # avoiding an O(N * M) scene item scan per imported feature.
-        touched = {}   # id(viewer) -> (viewer, scene, old_idx_method, existing_by_name)
+        touched = {}   # id(viewer) -> (viewer, scene, existing_by_name, old_vp_mode)
         added = 0
         skipped = 0
         for group_name, file_dict in imported_data.items():
@@ -4887,7 +4888,6 @@ class PolygonManager(QtWidgets.QDialog):
 
                     if id(viewer) not in touched:
                         scene = getattr(viewer, "_scene", None)
-                        old_idx = scene.itemIndexMethod() if scene else None
                         viewer.blockSignals(True)
                         if scene:
                             scene.blockSignals(True)
@@ -4914,9 +4914,9 @@ class PolygonManager(QtWidgets.QDialog):
                                 nm = getattr(item, "name", None)
                                 if nm:
                                     existing_by_name.setdefault(nm, []).append(item)
-                        touched[id(viewer)] = (viewer, scene, old_idx, existing_by_name, old_vp_mode)
+                        touched[id(viewer)] = (viewer, scene, existing_by_name, old_vp_mode)
                     else:
-                        existing_by_name = touched[id(viewer)][3]
+                        existing_by_name = touched[id(viewer)][2]
 
                     try:
                         # O(1) removal of every existing item with this name.
@@ -4954,7 +4954,7 @@ class PolygonManager(QtWidgets.QDialog):
                             "[ImportShapefile] Failed to draw '%s' onto open viewer for %s: %s",
                             group_name, os.path.basename(filepath), e)
 
-        for viewer, scene, old_idx, _, old_vp_mode in touched.values():
+        for viewer, scene, _, old_vp_mode in touched.values():
             # Same-group items replaced above were taken out of the scene but
             # not out of viewer.polygons, which feeds the zoomed-out tiles.
             try:
@@ -4964,13 +4964,10 @@ class PolygonManager(QtWidgets.QDialog):
                 logging.debug("[ImportShapefile] pruning replaced records failed: %s", e)
             try:
                 if scene is not None:
-                    # Restore the pre-batch index method. NoIndex is only for
-                    # the add loop itself -- as a steady state it makes every
-                    # repaint and hit-test a linear scan. See the matching
-                    # comment in ProjectTab.load_polygons.
-                    if old_idx is not None:
-                        scene.setItemIndexMethod(old_idx)
+                    # NoIndex is only for the add loop itself -- as a steady
+                    # state it makes every repaint and hit-test a linear scan.
                     scene.blockSignals(False)
+                    index_scene(scene)
                 viewer.blockSignals(False)
                 if old_vp_mode is not None:
                     viewer.setViewportUpdateMode(old_vp_mode)

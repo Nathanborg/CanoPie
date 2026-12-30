@@ -272,6 +272,25 @@ filter's colours at the end. An `EditablePolygonItem` is made 15,000 times in a 
 A record that was read keeps its coarse outline for this until its points are replaced (`rec.display_holds`): replace the
 list of points, never change it in place.
 
+**Painting them.** One item, `image_viewer.PolygonOutlines`, paints all polygons of a viewer in one call; an
+`EditablePolygonItem` in a viewer paints nothing (`ItemHasNoContents`). In a hyperspectral scene all 1,300 crowns are in
+view at any zoom, and an item that paints itself costs ~45 us a frame. So Qt does not repaint a polygon by itself any
+more: whatever changes how one looks must go through `update()`, `prepareGeometryChange()` or `itemChange`, which tell the
+painter. Set `_pen_base = None` before `update()` when the colour changes. `boundingRect()` is the outline alone, for the
+mouse; what is painted again is `_box()`, with the label. A name is drawn as text once, and its picture used from then on
+(`_label_picture`); the names come after all outlines. A view that is moved paints only the crowns in the two strips that
+came into it (`ImageViewer._to_paint`). After adding or removing many items without an index call `index_scene(scene)`,
+never `setItemIndexMethod` alone: a new index does not know how large the scene is, and every move of the mouse then asks
+every crown.
+
+A refine pass (`_refine_visible_polygon_lod`, 15 ms) looks at all crowns in view once; the next passes take what it left
+(`viewer._lod_left`), and stop when the view has moved on.
+
+**What is drawn is not what may be saved.** With `is_lod_geometry` an item holds a simplified outline. Whoever stores or
+copies the outline of an item calls `ImageViewer.ensure_full_geometry(item)` first (for many, `read_outlines(items)` before
+that) and leaves the item out when it says False. That goes for those that only move along with the one under the mouse
+too (`handle_undoable_move_batch`).
+
 **Many polygons at once.** What changes many outlines does it in `ProjectTab._outlines_together()` (drawn and saved
 together, at its end), what deletes many in `_bulk_polygon_delete()`, and what selects many in
 `ImageViewer.bulk_selection()` (one `selectionChanged`, whose handler looks at every crown). Undo and redo go through
@@ -538,6 +557,17 @@ paths too: `_images_moved` takes them along when the folder is changed.
   the worker. A class made there is garbage as soon as its worker is done; when Python cleans up before a queued
   message of it was delivered, the delivery is an access violation, with nothing but `processEvents` in the trace (the
   slider's thumbnails: `_ThumbWorker`, `test_remove_image.py`).
+- **A loader says `done_one` once.** The progress window of a project that opens handles events while it is counted
+  (`QProgressDialog.setValue()` of a modal window does that), so a second one of the same loader is answered inside the
+  first, and with it the end of the loader's signals object, whose thread is already gone. PyQt then frees the hidden
+  receiver of the signal twice: `abort()` in `QObject::~QObject`, no Python line, no message. Holds for any object that
+  ends in another thread and sends one signal more than once to a slot that runs the event loop.
+  After a cancel (`stop_event`) the first `done_one` ends the load, so the next root does not wait for images the
+  cancelled one still reads (`load_image_group`, `test_root_slider.py`).
+- **An image loader does not ask pyproj itself** (`shapefile_io._asked_by_python`). A thread of Qt's pool loses Python's
+  side of it after every job. pyproj 3.7, the newest for Python 3.10 and 3.11, frees its context with that and keeps the
+  pointer for the thread: the next question from there is an access violation. What runs in a `QRunnable` asks through
+  `wkt_for_epsg` or `_crs_by_name`, or wraps its question the same way. A `QThread` that runs once may ask by itself.
 
 ## Performance & caching
 
