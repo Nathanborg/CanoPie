@@ -33,6 +33,10 @@ Pieces
   never written into the code: it comes from the pointer file or from the
   environment variable named there (default ``CANOPIE_GDRIVE_API_KEY``), and
   it is masked in every name, message and log line.
+* Links whose real address is temporary: OneDrive / SharePoint share links, and
+  the satellite images of the Microsoft Planetary Computer, which need a
+  signature that lasts 45 minutes. The pointer keeps the lasting link; the
+  address is asked for when the file is opened, and again when it expires.
 
 Not covered: OAuth sign-in, EXIF (exiftool needs a local file), and exporting
 from a remote image -- those paths raise :func:`not_supported_message`.
@@ -52,6 +56,9 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from functools import partial
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 __all__ = [
@@ -69,6 +76,9 @@ __all__ = [
     "set_default_api_key",
     "onedrive_kind",
     "resolve_onedrive",
+    "PLANETARY_ACCOUNTS",
+    "planetary_link",
+    "resolve_planetary",
     "add_progress_listener",
     "remove_progress_listener",
     "default_api_key",
@@ -122,7 +132,8 @@ class HostUnreachable(RemoteError):
 
 
 class _Expired(RemoteError):
-    """A temporary download address (OneDrive / SharePoint) stopped working."""
+    """A temporary download address (OneDrive / SharePoint, a signed link of the
+    Planetary Computer) stopped working."""
 
 
 # --------------------------------------------------------------------------
@@ -136,6 +147,13 @@ _SECRET_QUERY_RE = re.compile(
 def redact(text):
     """``text`` with API keys / tokens in URL query strings masked."""
     return _SECRET_QUERY_RE.sub(r"\1***", str(text))
+
+
+def _redact_record(record):
+    """A log filter: urllib3 writes the address of a request that it tries again
+    into the log, with the key or signature in it."""
+    record.msg, record.args = redact(record.getMessage()), None
+    return True
 
 
 def not_supported_message(what, path):
@@ -182,7 +200,7 @@ def write_pointer(path, url, *, size=None, auth=None, **extra):
     ``{"api_key": "..."}`` (key stored in the pointer -- it then travels with
     the project folder), or ``{"bearer_token_env": "NAME"}`` (an
     ``Authorization: Bearer`` token from the environment)."""
-    ptr = {"canopie_cogref": POINTER_VERSION, "url": str(url)}
+    ptr = {"canopie_cogref": POINTER_VERSION, "url": planetary_link(url) or str(url)}
     if size is not None:
         ptr["size"] = int(size)
     if auth:
@@ -349,6 +367,78 @@ def resolve_onedrive(url, kind, headers=None):
                        "; ".join(tried) or "nothing answered"))
 
 
+# --------------------------------------------------------------------------
+# Microsoft Planetary Computer: satellite images behind signed links
+# --------------------------------------------------------------------------
+
+#: The storage accounts (<account>.blob.core.windows.net) that it signs for, and
+#: what they hold (File > Add Remote Images lists it). For another product add
+#: its account; a link to any other account is read as it is.
+PLANETARY_ACCOUNTS = {
+    "landsateuwest": "Landsat C2",
+    "sentinel2l2a01": "Sentinel-2 L2A",
+    "hls2euwest": "HLS v2 (Landsat and Sentinel-2 harmonized)",
+    "sentinel1euwestrtc": "Sentinel-1 RTC",
+    "modiseuwest": "MODIS",
+    "astersa": "ASTER L1T",
+    "elevationeuwest": "Copernicus DEM",
+    "pceo": "ALOS PALSAR mosaic",
+    "ai4edataeuwest": "ESA WorldCover",
+}
+#: Its signing service (free, no login); a module constant so the QC suite can
+#: point it at a local stand-in.
+PLANETARY_SIGN = "https://planetarycomputer.microsoft.com/api/sas/v1/sign"
+#: A new signature is asked for this long before the old one expires.
+SIGN_MARGIN_S = 120.0
+_PLANETARY_RE = re.compile(r"(?i)^https?://([a-z0-9]+)\.blob\.core\.windows\.net(?::443)?(/[^?#]*)")
+_SIGNED = {}                    # unsigned link -> (signed address, until when)
+
+
+def planetary_link(url):
+    """The link of a Planetary Computer file without its signature, if it has
+    one: the same for every link to that file, and what a pointer keeps. None
+    for any other link."""
+    m = _PLANETARY_RE.match(str(url).strip())
+    if m is None or m.group(1).lower() not in PLANETARY_ACCOUNTS:
+        return None
+    return "https://{}.blob.core.windows.net{}".format(m.group(1).lower(), m.group(2))
+
+
+def resolve_planetary(url, label=None, refused=None):
+    """``(address, until)``: the signed address of an unsigned Planetary Computer
+    link, and when (time.monotonic) to ask for the next one. Whoever reads the
+    file gets the same signature until then, unless it is the one that the
+    server ``refused``."""
+    signed, until = _SIGNED.get(url, (None, 0.0))
+    if signed and signed != refused and time.monotonic() < until:
+        return signed, until
+    why = None
+    try:
+        resp = http_get(PLANETARY_SIGN, params={"href": url}, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
+        try:
+            answer = dict(resp.json())
+        except (TypeError, ValueError):                 # a web page, say
+            answer = {}
+        if resp.status_code != 200 or not answer.get("href"):
+            why = "HTTP {} {}".format(resp.status_code, answer.get("error") or resp.reason)
+        if resp.status_code == 429 or resp.status_code >= 500:
+            with _HOSTS_LOCK:                           # the tiles behind this one need not ask as well
+                _OUTAGES[urlsplit(PLANETARY_SIGN).netloc] = time.monotonic() + OUTAGE_S, why
+    except Exception as exc:
+        why = failure_reason(exc)
+    if why:
+        raise RemoteError("{}: the Planetary Computer did not sign the link, and without that the file "
+                          "cannot be read ({})".format(label or _name_from_url(url), redact(why)))
+    try:                                                # by the service's clock: this computer's may be hours off
+        life = (datetime.fromisoformat(answer["msft:expiry"].replace("Z", "+00:00"))
+                - parsedate_to_datetime(resp.headers["Date"])).total_seconds()
+    except (AttributeError, KeyError, TypeError, ValueError):
+        life = float("inf")                             # not told: until the server refuses it
+    # (for a minute at least: a signature that is short of time must not cost a request per tile)
+    _SIGNED[url] = signed = answer["href"], time.monotonic() + max(life - SIGN_MARGIN_S, 60.0)
+    return signed
+
+
 def resolve_pointer(ptr, api_key=None):
     """``(url, headers)`` to fetch, from a pointer dict.
 
@@ -479,6 +569,8 @@ def _session():
                 s.mount("http://", adapter)
                 s.headers["User-Agent"] = "CanoPie-RangeFile/1"
                 s.headers["Accept-Encoding"] = "identity"    # byte offsets must be raw bytes
+                for name in ("urllib3.connectionpool", "urllib3.util.retry"):
+                    logging.getLogger(name).addFilter(_redact_record)
                 _SESSION = s
     return _SESSION
 
@@ -566,6 +658,11 @@ def _io_pool():
 
 
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)")
+#: How other files that lie beside satellite images begin.
+_OTHER_FORMATS = (
+    (b"\x89HDF", "a NetCDF-4 or HDF5 file"), (b"CDF", "a NetCDF file"), (b"\x0e\x03\x13\x01", "an HDF4 file"),
+    (b"<?xml", "an XML file"), (b"\xff\xd8\xff", "a JPEG picture"), (b"\x89PNG", "a PNG picture"),
+)
 
 
 class _RangeSource:
@@ -574,11 +671,12 @@ class _RangeSource:
     def __init__(self, url, *, headers=None, size=None, label=None,
                  block_size=BLOCK_SIZE, cache_bytes=CACHE_BYTES, resolver=None):
         # resolver: a callable giving the real download address (OneDrive /
-        # SharePoint). Called now, and again when that address expires.
+        # SharePoint, Planetary Computer) and when to renew it. Called now, and
+        # again, with the address that no longer does, when it expires.
         self._resolver = resolver
         self._resolve_lock = threading.Lock()
         self.label = label or redact(url)
-        self.url = resolver() if resolver is not None else url
+        self.url, self._until = resolver() if resolver is not None else (url, float("inf"))
         self.headers = dict(headers or {})
         self.block_size = int(block_size)
         self.cache_budget = int(cache_bytes)
@@ -602,13 +700,25 @@ class _RangeSource:
     def _get(self, start, end, total_known=True, progress=None):
         """:meth:`_get_once`, renewing an expired download address once."""
         used = self.url
+        if time.monotonic() >= self._until:            # it is about to expire
+            try:
+                self._renew(used)
+            except RemoteError:
+                pass                                   # it may do for this read; if not, the server says so
+            used = self.url
         try:
             return self._get_once(start, end, total_known, progress)
         except _Expired:
-            with self._resolve_lock:
-                if self.url == used:                   # nobody renewed it meanwhile
-                    self.url = self._resolver()
+            self._renew(used)
             return self._get_once(start, end, total_known, progress)
+
+    def _renew(self, used):
+        """Another download address than ``used``: one request for it, however
+        many tiles wait."""
+        with self._resolve_lock:
+            if self.url == used:                       # nobody renewed it meanwhile
+                address, self._until = self._resolver(used)
+                self.url = address                     # after its time: who sees the one has the other
 
     def _get_once(self, start, end, total_known=True, progress=None):
         """Bytes ``[start, end]`` (inclusive) with one Range request.
@@ -721,6 +831,10 @@ class _RangeSource:
         if total is None:
             raise RemoteError("{}: the server did not report the file size".format(self.label))
         if total > 0 and data[:4] not in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+            other = next((what for start, what in _OTHER_FORMATS if data.startswith(start)), None)
+            if other:
+                raise RemoteError("{}: this is {}, not a GeoTIFF. CanoPie can stream GeoTIFF files only."
+                                  .format(self.label, other))
             raise RemoteError("{}: not a TIFF (starts with {!r}). For Google Drive, check the "
                               "file is shared as 'Anyone with the link'.".format(self.label, data[:8]))
         if len(data) == self.block_size or len(data) == total:
@@ -1048,16 +1162,17 @@ def gone(path, ask_again=False):
 
 def _source_for(ptr, label, api_key=None):
     """The _RangeSource for a pointer dict: resolved URL, headers, and for a
-    OneDrive / SharePoint link a resolver that finds and renews the direct
-    download address."""
+    OneDrive / SharePoint or Planetary Computer link a resolver that finds and
+    renews the direct download address."""
     url, headers = resolve_pointer(ptr, api_key=api_key)
     kind = onedrive_kind(ptr["url"], ptr.get("provider"))
-    resolver = None
+    plain = planetary_link(ptr["url"])
+    resolver = partial(resolve_planetary, plain, label) if plain else None
     if kind is not None:
         share = str(ptr["url"]).strip()
 
-        def resolver():
-            return resolve_onedrive(share, kind, headers)
+        def resolver(refused=None):
+            return resolve_onedrive(share, kind, headers), float("inf")
     return _RangeSource(url, headers=headers, size=ptr.get("size"), label=label, resolver=resolver)
 
 
@@ -1153,8 +1268,10 @@ def _disposition_name(headers):
 
 def _name_from_url(url):
     from urllib.parse import unquote
-    name = unquote(os.path.basename(urlsplit(url).path)) or "remote"
-    return name
+    path = unquote(urlsplit(url).path)
+    if planetary_link(url) and "/measurement/" in path:     # every Sentinel-1 scene has an iw-vv.rtc.tiff: with its folder
+        return "_".join(path.split("/")[-3::2])
+    return os.path.basename(path) or "remote"
 
 
 def inspect_url(url, api_key=None, provider=None):
@@ -1165,7 +1282,7 @@ def inspect_url(url, api_key=None, provider=None):
     Returns a dict: url, name, size, width, height, bands, dtype, tiled,
     levels, compression, warning (None or why it will be slow), requests,
     bytes_fetched."""
-    url = str(url).strip()
+    url = planetary_link(url) or str(url).strip()
     real, headers = resolve_pointer({"url": url}, api_key=api_key)
     kind = onedrive_kind(url, provider)
     file_id = gdrive_file_id(url)
@@ -1213,6 +1330,7 @@ def inspect_url(url, api_key=None, provider=None):
 
 
 _UNSAFE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_NAMING_LOCK = threading.Lock()
 
 
 def pointer_stem(name):
@@ -1236,20 +1354,21 @@ def make_pointer(url, folder, api_key=None, provider=None):
     info = inspect_url(url, api_key=api_key, provider=provider)
     os.makedirs(folder, exist_ok=True)
     stem = pointer_stem(info["name"])
-    n = 1
-    while True:
-        path = os.path.join(folder, stem + ("" if n == 1 else "_{}".format(n)) + COGREF_EXT)
-        if not os.path.exists(path):
-            break
-        try:
-            old = read_pointer(path)
-            if str(old.get("url", "")).strip() == info["url"]:
-                break
-        except RemoteError:
-            pass
-        n += 1
     extra = {"provider": provider} if provider else {}
-    write_pointer(path, info["url"], size=info["size"], name=info["name"], **extra)
+    n = 1
+    with _NAMING_LOCK:      # (several links are checked at once)
+        while True:
+            path = os.path.join(folder, stem + ("" if n == 1 else "_{}".format(n)) + COGREF_EXT)
+            if not os.path.exists(path):
+                break
+            try:
+                old = read_pointer(path)["url"]
+                if (planetary_link(old) or old.strip()) == info["url"]:
+                    break
+            except RemoteError:
+                pass
+            n += 1
+        write_pointer(path, info["url"], size=info["size"], name=info["name"], **extra)
     info["path"] = path
     return info
 
@@ -1284,8 +1403,7 @@ def _main(argv=None):
             auth["api_key_env"] = args.api_key_env
         if args.bearer_token_env:
             auth["bearer_token_env"] = args.bearer_token_env
-        url, headers = resolve_pointer({"url": args.url, "auth": auth})
-        rf = RangeFile(url, headers=headers, name=redact(url))
+        rf = RangeFile(_source=_source_for({"url": args.url, "auth": auth}, redact(args.url)))
         import tifffile
         with tifffile.TiffFile(rf) as tf:
             page = tf.pages[0]

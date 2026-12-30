@@ -5,6 +5,18 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 ## Unreleased
 
 ### Added
+- **Satellite images of the Microsoft Planetary Computer**, streamed by **File > Add Remote Images**: Landsat, Sentinel-2,
+  HLS, Sentinel-1, MODIS, ASTER, ALOS PALSAR, elevation models and land cover maps, 35 datasets in all.
+  - **Find in a data portal…** has it beside the STRI portal. Choose a dataset, a place (the middle of the view on screen
+    is there already), dates, and how many clouds may be in a scene. Select scenes in the list and their bands beside it.
+    In most products each band is a file of its own.
+  - The link of a file can be pasted too. It needs a signature that lasts 45 minutes. CanoPie gets it by itself, free and
+    without a login, when an image is opened and again before it expires, so a project opens on another day as well. The
+    `.cogref` holds the link without a signature: an image that is added again keeps its name, and with it its polygons
+    and edits.
+- **Remote images as layers**: beside *Images per root*, **Add Remote Images** opens the links side by side, as before, or
+  *as layers, in one viewer*: all of them, or so many in each root. It can also lay them over an image on screen; the tab
+  then keeps its images. Each lies where its georeference puts it, whatever its projection.
 - **Layers over an image**: other images can be laid over the image of a viewer, each in its place. Use the layers
   button on the zoom bar (beside ⌖), right-click > *Layers…*, **View > Image Layers…**, or drop the files on the
   viewer. GeoTIFFs, plain TIFF stacks, JPEG, PNG and BMP can be mixed, with other pixel sizes and other numbers of
@@ -14,7 +26,8 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
     a layer up or down, stretches it, aligns it or takes it away. In the *Layers* window the lines can be dragged into
     another order.
   - **Only the layers on screen are read and drawn.** Of several files added the first is shown and the others wait in
-    the list, so *Refresh Viewer*, zooming and moving cost what one layer costs.
+    the list, so *Refresh Viewer*, zooming and moving cost what one layer costs. No more of a file is read than the
+    picture shows: 3 MB for a band of a Sentinel-2 scene on the web.
   - **Each layer has a stretch and bands of its own.** The stretch bar, the band buttons and the Stretch window act on
     the layer whose name was pressed. Press the last line, the image, to put them back on it.
   - **Values from the layers.** The CSV export and *Polygon Stats* measure each polygon on every layer too, on the
@@ -193,6 +206,14 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   all the lists.
 
 ### Fixed
+- **Images in the sinusoidal projection of MODIS are laid in their place.** Their files tell the projection by its numbers,
+  without a name, and CanoPie took their metres for those of the other image: a layer was thousands of pixels away.
+- **In *Find in a data portal*, Enter searches.** It also pressed *Add selected*, which closed the window when a line was
+  selected. And the lines selected before a new search are not selected after it.
+- **Remote images with the same file name, added together, stay apart.** When two of them were checked at the same moment,
+  both could get the same `.cogref`, and one image was lost, or its link failed.
+- **Keys and signatures of remote links stay out of the log** also when a connection breaks off and is tried again. A
+  link to a NetCDF, HDF, XML, JPEG or PNG file now says that this is not a GeoTIFF.
 - **With *Fix* on, the view stays where you put it, from root to root.** It moved at each new root: by half a scroll bar
   (13 pixels on a screen at 150 %) when its viewers got or lost one, by up to a pixel when the pictures have another size,
   and further after a root with fewer images. It stays now with aligned viewers and in the project's own window too, and

@@ -121,6 +121,23 @@ reprojection and image matching as Import Shapefile. Import Shapefile also accep
 50ha Plot Polygon" (WGS 84) lands on the streamed BCI 50 ha orthophoto (Web Mercator) within
 0 px of where its coordinates project.
 
+### Satellite images by place and date
+
+Choose **Microsoft Planetary Computer** as the portal. It is free and needs no login. There are 35 datasets: Sentinel-2,
+Landsat, HLS, ASTER, Sentinel-1 and ALOS PALSAR radar, the MODIS products, elevation models, and maps of land cover, water
+and biomass.
+
+1. Choose the dataset, and type the place as `latitude, longitude` in degrees (`9.1543, -79.8461`). With a georeferenced
+   image on screen, the middle of the view is filled in.
+2. Dates are optional: `2026`, `2026-08`, or two of them, `2026-06 to 2026-10`. The newest 100 scenes are listed, up to
+   the clouds you allow.
+3. Select one or more scenes (Ctrl/Shift), click the bands you want in the list at the right, and press **Add selected**.
+   Most products have one file for each band; Sentinel-2 also has a ready colour picture (*visual*).
+4. Beside **Images per root**, choose *side by side* or *as layers, in one viewer*. With an image on screen you can also
+   lay them over it.
+
+Values are those in the files. Each product has a scale and an offset of its own, which CanoPie does not apply.
+
 ## OneDrive and SharePoint
 
 Paste a OneDrive share link (`1drv.ms/…`, `onedrive.live.com/…`) or a work/school

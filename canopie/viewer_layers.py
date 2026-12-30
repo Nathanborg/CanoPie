@@ -831,9 +831,16 @@ def _alpha_band(path, _mtime):
         return None
 
 
+def _nth(factor, scale):
+    """Every so many pixels of a level, `scale` of the file's each, are taken for one per `factor`: finer than asked
+    rather than coarser, by 1.5 times the pixels at most."""
+    return max(1, int(math.ceil(0.82 * factor / scale)))
+
+
 def _level_for(rd, box, factor, n_bands):
     """(level, sx, sy): the overview to read `box` from for about one pixel per
-    `factor` -- the coarsest no coarser than that, or a coarser one still when
+    `factor` -- the coarsest that has as many pixels as would be taken of a finer
+    one (_nth: a quarter to read, for the same picture), or a coarser one still when
     that costs too much: every band of a pixel-interleaved cube is decoded for
     three of them, and what a remote file holds comes over the network."""
     H, W = rd.level_shape(0)[:2]
@@ -852,8 +859,8 @@ def _level_for(rd, box, factor, n_bands):
     out = (0, 1.0, 1.0)
     for level in range(1, int(getattr(rd.profile, "n_levels", 1) or 1)):
         lh, lw = rd.level_shape(level)[:2]
-        sx, sy = W / float(lw), H / float(lh)
-        if max(sx, sy) > factor * 1.01 and not dear(out[0]):
+        sx, sy, had = W / float(lw), H / float(lh), max(out[1:])
+        if max(sx, sy) > 1.01 * max(factor, had * _nth(factor, had)) and not dear(out[0]):
             break
         out = (level, sx, sy)
     return out
@@ -903,8 +910,6 @@ def _read_file(path, box, bands, factor, stop=lambda: False):
     the file's (ox + c * sx, oy + r * sy), pixel edges both. Every n-th pixel
     stands for the n around it."""
     x0, y0, x1, y1 = box
-    # every n-th pixel (of a level): finer than asked rather than coarser, by 1.5 times the pixels at most
-    nth = lambda scale: max(1, int(math.ceil(0.82 * factor / scale)))
     rd = CF._reader(path)
     if rd is None:
         prof = CF._probe(path)
@@ -915,14 +920,14 @@ def _read_file(path, box, bands, factor, stop=lambda: False):
         if factor >= 2.0 and path.lower().endswith((".jpg", ".jpeg")):
             return _read_jpeg(path, box, bands, factor)
         full = CF._decode(path)
-        k = nth(1.0)
+        k = _nth(factor, 1.0)
         arr = np.asarray(full[y0:y1:k, x0:x1:k][:, :, bands])
         return arr, (k, k), (x0 + 0.5 - 0.5 * k, y0 + 0.5 - 0.5 * k)
     level, sx, sy = _level_for(rd, box, factor, len(bands))
     lh, lw = rd.level_shape(level)[:2]
     lx0, ly0 = max(0, int(math.floor(x0 / sx))), max(0, int(math.floor(y0 / sy)))
     lx1, ly1 = min(lw, int(math.ceil(x1 / sx))), min(lh, int(math.ceil(y1 / sy)))
-    k = nth(max(sx, sy))
+    k = _nth(factor, max(sx, sy))
     if k > 1:                                    # (reads in bounded strips by itself)
         arr = np.asarray(rd.read_window(lx0, ly0, lx1, ly1, bands=bands, level=level, step=k))
     else:

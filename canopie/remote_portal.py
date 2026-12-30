@@ -1,7 +1,9 @@
 """
 Find data in an ArcGIS Hub / open-data portal (the STRI data portal, or any
 other) and bring it into CanoPie: rasters by streaming where possible, by
-download (asked first) otherwise, and vector layers as polygons.
+download (asked first) otherwise, and vector layers as polygons. And find
+satellite images in the Microsoft Planetary Computer (:func:`search_scenes`):
+a dataset at a place, whose links remote_raster signs and streams.
 
 No Qt and no GDAL here. Searching uses the public ArcGIS REST search; vector
 layers become ESRI shapefiles (pyshp, Shapely) that CanoPie's own shapefile
@@ -23,17 +25,20 @@ Each item is classified:
 
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import os
 import re
 import sqlite3
 import zipfile
+from datetime import date
 
 from . import remote_raster as rm
 
 __all__ = ["DEFAULT_PORTAL", "org_for_site", "search", "item_link", "data_url", "download",
-           "vector_to_shapefiles", "geojson_to_shapefiles", "gpkg_to_shapefiles"]
+           "vector_to_shapefiles", "geojson_to_shapefiles", "gpkg_to_shapefiles",
+           "PLANETARY", "PLANETARY_DATASETS", "search_scenes"]
 
 DEFAULT_PORTAL = "https://stridata-si.opendata.arcgis.com"
 #: ArcGIS endpoints as module constants, so the QC suite can use a local stand-in.
@@ -119,6 +124,119 @@ def search(org_id, text="", kinds=("stream", "download", "vector"), num=100, sta
             break
         start = int(nxt)
     return out
+
+
+# --------------------------------------------------------------------------
+# Satellite images: the Microsoft Planetary Computer
+# --------------------------------------------------------------------------
+
+PLANETARY = "https://planetarycomputer.microsoft.com"
+SCENES_URL = PLANETARY + "/api/stac/v1/search"
+#: What can be chosen there, by its name in that search. The files lie in remote_raster.PLANETARY_ACCOUNTS: for another
+#: dataset add a line here, and its account there.
+PLANETARY_DATASETS = {
+    "sentinel-2-l2a": "Sentinel-2 L2A: reflectance, 10-60 m",
+    "landsat-c2-l2": "Landsat C2 L2: reflectance and surface temperature, 30 m",
+    "landsat-c2-l1": "Landsat C2 L1: MSS, 1972-2013, 60 m",
+    "hls2-s30": "HLS v2: Sentinel-2 as Landsat, 30 m",
+    "hls2-l30": "HLS v2: Landsat, 30 m",
+    "aster-l1t": "ASTER L1T: 2000-2006, 15-90 m",
+    "sentinel-1-rtc": "Sentinel-1 RTC: radar, 10 m",
+    "alos-palsar-mosaic": "ALOS PALSAR: radar, yearly mosaics, 25 m",
+    "alos-fnf-mosaic": "ALOS PALSAR: forest / non-forest, yearly, 25 m",
+    "modis-09Q1-061": "MODIS reflectance, 8 days, 250 m",
+    "modis-09A1-061": "MODIS reflectance, 8 days, 500 m",
+    "modis-43A4-061": "MODIS reflectance as seen from above (NBAR), daily, 500 m",
+    "modis-13Q1-061": "MODIS NDVI and EVI, 16 days, 250 m",
+    "modis-13A1-061": "MODIS NDVI and EVI, 16 days, 500 m",
+    "modis-15A3H-061": "MODIS leaf area index and FPAR, 4 days, 500 m",
+    "modis-15A2H-061": "MODIS leaf area index and FPAR, 8 days, 500 m",
+    "modis-17A2H-061": "MODIS gross primary productivity, 8 days, 500 m",
+    "modis-17A2HGF-061": "MODIS gross primary productivity, 8 days, gaps filled, 500 m",
+    "modis-17A3HGF-061": "MODIS net primary productivity, yearly, 500 m",
+    "modis-16A3GF-061": "MODIS evapotranspiration, yearly, 500 m",
+    "modis-11A1-061": "MODIS surface temperature, daily, 1 km",
+    "modis-11A2-061": "MODIS surface temperature, 8 days, 1 km",
+    "modis-21A2-061": "MODIS surface temperature and emissivity, 8 days, 1 km",
+    "modis-64A1-061": "MODIS burned area, monthly, 500 m",
+    "modis-14A1-061": "MODIS fire, daily, 1 km",
+    "modis-14A2-061": "MODIS fire, 8 days, 1 km",
+    "modis-10A1-061": "MODIS snow, daily, 500 m",
+    "modis-10A2-061": "MODIS snow, 8 days, 500 m",
+    "cop-dem-glo-30": "Copernicus DEM, 30 m",
+    "cop-dem-glo-90": "Copernicus DEM, 90 m",
+    "alos-dem": "ALOS World 3D DEM, 30 m",
+    "esa-worldcover": "ESA WorldCover: land cover of 2020 and 2021, 10 m",
+    "io-lulc-annual-v02": "Esri land cover, yearly, 10 m",
+    "jrc-gsw": "JRC surface water, 1984-2020, 30 m",
+    "chloris-biomass": "Chloris woody biomass, yearly, 5 km",
+}
+_DAY = r"\d{4}(?:-\d{1,2}){0,2}"
+
+
+def place_of(text):
+    """(latitude, longitude) typed in degrees: "-2.95, -59.95"."""
+    m = re.fullmatch(r"\s*([-+]?\d+(?:\.\d+)?)[\s,;]+([-+]?\d+(?:\.\d+)?)\s*", str(text))
+    lat, lon = (float(m.group(1)), float(m.group(2))) if m else (999.0, 999.0)
+    if abs(lat) > 90 or abs(lon) > 180:
+        raise rm.RemoteError("type the place as latitude, longitude in degrees, for example -2.95, -59.95")
+    return lat, lon
+
+
+def period_of(text):
+    """What the search takes for dates typed as "2026", "2026-08", "2026-08-15", or two of them; None for no text."""
+    if not str(text).strip():
+        return None
+    m = re.fullmatch(r"\s*({0})(?:\s*(?:to|[-/,;\u2013]|\.\.)?\s*({0}))?\s*".format(_DAY), str(text))
+    days = []
+    try:
+        for typed in filter(None, m.groups()):
+            y, mon, day = ([int(n) for n in typed.split("-")] + [None, None])[:3]
+            days += [date(y, mon or 1, day or 1), date(y, mon or 12, day or calendar.monthrange(y, mon or 12)[1])]
+    except (AttributeError, ValueError):
+        raise rm.RemoteError("type the dates as 2026, 2026-08 or 2026-08-15, or two of them: 2026-06 to 2026-10") from None
+    return "{}T00:00:00Z/{}T23:59:59Z".format(min(days), max(days))
+
+
+def _files_of(scene):
+    """{band: (what it is called, link)} of the GeoTIFFs of a scene: a colour picture first, then the bands by their
+    wavelength, then the rest."""
+    found = []
+    for key, a in (scene.get("assets") or {}).items():
+        link = rm.planetary_link(a.get("href")) if "tiff" in str(a.get("type")) else None
+        if not link:
+            continue
+        bands = a.get("eo:bands") or [{}]
+        wave = bands[0].get("center_wavelength") if len(bands) == 1 else 0
+        what = a.get("title") or a.get("description") or (bands[0].get("common_name") if len(bands) == 1 else "") or ""
+        if what in scene["id"]:                             # (a tile of a DEM: its own name is its title)
+            what = ""
+        name = what if what.lower().startswith(key.lower()) else key + ": " + what if what else key
+        found.append((float("inf") if wave is None else wave, key, name, link))
+    return {key: (name, link) for _wave, key, name, link in sorted(found)}
+
+
+def search_scenes(dataset, place, dates="", clouds=100, num=100):
+    """``(scenes, more)``: the scenes of a dataset (PLANETARY_DATASETS) over a ``place`` (:func:`place_of`), the newest
+    first, ``num`` at most, and whether there are more. ``dates``: see :func:`period_of`. ``clouds``: how many, in % of
+    the scene, are let through; a scene that does not tell (radar, a map) always is. A scene is a dict: id, date,
+    clouds (or None), satellite, files (:func:`_files_of`)."""
+    params = {"collections": dataset, "sortby": "-datetime", "limit": int(num),
+              "intersects": json.dumps({"type": "Point", "coordinates": [place[1], place[0]]})}
+    if period_of(dates):
+        params["datetime"] = period_of(dates)
+    if clouds < 100:
+        params["filter-lang"] = "cql2-text"
+        params["filter"] = "eo:cloud_cover <= {} OR eo:cloud_cover IS NULL".format(int(clouds))
+    d = _get_json(SCENES_URL, "Planetary Computer", params)
+    out = []
+    for f in d.get("features") or []:
+        p, files = f.get("properties") or {}, _files_of(f)
+        by = str(p.get("platform") or "")
+        if files:
+            out.append({"id": f["id"], "date": str(p.get("datetime") or p.get("start_datetime") or "")[:10],
+                        "clouds": p.get("eo:cloud_cover"), "satellite": by.title() if by.islower() else by, "files": files})
+    return out, any(k.get("rel") == "next" for k in d.get("links") or [])
 
 
 def data_url(item):

@@ -6511,8 +6511,7 @@ class ProjectTab(QtWidgets.QWidget):
         choice = "files"
         if root is not None or len(everything) > len(dropped):
             from .dropped_images import DroppedImagesDialog
-            shown = [fp for fp in (getattr(getattr(v, "image_data", None), "filepath", None)
-                                   for v in self._tab_viewers()) if fp]
+            shown = self.images_on_screen()
             ask = DroppedImagesDialog(self, dropped, everything, len(unique(folders + parents)), root, shown,
                                       under if under in shown else None)
             self.window().activateWindow()      # the file manager has the focus after a drop
@@ -27191,6 +27190,11 @@ class ProjectTab(QtWidgets.QWidget):
         return [r.get("viewer") for r in (getattr(self, "viewer_widgets", None) or [])
                 if isinstance(r, dict) and r.get("viewer") is not None and not sip.isdeleted(r.get("viewer"))]
 
+    def images_on_screen(self):
+        """The files that the viewers show, in their order."""
+        return [fp for fp in (getattr(getattr(v, "image_data", None), "filepath", None)
+                              for v in self._tab_viewers()) if fp]
+
     def _view_align_scene_map(self, va, vb):
         """callable((N, 2) scene points of viewer a) -> scene points of viewer b,
         through the stored alignment; None when the two are not aligned."""
@@ -36879,14 +36883,22 @@ class ProjectTab(QtWidgets.QWidget):
 
     def open_remote_images(self):
         """File > Add Remote Images (URLs)...: check links to Cloud-Optimized
-        GeoTIFFs, write a .cogref pointer for each and open them as roots."""
+        GeoTIFFs, write a .cogref pointer for each and open them as roots, or as
+        layers, each where its georeference puts it."""
         from PyQt5 import QtWidgets
         from .remote_images_dialog import RemoteImagesDialog
         dlg = RemoteImagesDialog(self, project_tab=self)
         if dlg.exec_() != QtWidgets.QDialog.Accepted:
             return
-        if dlg.result_paths:
-            self.open_image_paths(dlg.result_paths, dlg.batch_size, root_prefix="Remote", sort=False)
+        paths, over, n = dlg.result_paths, dlg.layers_over, dlg.batch_size
+        if paths and over:                       # over an image on screen: the tab keeps its images
+            self.viewer_layers().add_and_tell(over, paths)
+        elif paths and over is not None:         # a viewer a root: its first image, and the others over it
+            self.open_image_paths(paths[::n], 1, root_prefix="Remote", sort=False)
+            for i in range(0, len(paths), n):
+                self.viewer_layers().add(paths[i], paths[i + 1:i + n])
+        elif paths:
+            self.open_image_paths(paths, n, root_prefix="Remote", sort=False)
         if getattr(dlg, "vector_items", None):
             self.import_portal_vectors_when_ready(list(dlg.vector_items))
 

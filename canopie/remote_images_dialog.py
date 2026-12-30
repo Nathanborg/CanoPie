@@ -2,6 +2,9 @@
 File > Add Remote Images (URLs)...: open Cloud-Optimized GeoTIFFs that live on
 a web server or Google Drive, without downloading them.
 
+The satellite images of the Microsoft Planetary Computer open the same way:
+remote_raster signs their links, and keeps the unsigned one in the pointer.
+
 For each link the dialog checks the file (name, size, header -- a few hundred
 KB at most), writes a small ``<name>.cogref`` pointer into a folder of the
 user's choice, and hands the pointers to ProjectTab.open_image_paths, which
@@ -25,6 +28,7 @@ _SETTINGS = ("CanoPie", "CanoPie")
 KEY_SETTING = "gdrive_api_key"
 DIR_SETTING = "remote_pointer_dir"
 BATCH_SETTING = "last_batch_size"          # shared with Open Image files
+LAYERS_SETTING = "remote_images_as_layers"
 KEY_HELP_URL = "https://developers.google.com/workspace/guides/create-credentials#api-key"
 
 
@@ -138,12 +142,31 @@ def describe(info):
     return text
 
 
+def place_on_screen(tab):
+    """(latitude, longitude) in the middle of the first view of ``tab`` whose
+    image has a place on the ground, or None. Reads no file."""
+    from . import canopy_finder as CF
+    for v in tab._tab_viewers():
+        try:
+            fp = v.image_data.filepath
+            g = CF.frame_for(fp, fetch_missing=False, ax=tab._get_cached_ax(fp) or {}, measure=False)
+            p = tab.scene_to_image_coords(v, QtCore.QPointF(*v.middle()))
+            place = CF.crown_latlon(g, g.from_record({"points": [(p.x(), p.y())]})[0])
+        except Exception as e:
+            logging.debug("[remote] no place of what is on screen: %s", e)
+            continue
+        if place and abs(place[0]) <= 90 and abs(place[1]) <= 180:
+            return place
+    return None
+
+
 def parse_urls(text):
     """The links in ``text``: one per line, blank lines and ``#`` comments
-    skipped, duplicates dropped, order kept."""
+    skipped, duplicates dropped (a Planetary Computer link with and without its
+    signature is one), order kept."""
     out = []
     for line in str(text or "").splitlines():
-        line = line.strip()
+        line = rm.planetary_link(line) or line.strip()
         if line and not line.startswith("#") and line not in out:
             out.append(line)
     return out
@@ -152,15 +175,18 @@ def parse_urls(text):
 class RemoteImagesDialog(QtWidgets.QDialog):
     """Collects links, checks them, writes pointers. After ``exec_()`` returns
     Accepted, ``result_paths`` holds the pointers to open (in link order) and
-    ``batch_size`` the images per root."""
+    ``batch_size`` the images per root. ``layers_over``: None, side by side; "",
+    as layers over the first image of each root; a path, as layers over that
+    image of the tab."""
 
     def __init__(self, parent=None, project_tab=None, batch_size=None):
         super().__init__(parent)
         self.setWindowTitle("Add Remote Images and Vectors (URLs)")
         self.setWindowFlags(self.windowFlags() & ~QtCore.Qt.WindowContextHelpButtonHint)
-        self.resize(760, 560)
+        self.project_tab = project_tab
         self.result_paths = []
         self.batch_size = None
+        self.layers_over = None
         self.results = []          # (url, info or None, error or None)
         settings = QtCore.QSettings(*_SETTINGS)
 
@@ -168,9 +194,13 @@ class RemoteImagesDialog(QtWidgets.QDialog):
         intro = QtWidgets.QLabel(
             "Paste links to Cloud-Optimized GeoTIFFs, one per line: an https:// link "
             "(a web server or a public bucket), a Google Drive or OneDrive share link "
-            "(shared as 'Anyone with the link'), or a tiled ArcGIS layer (a MapServer / "
+            "(shared as 'Anyone with the link'), a satellite image of the Microsoft Planetary "
+            "Computer, or a tiled ArcGIS layer (a MapServer / "
             "ImageServer URL, or its ArcGIS Hub / open-data page). CanoPie reads only the "
-            "tiles it shows; nothing is downloaded.")
+            "tiles it shows; nothing is downloaded.\n"
+            "Planetary Computer: " + ", ".join(rm.PLANETARY_ACCOUNTS.values()) + ". No login is "
+            "needed: CanoPie signs these links and renews them. The button under the box finds them "
+            "by place and date.")
         intro.setWordWrap(True)
         lay.addWidget(intro)
 
@@ -179,12 +209,14 @@ class RemoteImagesDialog(QtWidgets.QDialog):
             "https://example.org/orthomosaics/plot_A.tif\n"
             "https://drive.google.com/file/d/FILE_ID/view?usp=sharing\n"
             "https://1drv.ms/i/s!...   or   https://yourorg-my.sharepoint.com/:i:/g/personal/...\n"
+            "https://landsateuwest.blob.core.windows.net/landsat-c2/level-2/.../LC09_..._ST_B10.TIF\n"
             "https://<site>.opendata.arcgis.com/maps/<item id>/about   or   .../rest/services/<name>/MapServer")
         lay.addWidget(self.urls_edit, 2)
         frow = QtWidgets.QHBoxLayout()
         self.find_btn = QtWidgets.QPushButton("Find in a data portal...")
-        self.find_btn.setToolTip("Search an ArcGIS Hub / open-data portal (default: the STRI data portal) "
-                                 "for rasters to stream or download, and vector layers to import as polygons")
+        self.find_btn.setToolTip("Satellite images of the Microsoft Planetary Computer over a place; or an ArcGIS Hub / "
+                                 "open-data portal (such as the STRI data portal): rasters to stream or download, and "
+                                 "vector layers to import as polygons")
         self.find_btn.clicked.connect(self._find_in_portal)
         frow.addWidget(self.find_btn)
         self.local_label = QtWidgets.QLabel("")
@@ -207,9 +239,22 @@ class RemoteImagesDialog(QtWidgets.QDialog):
         if batch_size is None:
             batch_size = settings.value(BATCH_SETTING, 1, type=int)
         self.batch_spin.setValue(max(1, int(batch_size or 1)))
-        self.batch_spin.setToolTip("How many images each root shows side by side "
-                                   "(as in File > Open Image files)")
-        form.addRow("Images per root", self.batch_spin)
+        self.batch_spin.setToolTip("How many images each root shows (as in File > Open Image files)")
+        self.how_combo = QtWidgets.QComboBox()
+        self.how_combo.addItem("side by side", None)
+        self.how_combo.addItem("as layers, in one viewer", "")
+        for fp in project_tab.images_on_screen() if project_tab is not None else ():
+            self.how_combo.addItem("as layers over {}".format(os.path.basename(fp)), fp)
+        self.how_combo.setToolTip("Layers lie on top of each other, each where its georeference puts it: press a name in "
+                                  "the list over the viewer to see that one. The first image is at the bottom, and "
+                                  "polygons are drawn on it. Exports can measure all of them.\n"
+                                  "Over an image that is on screen: the tab keeps its images. Else these take their place.")
+        self.how_combo.currentIndexChanged.connect(self._how_changed)
+        self.how_combo.setCurrentIndex(int(settings.value(LAYERS_SETTING, False, type=bool)))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.batch_spin)
+        row.addWidget(self.how_combo, 1)
+        form.addRow("Images per root", row)
         lay.addLayout(form)
 
         drive = QtWidgets.QGroupBox("Google Drive (only for Drive links)")
@@ -250,8 +295,16 @@ class RemoteImagesDialog(QtWidgets.QDialog):
         buttons.accepted.connect(self._check_and_open)
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)
+        w = max(760, lay.minimumSize().width())
+        self.resize(w, max(560, lay.heightForWidth(w)))            # no line of the texts is cut off
 
     # -- helpers ----------------------------------------------------------
+
+    def _how_changed(self, *_):
+        """One image a root makes no layers: 1 stands for all of them there. Over an image on screen all go."""
+        over = self.how_combo.currentData()
+        self.batch_spin.setSpecialValueText("" if over is None else "all")
+        self.batch_spin.setEnabled(not over)
 
     def _browse(self):
         d = QtWidgets.QFileDialog.getExistingDirectory(
@@ -321,13 +374,16 @@ class RemoteImagesDialog(QtWidgets.QDialog):
         """Search a data portal; streamable layers go into the links box,
         download-only ones are downloaded (after asking) into the folder."""
         from .portal_finder_dialog import PortalFinderDialog, fetch_download_items
-        dlg = PortalFinderDialog(self, mode="rasters")
+        dlg = PortalFinderDialog(self, mode="rasters",
+                                 place=place_on_screen(self.project_tab) if self.project_tab is not None else None)
         if dlg.exec_() != QtWidgets.QDialog.Accepted:
             return
         from . import remote_portal as rp
         links = [rp.item_link(it) for it in dlg.selected if it["kind"] == "stream"]
         if links:
             have = self.urls_edit.toPlainText().rstrip()
+            if dlg.per_scene and not have:
+                self.batch_spin.setValue(dlg.per_scene)     # the bands of a scene make a root
             self.urls_edit.setPlainText((have + "\n" if have else "") + "\n".join(links))
         vec = [it for it in dlg.selected if it["kind"] == "vector"]
         if vec:
@@ -351,9 +407,7 @@ class RemoteImagesDialog(QtWidgets.QDialog):
     def _check_and_open(self):
         urls = parse_urls(self.urls_edit.toPlainText())
         if not urls and (self.local_paths or self.vector_items):
-            self.result_paths = list(self.local_paths)
-            self.batch_size = self.batch_spin.value()
-            self.accept()
+            self._accept_with(self.local_paths)
             return
         if not urls:
             QtWidgets.QMessageBox.information(self, "No links", "Paste at least one link.")
@@ -384,6 +438,12 @@ class RemoteImagesDialog(QtWidgets.QDialog):
         settings = QtCore.QSettings(*_SETTINGS)
         settings.setValue(DIR_SETTING, folder)
         settings.setValue(BATCH_SETTING, self.batch_spin.value())
-        self.result_paths = ok + [p for p in self.local_paths if p not in ok]
-        self.batch_size = self.batch_spin.value()
+        self._accept_with(ok + [p for p in self.local_paths if p not in ok])
+
+    def _accept_with(self, paths):
+        self.result_paths, self.layers_over = list(paths), self.how_combo.currentData()
+        n = self.batch_spin.value()
+        self.batch_size = n if n > 1 or self.layers_over is None else max(1, len(paths))
+        if not self.layers_over:
+            QtCore.QSettings(*_SETTINGS).setValue(LAYERS_SETTING, self.layers_over is not None)
         self.accept()

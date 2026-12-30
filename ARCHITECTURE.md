@@ -750,6 +750,12 @@ ProjectTab.import_portal_vectors_when_ready once the viewers have their images -
 Import Shapefile > From a data portal, i.e. PolygonManager.on_import_from_portal,
 which hands the shapefiles to on_import_shapefile(file_paths=...)). LERC image services stream as
 float32 data (`TileService.data`).
+Satellite images are found in the same window: `remote_portal.search_scenes` asks the Planetary Computer's STAC search
+(`SCENES_URL`, no login) for the scenes of a dataset (`PLANETARY_DATASETS`; its files must lie in one of
+`PLANETARY_ACCOUNTS`) over a place, the newest 100, with the links of their GeoTIFFs. The window gives one item for each band
+chosen of each scene, and `per_scene`, which sets *Images per root*. `RemoteImagesDialog.layers_over` says how
+`ProjectTab.open_remote_images` opens the pointers: side by side, as layers over the first of each root, or over an image
+on screen (`ViewerLayers.add`).
 Tiled ArcGIS services (`remote_tiles.py`; pointer `"kind": "arcgis-tiles"`, made from a MapServer /
 ImageServer URL or an ArcGIS item / Hub page): `raster_reader.probe` defers to `remote_tiles.probe` and
 `open_reader` returns `TileServiceReader`, a `TiledRasterReader` subclass whose levels are the service's
@@ -758,7 +764,12 @@ zoom levels (level 0 = finest zoom with data, cropped to the extent, 4 bands RGB
 OneDrive / SharePoint share links (`onedrive_kind`, or a pointer's `"provider"`) get a resolver:
 `resolve_onedrive` tries the consumer shares endpoint and `?download=1` (and `/redir` -> `/download`),
 keeps the first address answering a Range request with file bytes, and `_RangeSource` renews it on
-401/403/410 (its token expires). Google Drive links resolve to Drive's public download endpoint (`GDRIVE_DOWNLOAD`,
+401/403/410 (its token expires). Microsoft Planetary Computer links (`planetary_link`: the storage accounts in
+`PLANETARY_ACCOUNTS`) get one too: `resolve_planetary` asks `PLANETARY_SIGN` for a signed address, which every reader of
+the file shares until `SIGN_MARGIN_S` before it expires; then, or on a 403, `_RangeSource` gets another. Pointers hold
+the link without its signature (`write_pointer` drops it), and `make_pointer` compares links that way. The name of a
+Sentinel-1 file is the same in every scene: its pointer has that of the scene's folder before it (`_name_from_url`).
+Google Drive links resolve to Drive's public download endpoint (`GDRIVE_DOWNLOAD`,
 `confirm=t`; no key, file shared by link) or, when a key is set, to `files.get?alt=media`; the key comes from the app
 (`remote_raster.set_default_api_key`, remembered in QSettings by the dialog and applied in
 `MainWindow.__init__`) or `CANOPIE_GDRIVE_API_KEY`, is masked in every message and is never
@@ -914,7 +925,7 @@ values measured on its own pixels.
   rotation carries the layers along.
 - **Where a file says it is**: `raster_reader.geo_transform` (tie point and scale, or the matrix of a rotated GeoTIFF;
   coordinates of a pixel's corner or of its middle) and `shapefile_io.geotiff_crs` (by code, else by the name or the
-  definition in the file). Find canopy, the shapefile, the map, the random shapes and the layers all read it there.
+  definition in the file; MODIS's sinusoidal projection by its numbers). Find canopy, the shapefile, the map, the random shapes and the layers all read it there.
 - **Aligned** by `layer_align.LayerAlignment`, for one layer or all of them, shown or not. `ViewerLayers.whereabouts` says
   where each lies (`Laid`), the hidden ones by their headers only. One without a place is looked for by the features of
   the two pictures first (`first_guess`), and from `PARTS` shared parts on it is laid by these. Layers over the same part

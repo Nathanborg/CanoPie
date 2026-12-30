@@ -42,17 +42,28 @@ def matrix(a, b, d, e, x=X0, y=Y0):
     return [(34264, "d", 16, (a, b, 0.0, x, d, e, 0.0, y, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0), True)]
 
 
+#: the GeoKeys of the MODIS files of the Planetary Computer: a sinusoidal projection told by its numbers, without a name
+R = 6371007.181
+MODIS = dict(k1024=1, k1025=1, k1026="unnamed", k2048=32767, k2050=32767, k2054=9102, k2056=32767, k2057=R, k2058=R,
+             k2049="GCS Name = unnamed ellipse|Datum = unknown|Ellipsoid = unnamed|Primem = Greenwich|", k2061=0.0,
+             k3072=32767, k3074=32767, k3075=24, k3076=9001, k3082=0.0, k3083=0.0, k3088=0.0)
+
+
 def keys(**numbers):
-    """The GeoKeys (k3072=32617, k1026="a text")."""
-    entries, texts = [], ""
+    """The GeoKeys (k3072=32617, k1026="a text", k2057=6371007.181)."""
+    entries, texts, decimals = [], "", []
     for k, v in sorted((int(k[1:]), v) for k, v in numbers.items()):
         if isinstance(v, str):
             entries += [k, 34737, len(v) + 1, len(texts)]
             texts += v + "|"
+        elif isinstance(v, float):
+            entries += [k, 34736, 1, len(decimals)]
+            decimals.append(v)
         else:
             entries += [k, 0, 1, v]
     d = [1, 1, 0, len(numbers)] + entries
-    return [(34735, "H", len(d), tuple(d), True)] + ([(34737, "s", 0, texts, True)] if texts else [])
+    return ([(34735, "H", len(d), tuple(d), True)] + ([(34737, "s", 0, texts, True)] if texts else [])
+            + ([(34736, "d", len(decimals), tuple(decimals), True)] if decimals else []))
 
 
 def write(path, tags, arr=None):
@@ -101,7 +112,9 @@ def test_where_a_geotiff_lies(tmp_path, tags, at):
      "a projection of its own, without a name"),
     (keys(k1024=1, k3072=32767, k1026="South_America_Albers_Equal_Area_Conic", k2048=4618), None,
      "South_America_Albers_Equal_Area_Conic"),
+    (keys(**MODIS), None, "a projection of its own, without a name"),
     # projected, and what it is is not known: its degrees are not given for it, nor is the name of them
+    (keys(**dict(MODIS, k3075=11)), None, ""),
     (keys(k1024=1, k3072=32767, k1026="WGS 84", k2048=4326), None, ""),
     (keys(k1024=1, k2048=4326), None, ""),
     (keys(k1024=1, k3072=32767, k1026="my own grid"), None, "")])
@@ -180,6 +193,23 @@ def test_a_layer_in_a_projection_without_a_code_is_measured(screen, tmp_path):
     assert middle == pytest.approx((300.0, 250.0), abs=1e-3)
     _columns, rows = exported(screen)
     check([r for r in rows if r["Layer"]], far, q)
+
+
+def test_a_modis_tile_lies_where_it_is(tmp_path):
+    """Over UTM, and under it. Before, its metres were taken for those of the image under it: 43,000 pixels away."""
+    from pyproj import Transformer
+    main = write(tmp_path / "main.tif", scale(10.0) + keys(k3072=UTM17))
+    x0, y0, px = -8895604.157333, 1111950.519667, 463.312716528                 # h10v08
+    tile = write(tmp_path / "modis.tif", scale(px, x=x0, y=y0) + keys(**MODIS))
+    pts = [(0.0, 0.0), (58.0, 3.5), (31.0, 39.0)]
+    lon, lat = np.radians(Transformer.from_crs(UTM17, 4326, always_xy=True).transform(
+        *np.array([(X0 + 10 * x, Y0 - 10 * y) for x, y in pts]).T))
+    want = np.column_stack(((R * lon * np.cos(lat) - x0) / px, (y0 - R * lat) / px))
+    assert (want > 0).all() and (want < 2400).all()                             # (a tile has 2400 x 2400 pixels)
+    over = VL.place(main, {}, tile)
+    assert over.how == "georeference" and np.allclose(over.to_layer(pts), want, atol=1e-5)
+    assert np.allclose(over.to_main(want), pts, atol=1e-4)
+    assert np.allclose(VL.place(tile, {}, main).to_layer(want), pts, atol=1e-4)
 
 
 def test_the_projections_are_told(screen, tmp_path):

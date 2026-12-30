@@ -392,11 +392,14 @@ def _parse_nodata(page):
 
 
 def geo_keys(tags):
-    """{number: value} of the GeoKeys of a TIFF page: numbers, and the texts that GeoAsciiParams holds."""
+    """{number: value} of the GeoKeys of a TIFF page: numbers, the texts that GeoAsciiParams holds, and the decimals of
+    GeoDoubleParams."""
     of = lambda code: getattr(tags.get(code), "value", None)
-    d, texts, keys = of(34735) or (), of(34737) or "", {}
+    d, texts, decimals, keys = of(34735) or (), of(34737) or "", of(34736) or (), {}
     if isinstance(texts, bytes):
         texts = texts.decode("latin-1")
+    if not isinstance(decimals, (tuple, list)):             # (a single one)
+        decimals = (decimals,)
     # Header is 4 shorts, then 4-short entries: id, location, count, value.
     for i in range(4, len(d) - 3, 4):
         key, where, n, value = (int(v) for v in d[i:i + 4])
@@ -404,6 +407,8 @@ def geo_keys(tags):
             keys[key] = value
         elif where == 34737:
             keys[key] = texts[value:value + n].strip("|\0 ")
+        elif where == 34736 and n == 1 and value < len(decimals):
+            keys[key] = float(decimals[value])
     return keys
 
 

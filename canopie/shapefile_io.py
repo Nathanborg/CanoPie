@@ -123,14 +123,19 @@ def geotiff_crs(keys):
     """(EPSG code or None, WKT or None) of the coordinate system the keys of a GeoTIFF name (raster_reader.geo_keys).
 
     A projected one wins over the geographic one it is made on; that one is never given in its place, its coordinates
-    are degrees. One without a code (32767, "user defined") is looked for by what the file calls it."""
+    are degrees. One without a code (32767, "user defined") is looked for by what the file calls it; the sinusoidal one
+    of the MODIS products has no name either, and is made from its numbers."""
     names = lambda projected, *which: next(
         (c for c in (_crs_by_name(str(keys.get(k) or ""), projected) for k in which) if c[1]), (None, None))
     code = keys.get(3072)                                   # ProjectedCSTypeGeoKey
     if code and code != 32767:
         return int(code), wkt_for_epsg(code)
     if code or keys.get(1024) == 1 or keys.get(3073):       # projected (GTModelTypeGeoKey, its citation)
-        return names(True, 3073, 1026)
+        found = names(True, 3073, 1026)
+        if not found[1] and keys.get(3075) == 24 and keys.get(3076) == 9001 and keys.get(2057) and keys.get(2058):
+            found = _crs_by_name("+proj=sinu +lon_0={!r} +x_0={!r} +y_0={!r} +a={!r} +b={!r} +units=m".format(
+                *(keys.get(k, 0.0) for k in (3088, 3082, 3083, 2057, 2058))), True)
+        return found
     code = keys.get(2048)                                   # GeographicTypeGeoKey
     if code and code != 32767:
         return int(code), wkt_for_epsg(code)

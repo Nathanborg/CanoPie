@@ -427,7 +427,8 @@ def _reads(monkeypatch, path):
 
 
 def test_a_large_file_is_read_reduced(main, tmp_path, monkeypatch):
-    """From its overviews when it has them, every n-th pixel when it has none: never whole."""
+    """From its overviews when it has them, every n-th pixel when it has none: never whole. No finer overview than the
+    picture is: it was every second pixel of level 2, four times as much to read, for the same picture."""
     x = {"tile": (256, 256), "compression": "zlib"}
     for levels in (0, 3):
         layer = utm_layer(tmp_path / f"big{levels}.tif", -8, -8, 0.1, 3200, 2560, levels=levels, **x)
@@ -437,7 +438,7 @@ def test_a_large_file_is_read_reduced(main, tmp_path, monkeypatch):
         assert pic.bgra.shape[0] * pic.bgra.shape[1] <= 1.5 * 150_000
         assert len(got) == 1 and got[0][2] == pic.bgra.shape[0] * pic.bgra.shape[1]
         assert pic.step == pytest.approx(8.0 if levels else 6.0)
-        assert got[0][:2] == ((2, 2) if levels else (0, 6)), got
+        assert got[0][:2] == ((3, 1) if levels else (0, 6)), got
 
 
 def test_many_bands_are_decoded_in_strips(main, tmp_path, monkeypatch):
