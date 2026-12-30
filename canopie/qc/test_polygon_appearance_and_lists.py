@@ -111,7 +111,9 @@ def test_screen_labels_keep_their_size_at_any_zoom(font, zoom):
 
 @pytest.mark.parametrize("at", [(20, 200), (20.4, 200.4), (20.6, 200.6), (20.9, 200.1)])
 def test_the_picture_of_a_name_lies_where_its_text_would(font, at):
-    assert _painted(3.0, at)[0] == _painted(3.0, at, as_text=True)[0]
+    picture, text = _painted(3.0, at)[0], _painted(3.0, at, as_text=True)[0]
+    # (Windows puts letters on whole pixels, as a picture is. Linux puts them between two as well.)
+    assert np.abs(np.subtract(picture, text)).max() <= (0 if os.name == "nt" else 1)
 
 
 def test_a_label_shown_when_zoomed_far_out_stays_in_its_room(font):

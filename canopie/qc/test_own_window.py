@@ -39,6 +39,7 @@ def canopie(screen, monkeypatch):  # noqa: F811
     screen.tabs.hide()                                        # (another project on screen would share Z and R)
     win = screen.win = MainWindow()
     win.resize(1800, 900)                                     # (as wide as five images in a row need)
+    win.setMinimumSize(1800, 900)                             # (else Windows cuts it to the screen: 1024 x 768 on GitHub)
     win.show()
     in_main(screen)
     yield screen

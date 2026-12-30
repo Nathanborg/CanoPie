@@ -512,7 +512,8 @@ def test_zoomed_in_a_layer_is_as_fine_as_its_file(screen, tmp_path, monkeypatch)
     v.set_zoom_factor(10.0 / v.transform().m11() * v.current_zoom_factor())     # 10 screen pixels for one of the image
     at = lambda x, y: (v.centerOn(x, y), screen.pump(0.3), screen.settled(), screen.pump(20, lambda: not screen.L._parts))
     at((60 + 40) / PX, (50 + 30) / PX)
-    assert item.part is not None and item.part.whole_detail and item.part.box.width() < item.base.box.width() / 2
+    x0, _y0, x1, _y1 = item.seen_in(v)
+    assert item.part is not None and item.part.whole_detail and item.part.box.width() < 1.3 * (x1 - x0) < item.base.box.width()
 
     def board():
         """Is the chessboard on screen, and in its place? (middles of its squares)"""

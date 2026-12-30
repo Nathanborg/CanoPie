@@ -59,7 +59,9 @@ def of(pt, group, image):
 def test_only_what_was_changed_is_written(saved, screen, monkeypatch, opened, how, read):  # noqa: F811
     """Each crown was read, only to be written again: more than 8 minutes with 32,769 of them, and the window stood still."""
     pt, folder, ready = saved
-    where = str(folder.parent) if how != "the folder spelled otherwise" else str(folder.parent).replace("\\", "/").upper()
+    where = str(folder.parent)
+    if how == "the folder spelled otherwise":                      # (in capitals it is another one on Linux)
+        where = where.replace("\\", "/").upper() if os.name == "nt" else os.path.join(where, "..", folder.parent.name)
     monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda *a, **k: where)
     if read:
         pt.save_polygons_to_csv(options={"stats": {"mean": True}, "include_exif": False,

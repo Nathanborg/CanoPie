@@ -278,9 +278,11 @@ def test_what_the_list_keeps_of_the_look_and_the_place_of_a_layer(tmp_path):
 
 
 def test_layers_with_the_same_file_name_are_told_apart():
-    names = VL.short_names([r"D:\2021\odm\ortho.tif", r"D:\2022\odm\ortho.tif", r"D:\2022\odm\dsm.tif", r"D:\2022\odm\ortho.tif"])
-    assert names == ["2021/odm/ortho.tif", "2022/odm/ortho.tif", "dsm.tif", "2022/odm/ortho.tif"]
-    assert VL.short_names([r"D:\ortho.tif", r"D:\a\ortho.tif"]) == ["D/ortho.tif", "a/ortho.tif"] and VL.short_names([]) == []
+    def names(*paths):
+        return VL.short_names([p.replace("/", os.sep) for p in paths])
+    assert names("D:/2021/odm/ortho.tif", "D:/2022/odm/ortho.tif", "D:/2022/odm/dsm.tif", "D:/2022/odm/ortho.tif") == [
+        "2021/odm/ortho.tif", "2022/odm/ortho.tif", "dsm.tif", "2022/odm/ortho.tif"]
+    assert names("D:/ortho.tif", "D:/a/ortho.tif") == ["D/ortho.tif", "a/ortho.tif"] and names() == []
 
 
 def test_only_the_part_over_the_main_image_is_read(main, tmp_path):
