@@ -609,13 +609,41 @@ def test_a_file_the_server_does_not_have_is_remembered(served, tmp_path):
     os.utime(ref, (2.1e9, 2.1e9))
     with pytest.raises(rm.RemoteError):
         rm.open_pointer(ref)
-    assert rm.gone(ref)
+    assert rm.gone(ref, ask_again=True)
     (root / "later.tif").write_bytes(open(served["refs"]["pyr"][0], "rb").read())
     try:
         assert rm.open_pointer(ref).size and rm.gone(ref) is None
     finally:
         (root / "later.tif").unlink()
     assert rm.gone(str(tmp_path / "a.tif")) is None and rm.gone(str(tmp_path / "none.cogref")) is None
+
+
+def test_a_file_that_is_not_there_is_asked_for_once_in_a_while(served, tmp_path, monkeypatch):
+    """Align viewers asked for one 24 times, at 1 s each, and a save for each of its 1,720 crowns."""
+    from .. import shapefile_io
+    asked, real, now = [], _RangeHandler.do_GET, rm.time.monotonic
+    monkeypatch.setattr(_RangeHandler, "do_GET", lambda self: asked.append(self.path) or real(self))
+    ref = str(tmp_path / "dead.cogref")
+    rm.write_pointer(ref, served["srv"].base + "no_such.tif")
+
+    def asks():
+        """How often the server hears of it, when it is opened four times and its size is wanted."""
+        asked.clear()
+        for _ in range(4):
+            with pytest.raises(rm.RemoteError, match="HTTP 404") as ei:
+                rm.open_pointer(ref)
+            assert ei.value.status == 404
+        assert shapefile_io._raw_image_dims(ref) == (None, None)
+        return len(asked)
+    once = asks()
+    assert once >= 1 and len(set(asked)) == 1 and asks() == 0
+    rm.forget_outages()                                              # (the user wants it tried again)
+    assert asks() == once and asks() == 0
+    rm.gone(ref, ask_again=True)                                     # (a refresh)
+    assert asks() == once and asks() == 0
+    with monkeypatch.context() as m:
+        m.setattr(rm.time, "monotonic", lambda: now() + rm.GONE_S + 1)
+        assert asks() == once and asks() == 0
 
 
 def test_the_web_page_of_an_error_is_not_told(served, monkeypatch):
@@ -689,6 +717,14 @@ def test_a_layer_with_a_dead_link_says_why(served, screen, tmp_path):
     screen.add(here, dead)
     says, on_screen = screen.L.said(here, screen.L.layer(here, VL.norm(dead)))
     assert "HTTP 404" in says and "not available" not in says and not on_screen
+    # the file is there again: Reload asks for it
+    (served["root"] / "no_such.tif").write_bytes(open(served["refs"]["pyr"][0], "rb").read())
+    try:
+        screen.L.reload(here)
+        screen.settled()
+        assert "HTTP 404" not in screen.L.said(here, screen.L.layer(here, VL.norm(dead)))[0]
+    finally:
+        (served["root"] / "no_such.tif").unlink()
 
 
 @pytest.mark.editor

@@ -2447,6 +2447,10 @@ class ImageViewer(QtWidgets.QGraphicsView):
         self._scene.setBspTreeDepth(4)  # Prevent excessive subdivisions for large coords
         self.setScene(self._scene)
         self._scene.selectionChanged.connect(self._on_scene_selection_changed)
+        # The middle of the view stays when its size changes: also when its scroll bars come or go, which Qt does a moment after
+        # a picture was put in its place (half a bar at every new root).
+        self.setResizeAnchor(QtWidgets.QGraphicsView.AnchorViewCenter)
+        self._put_at = None            # the place last put in the middle (centerOn)
         self._image = None
         self.layer_items = {}          # layer key -> its picture over the image (viewer_layers_dialog)
         self.bar_target = None         # the layer the stretch and band bars act on (layer_look.LayerLook), or the image
@@ -4026,7 +4030,23 @@ class ImageViewer(QtWidgets.QGraphicsView):
 
     def centerOn(self, *args, **kwargs):
         super().centerOn(*args, **kwargs)
+        item = isinstance(args[0], QtWidgets.QGraphicsItem)
+        self._put_at = args[0].sceneBoundingRect().center() if item else QtCore.QPointF(*args)
         self._trigger_highres_update()
+
+    def middle(self):
+        """(x, y) of the scene in the middle of the view: the exact place it was put at, as long as it stands there. Qt puts a
+        view on whole screen pixels, and not beyond the edge of the scene; "Fix" reads the place before every new root, and
+        what is read from the screen is up to a pixel off each time, always to the same side."""
+        vp, at = self.viewport(), self._put_at
+        if at is not None:
+            p, h, v = self.transform().map(at), self.horizontalScrollBar(), self.verticalScrollBar()
+            if all(bar.value() == max(bar.minimum(), min(bar.maximum(), int(there)))
+                   for bar, there in ((h, p.x() - vp.width() / 2), (v, p.y() - vp.height() / 2))):
+                return at.x(), at.y()
+        # (from the corners: viewport().rect().center() is a whole pixel, up to half a one beside the middle)
+        a, b = self.mapToScene(0, 0), self.mapToScene(vp.width(), vp.height())
+        return (a.x() + b.x()) / 2, (a.y() + b.y()) / 2
 
     #: Sharper viewport tiles are requested only above this many device pixels
     #: per preview pixel (see _on_highres_timer_timeout).
@@ -4421,6 +4441,8 @@ class ImageViewer(QtWidgets.QGraphicsView):
             if anchor_scene is not None and anchor_vp is not None:
                 self.setTransformationAnchor(QtWidgets.QGraphicsView.NoAnchor)
                 self.scale(scale_factor, scale_factor)
+                # its scroll bars come or go now, not when the point is under the cursor
+                QtWidgets.QApplication.sendEvent(self, QtCore.QEvent(QtCore.QEvent.LayoutRequest))
                 try:
                     now_vp = self.mapFromScene(anchor_scene)
                     dx = float(now_vp.x()) - anchor_vp.x()
@@ -7809,7 +7831,7 @@ class ImageViewer(QtWidgets.QGraphicsView):
             act_find = menu.addAction(f"Find canopy '{group_here}' in other images…")
         owner = self._find_project_owner()
         act_layers = menu.addAction("Layers…") if hasattr(owner, "open_layers_window") else None
-        act_remove = menu.addAction("Remove this image from CanoPie") if hasattr(owner, "remove_viewer") else None
+        act_remove = menu.addAction("Remove this image from CanoPie…") if hasattr(owner, "remove_viewer") else None
         # as in a polygon's own menu, for a click that fell beside the ones selected
         picked = [it for it in self._scene.selectedItems() if isinstance(it, (EditablePolygonItem, EditablePointItem))]
         act_delete_sel = None
@@ -9209,13 +9231,6 @@ class _ZoomBar(QtWidgets.QFrame):
     # the same ground even when the reference image is not shown (another
     # root), and switching roots lands on the same tree.
     @staticmethod
-    def _view_center_scene(v):
-        vp = v.viewport().rect()
-        tl = v.mapToScene(0, 0)
-        br = v.mapToScene(vp.width(), vp.height())
-        return ((tl.x() + br.x()) / 2.0, (tl.y() + br.y()) / 2.0)
-
-    @staticmethod
     def _linear(tr):
         return np.array([[tr.m11(), tr.m21()], [tr.m12(), tr.m22()]], np.float64)
 
@@ -9247,7 +9262,7 @@ class _ZoomBar(QtWidgets.QFrame):
             if g is None:
                 return False
             sid, to_ref, _from_ref = g
-            c = cls._view_center_scene(src)
+            c = src.middle()
             tr = src.transform()
             d = 25.0 / max(1e-9, math.hypot(tr.m11(), tr.m12()))
             P = np.asarray(to_ref(np.array([c, (c[0] + d, c[1]), (c[0], c[1] + d)], np.float64)), np.float64)
@@ -9372,58 +9387,14 @@ class _ZoomBar(QtWidgets.QFrame):
     
     @staticmethod
     def _get_view_center_ratio(viewer):
-        """Get the center of the visible area as a ratio (0-1) of the IMAGE rect (not scene).
-
-        THIS MUST BE THE EXACT INVERSE of `_apply_fixed_zoom`'s `centerOn(x, y)`
-        call, or "Fix Zoom" drifts a little further off-target on every single
-        root change (measured: a constant ~1/(zoom * image_dimension) step per
-        navigation, monotonic, never settling -- 12 passes at 2.35x zoom on a
-        4000x3000 image walked the anchor 0.0022 away from where the user
-        pinned it, with NO panning in between).
-
-        The previous implementation read back
-        `viewer.mapToScene(viewer.viewport().rect().center())`. `QRect.center()`
-        computes `(left() + right()) // 2` with `right() = width() - 1`, i.e. an
-        INTEGER-TRUNCATED half-width (e.g. 585 for a 1172px-wide viewport).
-        Qt's own `QGraphicsView::centerOn()` (what `_apply_fixed_zoom` calls to
-        SET the position) uses the true floating half-width (586.0 for the same
-        viewport) internally. Those two "center of the viewport" values differ
-        by about half a device pixel, and `ProjectTab._jump_to_index` calls the
-        capture path below (via `update_fixed_center`) UNCONDITIONALLY before
-        every root switch -- whether or not the user actually panned -- so that
-        fixed sub-pixel offset got re-baked into `_fixed_center_norm` on every
-        navigation, in the same direction, forever.
-
-        Fix: derive the viewport's true geometric center by averaging the
-        SCENE positions of its two integer corners (0, 0) and (width, height)
-        instead of mapping a single integer-rounded center point. `mapToScene`
-        only accepts QPoint (integer) here, not QPointF, so corner averaging
-        (an affine map, so exact) is the way to get sub-pixel precision without
-        it. Verified empirically: with this change, applying `_apply_fixed_zoom`
-        and then immediately reading it back via this function is a lossless
-        round trip (zero drift over 12 repeated passes with no panning),
-        whereas the old code drifted by a constant, non-zero amount every pass.
-        """
+        """The middle of the view as a ratio (0-1) of the IMAGE rect (not the scene): the inverse of what `_apply_fixed_zoom`
+        does with it, to a fraction of a pixel (see ImageViewer.middle), so that no root change moves it."""
         try:
-            # 1. Get the Image Item's bounding rect (the content)
             img_rect = viewer._get_image_rect()
             if img_rect.isEmpty():
                 return (0.5, 0.5)
-
-            # 2. Get the TRUE (sub-pixel) center of the viewport in Scene
-            #    coordinates by averaging the mapped corners -- see docstring.
-            vp = viewer.viewport().rect()
-            top_left = viewer.mapToScene(0, 0)
-            bottom_right = viewer.mapToScene(vp.width(), vp.height())
-            scene_cx = (top_left.x() + bottom_right.x()) / 2.0
-            scene_cy = (top_left.y() + bottom_right.y()) / 2.0
-
-            # 3. Calculate position relative to the Image Rect
-            #    (0,0) = top-left of image, (1,1) = bottom-right
-            rx = (scene_cx - img_rect.left()) / img_rect.width()
-            ry = (scene_cy - img_rect.top()) / img_rect.height()
-
-            return (rx, ry)
+            x, y = viewer.middle()
+            return ((x - img_rect.left()) / img_rect.width(), (y - img_rect.top()) / img_rect.height())
         except Exception:
             return (0.5, 0.5)
 

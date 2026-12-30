@@ -893,10 +893,10 @@ def test_a_right_click_beside_them_offers_it_only_for_several(plain, monkeypatch
     seen = _menu(monkeypatch)
     items[A].setSelected(True)
     _right_click_beside(v)
-    assert seen[-1] == ["Paste geometry here", "Layers…", "Remove this image from CanoPie"]
+    assert seen[-1] == ["Paste geometry here", "Layers…", "Remove this image from CanoPie…"]
     items[B].setSelected(True)
     _right_click_beside(v)
-    assert seen[-1] == ["Paste geometry here", "Layers…", "Remove this image from CanoPie", "Delete all selected (2)"]
+    assert seen[-1] == ["Paste geometry here", "Layers…", "Remove this image from CanoPie…", "Delete all selected (2)"]
     assert _picked(v) == [A, B]
 
 

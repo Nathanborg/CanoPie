@@ -414,6 +414,8 @@ class AlignmentDialog(QtWidgets.QDialog):
         if not f or t is None:
             return None
         tg = CF.frame_for(fp, ax=t["ax"])
+        if tg is None:
+            return None
         W, H = self._export_wh()
         if center is not None:
             d = max(8.0, 0.05 * min(W, H))
@@ -552,8 +554,10 @@ class AlignmentDialog(QtWidgets.QDialog):
         return None
 
     def _spot_pairs(self, t):
-        """Matched spots of one target, in raw file pixels."""
+        """Matched spots of one target, in raw file pixels, and its frame (None when the image cannot be read)."""
         tg = CF.frame_for(t["fp"], ax=t["ax"])
+        if tg is None:
+            return [], None
         rw, rh = self._raw_wh(self.ref_geo)
         tw, th = self._raw_wh(tg)
         out = []
@@ -597,7 +601,8 @@ class AlignmentDialog(QtWidgets.QDialog):
             self.table.setItem(row, 0, name)
             n_ok = sum(1 for p in pairs if p["dst"] is not None)
             if fit is None:
-                for c, txt in enumerate(["0 / %d" % len(pairs), "", "", "", "", "not enough spots found"], 1):
+                for c, txt in enumerate(["0 / %d" % len(pairs), "", "", "", "", "not enough spots found"] if tg is not None
+                                        else ["", "", "", "", "", "this image cannot be read"], 1):
                     self.table.setItem(row, c, QtWidgets.QTableWidgetItem(txt))
                 continue
             s, ang, _tx, _ty = VA.similarity_params(fit["M"])
@@ -640,6 +645,8 @@ class AlignmentDialog(QtWidgets.QDialog):
         browser. They count in the fit only once moved."""
         for t in self.targets:
             tg = CF.frame_for(t["fp"], ax=t["ax"])
+            if tg is None:
+                continue
             rw, rh = self._raw_wh(self.ref_geo)
             tw, th = self._raw_wh(tg)
             fit = self.fits.get(t["fp"])
@@ -729,7 +736,7 @@ class AlignmentDialog(QtWidgets.QDialog):
         self._store(targets, root)
         msg = f"Aligned {len(targets)} {self.OF}(s) to {os.path.basename(self.ref_fp)}."
         if missing:
-            msg += "\nNot aligned (too few spots): " + ", ".join(missing)
+            msg += "\nNot aligned (the list says why): " + ", ".join(missing)
         self.info.setText(msg.replace("\n", "<br>"))
 
     def _store(self, targets, root):

@@ -308,16 +308,18 @@ class RemoveImageCommand(QtWidgets.QUndoCommand):
 
 
 def ask(tab, name, polygons):
-    """What is to become of the polygons on it: "keep", "remove", or None: it stays."""
+    """Whether it goes, and what becomes of the polygons on it (how many): "keep", "remove", or None: it stays."""
     some = f"{polygons} polygons are" if polygons != 1 else "1 polygon is"
     them, they = ("them", "they stay") if polygons != 1 else ("it", "it stays")
     box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, "Remove from CanoPie",
                                 f"Remove {name} from CanoPie? The file stays on the disk.", parent=tab.window())
-    box.setInformativeText(f"{some} drawn on it. If you keep {them}, {they} in the project and in its exports, and on the "
+    box.setInformativeText("Ctrl+Z brings it back." if not polygons else
+                           f"{some} drawn on it. If you keep {them}, {they} in the project and in its exports, and on the "
                            "image when you add it again.\n\nCtrl+Z brings everything back.")
-    keep = box.addButton(f"Remove, keep the polygon{'s' * (polygons != 1)}", QtWidgets.QMessageBox.AcceptRole)
-    both = box.addButton(f"Remove with {'its' if polygons != 1 else 'the'} polygon{'s' * (polygons != 1)}",
-                         QtWidgets.QMessageBox.DestructiveRole)
+    keep = box.addButton("Remove" if not polygons else f"Remove, keep the polygon{'s' * (polygons != 1)}",
+                         QtWidgets.QMessageBox.AcceptRole)
+    both = polygons and box.addButton(f"Remove with {'its' if polygons != 1 else 'the'} polygon{'s' * (polygons != 1)}",
+                                      QtWidgets.QMessageBox.DestructiveRole)
     box.setDefaultButton(keep)
     box.setEscapeButton(box.addButton(QtWidgets.QMessageBox.Cancel))
     box.exec_()
@@ -327,7 +329,7 @@ def ask(tab, name, polygons):
 
 
 def remove(tab, viewer):
-    """The image of this window, out of CanoPie. Asked first only when polygons are drawn on it."""
+    """The image of this window, out of CanoPie. Always asked first."""
     path = getattr(getattr(viewer, "image_data", None), "filepath", None)
     if not path:
         return False
@@ -335,7 +337,7 @@ def remove(tab, viewer):
         _tell(tab, "The images of this root are still being loaded: remove it when they are all there.")
         return False
     groups = [g for g, _fp in tab._poly_index_lookup(path)]
-    what = ask(tab, os.path.basename(path), len(set(groups))) if groups else "keep"
+    what = ask(tab, os.path.basename(path), len(set(groups)))
     if what is None:
         return False
     tab._flush_dirty_polygons()                      # (what was moved or edited is written before the window goes)

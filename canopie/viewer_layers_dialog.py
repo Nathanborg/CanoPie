@@ -516,6 +516,8 @@ class ViewerLayers(QtCore.QObject):
 
     def reload(self, main):
         """Read the layers of an image again: their files changed."""
+        from .remote_raster import forget_outages
+        forget_outages()                           # (a server that did not answer, a link whose file was not there)
         paths = {VL.layer_key(x) for x in self.layers(main)}
         for key in [k for k in self._kept if k[-1] in paths]:
             del self._kept[key]

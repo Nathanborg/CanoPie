@@ -158,6 +158,12 @@ Examples: 10 consecutive multispectral bands from one capture, or one phenocam t
 Navigation (`next_group`/`prev_group`/`_jump_to_index` → `load_image_group`) swaps which
 images are shown and reloads that root's polygons.
 
+**Fix** (`_ZoomBar`, on by default) takes the zoom and the place from root to root. `_jump_to_index` reads the place from a viewer
+before each new root, so read it with `ImageViewer.middle()`, never from the screen: that is the exact place `centerOn` was
+given, as long as the view stands there. Qt puts a view on whole pixels, and shows or hides its scroll bars a moment *after* the
+picture is in its place. A viewer therefore keeps its middle when its size changes (`AnchorViewCenter`). To keep another point in
+place, as the wheel does, send it a `LayoutRequest` first: its scroll bars come or go at once.
+
 ### Two loading modes
 - **`dual_folder`** — two synchronized folders (e.g. multispectral + thermal/RGB) aligned via `root_offset`.
 - **`rgb_only`** — a single folder or hand-picked file set (RGB or stacked bands).
@@ -242,9 +248,12 @@ project it first gives every polygon its file, or the first one written would be
 - It is more than a cache when two images of the project have one file name, in two folders. The file of a polygon has
   that name, not the folder, so only the overview says which of the two it is on. A file newer than the overview goes to
   the image the overview names, and in such a project a save writes it at once (`_names_twice`).
+- A save (`save_polygons_to_json`) leaves the polygons alone that are as their files say (`rec.unchanged`: never read, or
+  the same as when they were read, and the file too). They are neither read nor compared: that was 9 to 20 ms for each. So
+  a change need not be marked to be saved, but read a record before you change it: the file is read over it otherwise. In
+  another folder they get a copy of their file (`rec.copy_to`).
 - A root marked as changed (`_dirty_polygon_roots`) is saved on the way to another root and at a refresh:
-  `save_polygons_to_json(root)`. The files of crowns that were only read are left alone (`dump_sidecar(if_changed=True)`),
-  and the overview waits until nothing is loaded or drawn (`_overview_soon`): 35 MB and 5 s of work for 32,770 polygons.
+  `save_polygons_to_json(root)`. The overview then waits until nothing is loaded or drawn (`_overview_soon`): 35 MB and 5 s of work for 32,770 polygons.
   It is dropped when the tab has another project by then, whose polygons may not be read yet.
   The set of marked roots does not exist before the first change, and the save then takes every root for changed. Callers
   that save what they changed themselves rely on that, so do not create the set earlier.
@@ -701,6 +710,8 @@ inside `_raw_image_dims` / `get_geotiff_transform` / `epsg_from_geotiff`), so th
 is the full raster, never the preview, and the canopy finder reads `.cogref` window by window.
 A pointer whose server answered that the file is not there (404, 410) is remembered (`remote_raster.gone(path)`, by the
 pointer's path and time): `load_image_group` shows the other images without waiting for it and asks again beside them.
+For `GONE_S` (a minute) `open_pointer` gives that answer without asking, whoever wants the image; `gone(path,
+ask_again=True)` and `forget_outages()`, for what the user does to try again, end that.
 Data portals: `remote_portal.py` (no Qt, no GDAL) finds a Hub site's org, searches it and classifies
 items as stream / download / vector, downloads (zip-slip safe) and turns feature services (GeoJSON
 pages), GeoPackages (sqlite3 + Shapely WKB) and GeoJSON into shapefiles; `portal_finder_dialog.py` is
@@ -915,8 +926,8 @@ values measured on its own pixels.
 finds the viewer under the pointer. `ProjectTab._open_dropped` asks with `DroppedImagesDialog`: add to the root
 (`add_images_to_root`), inside a viewer (`ViewerLayers.add_and_tell`), or open in place of what is there.
 
-**An image taken out** (`remove_image.remove`, from the ✕ over a window or its menu; `ProjectTab.remove_viewer`) leaves the
-lists of its root, and its window goes while the others stay as they are. One undo step brings it back. After any change
+**An image taken out** (`remove_image.remove`, from the ✕ over a window or its menu, always after a question;
+`ProjectTab.remove_viewer`) leaves the lists of its root, and its window goes while the others stay as they are. One undo step brings it back. After any change
 of the roots or their images call `remove_image.changed(tab, images)`: it renews what is derived from the lists,
 `root_mapping.json` too (a project opens with what that file lists), and gives the polygons the number their root has now.
 `load_polygons` hides a polygon whose number is not that of its image's root.

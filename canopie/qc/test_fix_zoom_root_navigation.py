@@ -36,7 +36,8 @@ matching the reported "gets worse the more you navigate" symptom exactly
 
 THE FIX
 -------
-`_ZoomBar._get_view_center_ratio` now derives the viewport's TRUE geometric
+`_ZoomBar._get_view_center_ratio` (since 2026-12-29: `ImageViewer.middle`, which
+first asks where the view was put) derives the viewport's TRUE geometric
 center by averaging the scene positions of its two integer corners
 (0, 0) and (width, height) -- an exact inverse of `centerOn`'s continuous
 half-width math -- instead of mapping a single integer-rounded center point.
@@ -44,10 +45,14 @@ half-width math -- instead of mapping a single integer-rounded center point.
 corner-averaging (an affine map, hence exact) is how sub-pixel precision is
 recovered without it.
 """
+import cv2
+import numpy as np
 import pytest
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from canopie.image_viewer import ImageViewer, _ZoomBar
+
+from .test_own_window import canopie, look, middle, screen  # noqa: F401 (canopie, screen: fixtures)
 
 # Subsystem markers -- see pytest.ini and canopie/qc/which_tests.py.
 pytestmark = [pytest.mark.viewer]
@@ -257,3 +262,130 @@ def test_apply_and_read_back_fixed_center_round_trips_exactly(
 
     assert abs(rx - 0.41) <= max_err_x, f"x round-trip off by {abs(rx-0.41)}"
     assert abs(ry - 0.59) <= max_err_y, f"y round-trip off by {abs(ry-0.59)}"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-29: the place still moved, by half a scroll bar (13 pixels) at a root
+# whose viewers got or lost one after the picture was in its place, by up to a
+# pixel at every root whose pictures have another size (Qt puts a view on whole
+# pixels, and what was read back was stored), and further at a root with fewer
+# images, whose wider viewers cannot have that place in the middle.
+# ---------------------------------------------------------------------------
+def _off(v, place):
+    """How far the middle of the view is from this place, in screen pixels (the larger of the two ways)."""
+    r = v._image.sceneBoundingRect()
+    return np.abs(np.subtract(middle(v), place) * (r.width(), r.height())).max() * v.current_zoom_factor()
+
+
+def _roots(canopie, folder, sizes):  # noqa: F811
+    """A project of these roots, each a list of picture sizes, in the main window. The names of the images of each root."""
+    names = [[f"{i}_{k}.png" for k in range(len(root))] for i, root in enumerate(sizes)]
+    for root, of in zip(sizes, names):
+        for (w, h), name in zip(root, of):
+            cv2.imwrite(str(folder / name), np.zeros((h, w, 3), np.uint8))
+    canopie.open(*[folder / n for of in names for n in of], batch=len(sizes[0]))
+    return names
+
+
+def _go_round(canopie, names, times=2):  # noqa: F811
+    """To each root and back to the first, again and again: where the views of the first are then, against before (pixels)."""
+    start, others = [middle(v) for v in canopie.pt._tab_viewers()], []
+    for i in [*range(1, len(names)), 0] * times:
+        canopie.pt._jump_to_index(i)
+        canopie.loaded(*names[i])
+        if i:
+            others.append(_off(canopie.pt._tab_viewers()[0], start[0]))
+    return max(_off(v, place) for v, place in zip(canopie.pt._tab_viewers(), start)), others
+
+
+LARGE = (1600, 1200)
+
+
+@pytest.mark.parametrize("sizes, zoom", [
+    ([[(240, 180)] * 2] * 3, 3.0),
+    ([[(1600, 700)] * 2] * 3, 1.0),
+    ([[LARGE] * 2, [(1613, 1187)] * 2, [(1377, 1091)] * 2], 3.0),
+    ([[LARGE] * 2, [LARGE] * 2, [LARGE]], 1.5),
+], ids=["scroll bars come", "a scroll bar goes", "pictures of other sizes", "a root with fewer images"])
+def test_the_view_stays_from_root_to_root(canopie, tmp_path, sizes, zoom):  # noqa: F811
+    names = _roots(canopie, tmp_path, sizes)
+    if zoom > 1:
+        look(canopie.pt._tab_viewers()[0], zoom, 0.4, 0.6)
+        canopie.pump(0.05)
+    back, others = _go_round(canopie, names)
+    assert back < 1.5                                       # (a place between two pixels may go to either: that does not add up)
+    if len(sizes[-1]) == len(sizes[0]):
+        assert max(others) < 1.5                            # (whole pixels of a picture of another size)
+    else:
+        assert others[1] > 20                               # (there it cannot be in the middle: that is not kept)
+
+
+def test_aligned_viewers_stay_from_root_to_root(canopie, tmp_path):  # noqa: F811
+    """They are placed by what they show, not by parts of their size."""
+    names = _roots(canopie, tmp_path, [[LARGE] * 2] * 3)
+    files = [str(tmp_path / n) for of in names for n in of]
+    turned = {}
+    for i, f in enumerate(files[1:], 1):                    # (each a little turned, larger and beside)
+        s, a = 1 + 0.013 * i, np.radians(0.7 * i)
+        turned[f] = {"M": [[s * np.cos(a), -s * np.sin(a), 11.3 * i], [s * np.sin(a), s * np.cos(a), -7.7 * i]]}
+    canopie.pt.apply_view_alignment(files[0], turned)
+    v, w = canopie.pt._tab_viewers()
+    look(v, 3.0, 0.44, 0.53)
+    canopie.pump(0.05)
+    assert _off(w, middle(v)) > 5                           # (another part of its picture: the same ground)
+    assert _go_round(canopie, names)[0] < 1.5
+
+
+def test_the_middle_stays_when_the_view_gets_another_size(viewer_factory, qapp):
+    v = _viewer_with_pinned_view(viewer_factory, qapp, zoom=2.0, center_norm=(0.4, 0.6))
+    for size in ((700, 500), (1251, 933), (640, 877), (1200, 900)):
+        v.resize(*size)
+        qapp.processEvents()
+        assert _off(v, (0.4, 0.6)) < 1
+        assert _ZoomBar._get_view_center_ratio(v) == pytest.approx((0.4, 0.6), abs=1e-9)
+
+
+@pytest.mark.parametrize("pan", [1, -1, 40])
+def test_a_pan_with_the_scroll_bar_is_what_is_kept(viewer_factory, qapp, pan):
+    """However small: only a view that was not moved is taken for standing where it was put."""
+    v = _viewer_with_pinned_view(viewer_factory, qapp, zoom=2.0, center_norm=(0.4, 0.6))
+    v.horizontalScrollBar().setValue(v.horizontalScrollBar().value() + pan)
+    _ZoomBar.update_fixed_center(v)
+    assert _off(v, _ZoomBar._fixed_center_norm) < 0.01
+    assert (_ZoomBar._fixed_center_norm[0] - 0.4) * 4000 * 2.0 == pytest.approx(pan, abs=1)
+
+
+def test_without_fix_an_image_that_is_read_again_stays(canopie, tmp_path):  # noqa: F811
+    """As after each edit of it: a pixel was lost each time."""
+    _roots(canopie, tmp_path, [[LARGE] * 2])
+    v = canopie.pt._tab_viewers()[0]
+    _ZoomBar._zoom_sync_enabled = False
+    look(v, 3.0, 0.4, 0.6)
+    canopie.pump(0.05)
+    place = middle(v)
+    for _ in range(4):
+        canopie.pt.refresh_single_viewer(v)
+        canopie.pump(0.02)
+    assert _off(v, place) < 0.01
+
+
+def test_the_wheel_keeps_the_point_under_the_cursor_when_a_scroll_bar_comes(viewer_factory, qapp):
+    v = viewer_factory()
+    v.resize(480, 640)
+    v.show()
+    v.set_image(_make_pixmap(1600, 1200))
+    for _ in range(3):
+        qapp.processEvents()
+    came = 0
+    for _ in range(6):
+        pos = QtCore.QPoint(int(0.7 * v.viewport().width()), int(0.35 * v.viewport().height()))
+        point, had = v.mapToScene(pos), v.verticalScrollBar().isVisible()
+        v._last_wheel_time = v._wheel_gesture_time = 0.0    # (each notch alone: the next one would put it right)
+        v.wheelEvent(QtGui.QWheelEvent(QtCore.QPointF(pos), QtCore.QPointF(v.mapToGlobal(pos)), QtCore.QPoint(0, 120),
+                                       QtCore.QPoint(0, 120), QtCore.Qt.NoButton, QtCore.Qt.NoModifier,
+                                       QtCore.Qt.NoScrollPhase, False))
+        for _ in range(3):
+            qapp.processEvents()
+        came += v.verticalScrollBar().isVisible() != had
+        assert abs(v.mapFromScene(point).x() - pos.x()) <= 1       # (across: that is where the bar takes its part)
+    assert came == 1

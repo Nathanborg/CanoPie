@@ -68,7 +68,7 @@ def drawn(screen, name):
 
 @pytest.fixture
 def answer(monkeypatch):
-    """What is answered when it asks about the polygons; .asked: (name, how many)."""
+    """What is answered when it asks; .asked: (name, how many polygons are on it)."""
     class Answer:
         says, asked = "keep", []
     a = Answer()
@@ -92,7 +92,7 @@ def test_a_window_goes_and_the_others_stay_as_they_are(screen, tmp_path, answer)
     assert names(screen) == [f"{c}.png" for c in "acdefg"] and roots(screen) == [names(screen)]
     now = screen.viewers()
     assert all(now[n] is v[n] for n in now) and now["c.png"].current_zoom_factor() == zoom      # (nothing was loaded)
-    assert os.path.exists(files[1]) and not answer.asked and screen.pt.get_root_by_filepath(files[1]) is None
+    assert os.path.exists(files[1]) and answer.asked == [("b.png", 0)] and screen.pt.get_root_by_filepath(files[1]) is None
     assert screen.pt.image_data_groups[screen.pt.root_names[0]] == [f for f in files if f != files[1]]
     assert [os.path.basename(p) for p in screen.pt._collect_all_image_paths_for_exif()] == names(screen)
     close(screen, "a.png")
@@ -153,6 +153,28 @@ def test_what_becomes_of_its_polygons_is_asked(screen, tmp_path, monkeypatch, an
     assert not pt.undo_stack.canUndo()                  # (it was one step)
 
 
+@pytest.mark.parametrize("how", ["the X", "the menu"])
+def test_it_is_always_asked_first(screen, tmp_path, monkeypatch, answer, how):
+    """One click on the X, beside the name and the button of the own window, took out an image without polygons."""
+    screen.open(*photos(tmp_path / "f", "a.png", "b.png"))
+    v = screen.viewers()
+
+    def press():
+        if how == "the X":
+            return close(screen, "b.png")
+        monkeypatch.setattr(QtWidgets.QMenu, "exec_", lambda menu, *a: next(
+            x for x in menu.actions() if x.text() == "Remove this image from CanoPie…"))
+        at = v["b.png"].viewport().rect().center()
+        v["b.png"].contextMenuEvent(QtGui.QContextMenuEvent(QtGui.QContextMenuEvent.Mouse, at, v["b.png"].viewport().mapToGlobal(at)))
+    answer.says = None
+    press()
+    assert answer.asked == [("b.png", 0)] and names(screen) == ["a.png", "b.png"] and roots(screen) == [["a.png", "b.png"]]
+    assert screen.viewers() == v and screen.pt.undo_stack.count() == 0
+    answer.says = "keep"
+    press()
+    assert answer.asked == [("b.png", 0)] * 2 and names(screen) == ["a.png"] and roots(screen) == [["a.png"]]
+
+
 def test_the_question(screen, tmp_path, monkeypatch):
     said = {}
 
@@ -165,6 +187,10 @@ def test_the_question(screen, tmp_path, monkeypatch):
         assert RI.ask(screen.pt, "a.png", n) == back
         assert "Remove a.png from CanoPie? The file stays on the disk." in said["text"]
         assert ("7 polygons are drawn on it" if n == 7 else "1 polygon is drawn on it") in said["text"]
+    for wanted, back in (("Remove", "keep"), ("Cancel", None)):
+        assert RI.ask(screen.pt, "a.png", 0) == back
+        assert said == {"text": "Remove a.png from CanoPie? The file stays on the disk. Ctrl+Z brings it back.",
+                        "buttons": ["Remove", "Cancel"]}
 
 
 def test_with_its_last_image_a_root_goes_and_the_next_is_shown(screen, tmp_path, answer):
@@ -333,7 +359,8 @@ def test_one_that_is_added_again(screen, tmp_path, monkeypatch, answer, folder, 
         close(screen, name)
     pt.add_images_to_root([c, b])
     screen.loaded("a.png", "b.png", "c.png")
-    assert drawn(screen, "b.png") == drawn(screen, "c.png") == ["crown"] and answer.asked == [("b.png", 1), ("c.png", 1)]
+    assert drawn(screen, "b.png") == drawn(screen, "c.png") == ["crown"] and answer.asked == [
+        ("b.png", 1), ("c.png", 1), ("d.png", 0)]
     if saved:
         pt.save_project_quick()
         screen.pump(0.3)
@@ -446,18 +473,6 @@ def test_its_layers_come_back_with_it(screen, tmp_path, answer):
     screen.loaded("a.png", "b.png")
     assert set(screen.viewers()["a.png"].layer_items) == {VL.norm(b), VL.norm(over)}
     w.close()
-
-
-def test_the_menu_of_a_window(screen, tmp_path, monkeypatch, answer):
-    screen.open(*photos(tmp_path / "f", "a.png", "b.png"))
-    v = screen.viewers()["a.png"]
-
-    def exec_(menu, *a):
-        return next(x for x in menu.actions() if x.text() == "Remove this image from CanoPie")
-    monkeypatch.setattr(QtWidgets.QMenu, "exec_", exec_)
-    at = v.viewport().rect().center()
-    v.contextMenuEvent(QtGui.QContextMenuEvent(QtGui.QContextMenuEvent.Mouse, at, v.viewport().mapToGlobal(at)))
-    assert names(screen) == ["b.png"]
 
 
 def test_not_while_a_root_is_loading_and_not_after_another_project(screen, tmp_path, monkeypatch, answer):

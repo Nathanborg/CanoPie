@@ -44,9 +44,9 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   **A** / **D**), the image with a click on its tab or **W** / **S**. With **Fix** on, all tabs show the same place at the
   same zoom. F11 again, or closing the window, brings the project back. Nothing is read again on the way, and only the
   tab in front reads sharp detail. Another project can stay open in the main window beside it.
-- **Remove an image from CanoPie**: ✕ beside its name, or right-click > *Remove this image from CanoPie*. The file stays
-  on the disk. When polygons are drawn on the image you are asked whether to keep them, and **Ctrl+Z** brings the image
-  back. The other viewers keep their zoom and their layers, and the image stays out when the project is opened again.
+- **Remove an image from CanoPie**: ✕ beside its name, or right-click > *Remove this image from CanoPie…*. You are always
+  asked first, and, when polygons are drawn on the image, whether to keep them. The file stays on the disk, and **Ctrl+Z**
+  brings the image back. The other viewers keep their zoom and their layers, and the image stays out when the project is opened again.
 - **Edit size** (right-click a polygon, under *Edit vertices*): a box with a handle at each corner makes the
   polygon larger or smaller and keeps its shape; the size is shown in % of what it was. **+** and **-** work too,
   **Enter** keeps the new size and **Esc** takes it back. Several selected polygons are resized together, each
@@ -193,6 +193,18 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   all the lists.
 
 ### Fixed
+- **With *Fix* on, the view stays where you put it, from root to root.** It moved at each new root: by half a scroll bar
+  (13 pixels on a screen at 150 %) when its viewers got or lost one, by up to a pixel when the pictures have another size,
+  and further after a root with fewer images. It stays now with aligned viewers and in the project's own window too, and
+  no pixel is lost on the way into that window and back, or with *Fix* off when an image is read again after an edit. A
+  viewer also keeps what is in its middle when the window is made larger or smaller.
+- **Save Project, and closing a project with Yes, write only the polygons that were changed.** Every polygon of the project
+  was read and written again. With 32,769 of them that took more than 8 minutes, in which the window did not answer; now
+  about 1 s, and 2 to 3 s when all of them have been read (by a CSV export, for example). Saved into another folder, the
+  files of the polygons are copied as they are: about half a minute.
+- **Align viewers works when one of the images cannot be read** (the link of a remote image is dead, for example). The
+  window ended in an error after the search, and nothing could be applied. Now the others are aligned, and the line of that
+  image says that it cannot be read.
 - **Refresh Viewer (E), Ctrl+Q and going to another root are quick in a project with many polygons.** Each wrote more
   than was needed before the image came: the files of all the crowns you had zoomed on, and a list of every polygon of
   the project (35 MB for 32,770 polygons), the refresh even when nothing had been changed. Now only the polygons you
@@ -205,8 +217,9 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   answers meanwhile.
 - **A remote image that is gone from its server is told once.** At every refresh, and each time you came back to its
   root, all the images waited for the server's answer and a message asked for another OK. The others no longer wait, the
-  status bar says it from the second time on, and the image comes back when the file is there again. The message, and the
-  line of a layer from such a link, give the reason (*HTTP 404 Not Found*) without the web page around it.
+  status bar says it from the second time on, and the image comes back when the file is there again. Everything else that
+  wants such an image (a save, *Align viewers*...) asks its server once a minute at most; a refresh, and *Reload* in the
+  *Layers* window, ask at once. The message, and the line of a layer from such a link, give the reason (*HTTP 404 Not Found*) without the web page around it.
 - **A rotated GeoTIFF has its place in the world.** Such a file gives its position as a matrix (frames exported as
   `..._aligned.cog.tif`, for example), which was not read: its polygons went into the shapefile without coordinates on
   the ground, and nothing could be related to it. A GeoTIFF whose coordinates are those of the middle of the pixel was

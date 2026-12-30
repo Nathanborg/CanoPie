@@ -40,6 +40,8 @@ import json
 import logging
 import math
 import os
+import pickle
+import shutil
 import threading
 from collections import OrderedDict
 
@@ -577,8 +579,11 @@ class LazyPolygonRecord(dict):
 
     #: Keys that must never be answered from the coarse overview.
     _EXACT_KEYS = frozenset({'points', 'coordinates', 'properties', 'lod', *KEPT_KEYS})
+    #: About the outline on screen, which is not the file's: older versions wrote them there, for another outline maybe.
+    _SCREEN_KEYS = frozenset({'display_points', 'display_level', 'full_point_count'})
     _unread = False
     _points_read = None
+    _as_read = None
 
     def __init__(self, meta, source_path, pinned=()):
         super().__init__(meta)
@@ -612,6 +617,32 @@ class LazyPolygonRecord(dict):
         return self._source_path
 
     @property
+    def unchanged(self):
+        """Its file says what it says: it was never read, or neither of the two was changed since."""
+        return not self._materialised or self._as_read == self._says()
+
+    def _says(self):
+        """What it says and which file that is from, in short. (Without its root's number, which no file is trusted for.)"""
+        try:
+            st = os.stat(self._source_path)
+            what = [(k, v) for k, v in dict.items(self) if k != 'root' and not k.startswith('display_')]
+            return st.st_mtime_ns, st.st_size, hash(pickle.dumps(what, -1))
+        except Exception:
+            return object()                # (its file is gone, for example: like nothing else)
+
+    def is_from(self, path):
+        """Is this its file?"""
+        return self._source_path == path or _written_key(self._source_path) == _written_key(path)
+
+    def copy_to(self, path):
+        """A copy of its file, in another folder (a project saved under another name): that is its file then."""
+        from PyQt5.QtCore import QFile
+        if not QFile.copy(self._source_path, path):      # (Windows' own copy, a third of the time; never over a file)
+            shutil.copyfile(self._source_path, path + ".tmp")
+            os.replace(path + ".tmp", path)
+        self._source_path = path
+
+    @property
     def display_holds(self):
         """True while `display_points` is the coarse level of its outline: until its points are others than its file's."""
         return not self._materialised or dict.get(self, 'points') is self._points_read
@@ -636,20 +667,19 @@ class LazyPolygonRecord(dict):
         if not isinstance(full, dict):
             self._unread = True
             return
-        display = dict.get(self, 'display_points')
+        late = self._unread
         keep = {k: dict.get(self, k) for k in self._pinned if dict.get(self, k) is not None}
-        if self._unread:                   # read at last: what was changed in the meantime stays
+        if late:                           # read at last: what was changed in the meantime stays
             self._unread = False
             since = {k: dict.get(self, k) for k in self._EXACT_KEYS}
             keep.update({k: v for k, v in since.items() if v is not None and len(v)})
             if 'properties' in keep:
                 keep['properties'] = {**(full.get('properties') or {}), **keep['properties']}
-        dict.update(self, full)
+        dict.update(self, {k: v for k, v in full.items() if k not in self._SCREEN_KEYS})
         self._points_read = full.get('points')
-        if display is not None:
-            dict.__setitem__(self, 'display_points', display)
         for k, v in keep.items():
             dict.__setitem__(self, k, v)
+        self._as_read = None if late else self._says()
 
     def __getitem__(self, key):
         if key in self._EXACT_KEYS and not self._materialised:

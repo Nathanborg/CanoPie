@@ -141,6 +141,9 @@ FEATURE_MAP = {
     "test_own_window": (
         "A project in its own window",
         "a tab per image, other roots, the shared zoom, what goes to one image, two projects, its windows, back, closing"),
+    "test_save_project": (
+        "Saving a project with many crowns",
+        "opens and writes only what was changed; another folder gets copies; the size of an image is asked for once"),
     "test_refresh_viewer": (
         "Refresh Viewer with many crowns",
         "writes only what was changed, the overview later in the background; one window's crowns after the other"),
@@ -251,7 +254,8 @@ FEATURE_MAP = {
         "the post-editor refresh reaches the stretch-aware renderer instead of silently falling back"),
     "test_fix_zoom_root_navigation": (
         "Fix Zoom anchor across root navigation",
-        "the pinned view center reads back exactly what centerOn set (sub-pixel), so N root changes with no panning never move it"),
+        "the pinned view center reads back exactly what centerOn set (sub-pixel), so N root changes with no panning never move it; "
+        "nor do scroll bars that come or go, pictures of other sizes or a root with fewer images; the wheel keeps its point"),
     "test_root_slider": (
         "The root slider and the grid end on the same root",
         "a slider move made while a root loads is carried out (the last one wins, the root in flight is not drawn); a move waiting its "

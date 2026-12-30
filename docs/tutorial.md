@@ -159,9 +159,9 @@ no file is changed. The *Layers* window shows the projection of each layer once 
 
 ### Remove an image
 
-✕ beside the name of an image, or right-click > *Remove this image from CanoPie*, takes it out of
-the project. The file stays on the disk. If polygons are drawn on it you are asked whether to keep
-them, and **Ctrl+Z** brings the image back.
+✕ beside the name of an image, or right-click > *Remove this image from CanoPie…*, takes it out of
+the project. You are asked first, and, if polygons are drawn on it, whether to keep them. The file
+stays on the disk, and **Ctrl+Z** brings the image back.
 
 ## 5. Draw and manage polygons
 

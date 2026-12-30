@@ -16,6 +16,7 @@ import threading
 import pickle
 import concurrent.futures
 import copy
+import functools
 import traceback
 
 # Windows subprocess flag to hide console window
@@ -12898,7 +12899,7 @@ class ProjectTab(QtWidgets.QWidget):
                 global_mods=global_mods,
                 stop_event=stop_event
             )
-            dead = gone(fp)
+            dead = gone(fp, ask_again=True)
             if dead:
                 # Its server said there is no such file. The other images do not wait to hear it again (1 to 6 s at
                 # every refresh); it is asked all the same.
@@ -29784,6 +29785,7 @@ class ProjectTab(QtWidgets.QWidget):
                     return rn
             return None
 
+        @functools.lru_cache(maxsize=None)          # (asked for each polygon)
         def _viewer_effective_hw(fp: str):
             """
             The basis polygons are SAVED in. Returns (H, W) or (None, None).
@@ -29933,40 +29935,10 @@ class ProjectTab(QtWidgets.QWidget):
             # untouched sidecar. See _poly_index_lookup.
             to_save = {}
             all_polys = getattr(self, "all_polygons", {}) or {}
-            n_lazy_skipped = 0
-
             for fp in filepaths_in_root:
                 for g, stored_fp in self._poly_index_lookup(fp):
-                    if not (g in all_polys and stored_fp in all_polys[g]):
-                        continue
-                    record = all_polys[g][stored_fp]
-
-                    # An unmodified pyramid record must not be paged in just to
-                    # write it back out unchanged.
-                    #
-                    # A LazyPolygonRecord that has never materialised has never
-                    # had its geometry read, so by construction nothing has
-                    # changed it -- the same argument _write_polygon_overview
-                    # already relies on. Saving it anyway would call
-                    # _normalize_points_for_save, whose first line asks for
-                    # 'points' and therefore materialises it: on the real BCI
-                    # project that is 3504 files, ~90 MB and ~5 s of JSON
-                    # parsing, on the GUI thread, every time a single polygon
-                    # is drawn (drawing marks the whole root dirty). The
-                    # pyramid exists precisely to avoid that.
-                    if isinstance(record, polygon_lod.LazyPolygonRecord) and \
-                            not record.is_materialised:
-                        n_lazy_skipped += 1
-                        continue
-
-                    if g not in to_save:
-                        to_save[g] = {}
-                    to_save[g][stored_fp] = record
-
-            if n_lazy_skipped:
-                logging.info("[save_polygons_to_json] skipped %d untouched "
-                             "polygon(s) still served from the pyramid",
-                             n_lazy_skipped)
+                    if g in all_polys and stored_fp in all_polys[g]:
+                        to_save.setdefault(g, {})[stored_fp] = all_polys[g][stored_fp]
 
             # Clear dirty flag for this root after save
             if dirty_roots is not None:
@@ -29979,12 +29951,26 @@ class ProjectTab(QtWidgets.QWidget):
 
         # -------- write --------
         # 1) PREPARE data on the Main Thread (Qt objects access is here)
-        write_tasks = []
+        write_tasks, n_same = [], 0
         logging.info(f"Preparing to save polygons for {len(to_save)} groups...")
 
         for group_name, files in to_save.items():
             for filepath, polygon_data in (files or {}).items():
                 try:
+                    base_filename     = os.path.splitext(os.path.basename(filepath))[0]
+                    polygon_filename  = f"{group_name}_{base_filename}_polygons.json"
+                    polygon_filepath  = os.path.join(polygons_dir, polygon_filename)
+
+                    # A polygon that is as its file says is left alone. Each was read, only to be written again: more
+                    # than 8 minutes for a save of 32,769 of them, in the interface. In another folder (the project
+                    # saved under another name) it gets a copy of its file.
+                    if isinstance(polygon_data, polygon_lod.LazyPolygonRecord) and polygon_data.unchanged:
+                        if polygon_data.is_from(polygon_filepath):
+                            n_same += 1
+                        else:
+                            write_tasks.append((polygon_filepath, polygon_data))
+                        continue
+
                     polygon_lod.need_outline(polygon_data)
                     image_root = _root_for_fp(filepath) or ""
                     root_id    = str((getattr(self, "root_id_mapping", {}) or {}).get(image_root, "0"))
@@ -30026,11 +30012,6 @@ class ProjectTab(QtWidgets.QWidget):
                                       if isinstance(polygon_data, dict) else {},
                     }
                     data_to_save.update(polygon_lod.kept(polygon_data))
-
-                    base_filename     = os.path.splitext(os.path.basename(filepath))[0]
-                    polygon_filename  = f"{group_name}_{base_filename}_polygons.json"
-                    polygon_filepath  = os.path.join(polygons_dir, polygon_filename)
-
                     write_tasks.append((polygon_filepath, data_to_save))
                 except Exception as e:
                     logging.error("Failed to PREPARE polygon for file '%s': %s", filepath, e)
@@ -30043,6 +30024,9 @@ class ProjectTab(QtWidgets.QWidget):
             """Internal helper to write one JSON file: whether it was written."""
             fp, data = task_tuple
             try:
+                if isinstance(data, polygon_lod.LazyPolygonRecord):
+                    data.copy_to(fp)
+                    return True
                 # C-encoder JSON, atomic. Most of these polygons were only read (the crowns zoomed on), and their files
                 # say this already.
                 return polygon_lod.dump_sidecar(fp, data, if_changed=True)
@@ -30050,6 +30034,8 @@ class ProjectTab(QtWidgets.QWidget):
                 logging.error("Failed to WRITE polygon file '%s': %s", fp, e)
                 return False
 
+        if n_same:
+            logging.info("[save_polygons_to_json] %d polygon(s) are as their files say", n_same)
         if write_tasks:
             # Adjust max_workers as needed. 8-16 is usually good for I/O.
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
@@ -30063,8 +30049,9 @@ class ProjectTab(QtWidgets.QWidget):
             # Refresh the coarse-geometry index, exactly as save_incremental
             # does: the fast load path reads the DECIMATED outlines it caches
             # instead of the sidecars (those changed after it are read
-            # themselves). For one root, which is saved at a refresh and on the
-            # way to another root, not while the user waits for the image.
+            # themselves). Not while the user waits: 35 MB and 5 s for 32,769
+            # polygons. For one root, which is saved at a refresh and on the
+            # way to another root, not while its images are loaded either.
             if self._written_since_overview or not root_name:
                 try:
                     if self._names_twice():
@@ -30072,7 +30059,7 @@ class ProjectTab(QtWidgets.QWidget):
                     elif root_name:
                         self._overview_soon()
                     elif self._written_since_overview:
-                        self._write_polygon_overview()
+                        self._write_polygon_overview(background=True)
                 except Exception as e:
                     logging.warning("[save_polygons_to_json] overview refresh failed: %s", e)
         else:
@@ -33597,7 +33584,7 @@ class ProjectTab(QtWidgets.QWidget):
             try:
                 gv = viewer.graphicsView if hasattr(viewer, "graphicsView") else viewer
                 view_state["transform"] = gv.transform()
-                view_state["center"] = gv.mapToScene(gv.viewport().rect().center())
+                view_state["center"] = QtCore.QPointF(*gv.middle())
                 _pi = getattr(viewer, "_image", None)
                 if _pi is not None and not _pi.pixmap().isNull():
                     view_state["geom"] = getattr(viewer, "_ax_geom_shown", None)

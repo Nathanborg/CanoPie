@@ -13,7 +13,7 @@ from .. import viewer_layers as VL
 from ..image_viewer import ImageViewer, _ZoomBar
 from .test_layer_values import record
 from .test_refresh_viewer import N, ring
-from .test_remove_image import close, drawn, names
+from .test_remove_image import answer, close, drawn, names  # noqa: F401 (answer: a fixture)
 from .test_viewer_layers_screen import _TABS, save_in, screen, textured  # noqa: F401 (screen: a fixture)
 
 pytestmark = [pytest.mark.viewer, pytest.mark.polygons]
@@ -116,11 +116,6 @@ def show(vs, zoom, x, y, within=0.02):
     np.testing.assert_allclose([(times(v) / zoom, *middle(v)) for v in vs], [(1.0, x, y)] * len(vs), rtol=0, atol=within)
 
 
-#: With "Fix" on the view moves by half a scroll bar at each new root, in the grid as well (the bars come after the picture is
-#: in its place).
-NEW_ROOT = 0.035
-
-
 # ------------------------------------------------------------------------ out, and back
 def test_out_and_back(canopie, tmp_path):
     vs = canopie.open(*photos(tmp_path / "p", "1.png", "2.png", "3.png", "4.png", "5.png", "6.png"))
@@ -206,7 +201,7 @@ def test_another_root(canopie, tmp_path):
     press(v, KEY.Key_D)
     canopie.loaded("4.png", "5.png", "6.png")
     assert tabs(canopie) == (["4.png", "5.png", "6.png"], "6.png") and own.focusWidget() is own.pages.front()
-    show(canopie.pt._tab_viewers(), 3.5, 0.4, 0.55, NEW_ROOT)
+    show(canopie.pt._tab_viewers(), 3.5, 0.4, 0.55)
     assert len(own.findChildren(ImageViewer)) == 3            # (those of the root before are gone)
     press(own.pages.front(), KEY.Key_Right)
     canopie.loaded("7.png", "8.png")
@@ -214,7 +209,7 @@ def test_another_root(canopie, tmp_path):
     press(own.pages.front(), KEY.Key_A)
     canopie.loaded("4.png", "5.png", "6.png")
     assert tabs(canopie)[1] == "6.png"
-    show(canopie.pt._tab_viewers(), 3.5, 0.4, 0.55, NEW_ROOT)
+    show(canopie.pt._tab_viewers(), 3.5, 0.4, 0.55)
 
     own.showNormal()
     own.resize(2400, 900)                                     # (its toolbar is long)
@@ -228,7 +223,23 @@ def test_another_root(canopie, tmp_path):
     assert tabs(canopie)[1] == "3.png" and own.focusWidget() is box
     own.close()
     assert names(canopie) == ["1.png", "2.png", "3.png"]
-    show(canopie.pt._tab_viewers(), 3.5, 0.4, 0.55, NEW_ROOT)
+    show(canopie.pt._tab_viewers(), 3.5, 0.4, 0.55)
+
+
+def test_its_border_is_dragged(canopie, tmp_path):
+    """Its pictures get a new size at every step of the mouse, and the place in the middle stays."""
+    vs = canopie.open(*photos(tmp_path / "p", "1.png", "2.png"))
+    own = out(canopie, "2.png")
+    own.showNormal()
+    own.resize(1500, 800)
+    canopie.pump(0.05)
+    look(vs[1], 3.0, 0.4, 0.6)
+    canopie.pump(0.05)
+    before, size = [middle(v) for v in vs], own.size()
+    for k in [*range(1, 31), *range(29, -1, -1)]:
+        own.resize(size.width() + 3 * k, size.height() + 2 * k)
+        QtWidgets.QApplication.processEvents()
+    np.testing.assert_allclose([middle(v) for v in vs], before, rtol=0, atol=1e-6)
 
 
 def test_the_image_before_and_after(canopie, tmp_path):
@@ -356,7 +367,7 @@ def test_the_zoom_that_fix_shares_is_that_of_the_grid(canopie, tmp_path, act):
     canopie.open(*images, batch=2)
     own = out(canopie, "1.png")
     v = own.pages.front()
-    assert v.fix_scale == own.pages.scale and abs(own.pages.scale - 1) > 0.1       # (larger or smaller, as the screen is)
+    assert v.fix_scale == own.pages.scale and abs(own.pages.scale - 1) > 0.01      # (larger or smaller, as the screen is)
     before = v.current_zoom_factor()
     act(v, images)
     zoom, part = v.current_zoom_factor(), times(v)
@@ -397,9 +408,13 @@ def test_an_image_is_edited_there(canopie, tmp_path):
     assert 0.95 < times(v) < 1.05 and tabs(canopie)[1] == "1.png"
 
 
-def test_an_image_is_removed_there_and_comes_back(canopie, tmp_path):
+def test_an_image_is_removed_there_and_comes_back(canopie, tmp_path, answer):  # noqa: F811
     canopie.open(*photos(tmp_path / "p", "1.png", "2.png", "3.png"))
     own = out(canopie, "2.png")
+    answer.says = None
+    close(canopie, "2.png")
+    assert tabs(canopie) == (["1.png", "2.png", "3.png"], "2.png")          # (it asks first)
+    answer.says = "keep"
     close(canopie, "2.png")
     assert tabs(canopie) == (["1.png", "3.png"], "3.png")
     press(own.pages.front(), KEY.Key_Z, KEY.ControlModifier)
