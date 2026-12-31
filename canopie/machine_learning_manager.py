@@ -822,6 +822,10 @@ class _CsvExportWorker(QtCore.QThread):
         # export_csv_data's pre-pass); () means no polygon in this export had
         # any properties, and every per-row splice below becomes a no-op.
         self.prop_keys = list(prop_keys or [])
+        #: the polygons without values, told at the end; _lose(group, file, record, why) adds one
+        from .project_tab import _note_no_rows
+        self.lost = {"_no_rows": {}}
+        self._lose = partial(_note_no_rows, self.lost)
         self._cancelled = False
 
     def cancel(self):
@@ -860,14 +864,20 @@ class _CsvExportWorker(QtCore.QThread):
                     if self._cancelled:
                         break
                     self.progress.emit(idx, total, os.path.basename(filepath))
+                    record = self.polygons_by_group[group_name][filepath]
                     try:
-                        rows_written += self._process_one_file(group_name, filepath, writer)
+                        n = self._process_one_file(group_name, filepath, writer)
+                        rows_written += n or 0
+                        if n == 0:
+                            self._lose(group_name, filepath, record, "no pixel with data lies in it")
                     except Exception as e:
                         logging.error(f"[CSV export] Error processing {filepath}: {e}", exc_info=True)
+                        self._lose(group_name, filepath, record, e)
                     if idx % 5 == 0:
                         gc.collect()
 
             if self._cancelled:
+                self.lost = {}                    # (a part of a file lacks others too)
                 self.finished_export.emit(
                     True, f"Cancelled -- partial export saved ({rows_written} row(s)) to:\n{self.output_path}",
                     rows_written)
@@ -883,6 +893,7 @@ class _CsvExportWorker(QtCore.QThread):
     # ---- per-file extraction (fully vectorized pixel gathering) ----------
 
     def _process_one_file(self, group_name, filepath, writer):
+        """How many rows it wrote; None when there are none by right, or that has been told."""
         import os, logging
         import numpy as np
 
@@ -902,7 +913,7 @@ class _CsvExportWorker(QtCore.QThread):
         if isinstance(mp, dict) and mp.get("enabled", False):
             mp_names = set(mp.get("names") or ([mp["name"]] if mp.get("name") else []))
             if group_name in mp_names or polydata.get("name") in mp_names:
-                return 0
+                return None
 
         # Fixed-order property values for THIS file's polygon, computed once
         # here and reused for every row/sub-polygon it produces below --
@@ -913,7 +924,11 @@ class _CsvExportWorker(QtCore.QThread):
         img, _C = mgr._get_export_image(filepath)
         if img is None:
             logging.warning(f"Could not load/export image for {filepath}")
-            return 0
+            skipped = getattr(getattr(mgr, "parent_tab", None), "_export_errors", None) or {}
+            if os.path.normcase(os.path.abspath(filepath)) not in skipped:         # (else _refusals_note tells the image)
+                self._lose(group_name, filepath, polydata, "the image "
+                           + ("could not be read" if os.path.exists(filepath) else "was not found"))
+            return None
         info = mgr._export_info(filepath)
         H, W = img.shape[:2]
         chans = mgr._channels_for_analysis(img, info)
@@ -965,6 +980,12 @@ class _CsvExportWorker(QtCore.QThread):
             except Exception as e:
                 logging.warning("[export_csv_data] windowed read failed for %s: %s",
                                 os.path.basename(filepath), e)
+                from .remote_raster import RemoteError
+                if isinstance(e, RemoteError):
+                    try:
+                        chans[0]                         # (the whole bands are read next)
+                    except MemoryError:                  # (they are too large: what the server said is the reason)
+                        raise e
         # Raw values (lazy path): apply the one per-band NoData rule here; the
         # analysis image already holds NoData as NaN.
         if info.get("nodata") == "rules" and not isinstance(chans, np.ndarray):
@@ -992,6 +1013,7 @@ class _CsvExportWorker(QtCore.QThread):
                         cells = self._pixels_on(spot, names, np.asarray(ys), np.asarray(xs), H, W)
                 except Exception as e:
                     logging.error(f"[CSV export] layer {spot.path} over {filepath}: {e}", exc_info=True)
+                    self._lose(group_name, spot.path, {"_layer": {"main": filepath}}, e)
             parts.append([[spot.name if spot is not None else ""] + c for c in cells])
         return [sum(row, []) for row in zip(*parts)] if parts else [[] for _ in range(n)]
 
@@ -5473,9 +5495,13 @@ class MachineLearningManager(QtWidgets.QDialog):
             if result.get("success"):
                 _refused = self._take_export_refusals()
                 _msg = result.get("message", "") + self._refusals_note(_refused)
+                from .project_tab import _no_rows_text
+                _lost = _no_rows_text(worker.lost, "values")
+                if _lost:
+                    _msg += "\n\n" + _lost
                 if layers_note:
                     _msg += "\n\n" + layers_note.replace("; ", "\n")
-                if _refused:
+                if _refused or _lost:
                     QtWidgets.QMessageBox.warning(self, "Export Complete", _msg)
                 else:
                     QtWidgets.QMessageBox.information(self, "Export Complete", _msg)

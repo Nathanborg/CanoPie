@@ -703,6 +703,13 @@ end-to-end; check the others by inspection when you add a new one.
   `_record_appended_band_error`): track a count + a few sample messages on `self`, reset it at
   the start of each export run, and append a `WARNING: ...` note to that run's completion
   message. Apply this pattern to any new swallowed-exception path that affects export output.
+  A polygon that is left out is told by name: `_note_no_rows(opts, ...)` keeps it, with the reason,
+  in the options of that run (`opts["_no_rows"]`, so runs side by side stay apart), and
+  `_no_rows_text` tells it at the end: of the CSV exports, Polygon Stats, Export Shapefile
+  (`_no_statistics`) and the ML Manager's CSV (`_CsvExportWorker.lost`). A new early `return` in
+  `process_polygon` needs that line too, or the polygon is missing without a word. When a window of
+  an image cannot be read the whole bands are read next; where they are too large for that, what is
+  told is why the window failed.
 - **Don't force `QFileDialog.DontUseNativeDialog`.** Every folder/file picker in the app
   (`main_window.py`'s Load Project/Load All Projects/model picker, `project_tab.py`'s Open
   Folder/Open RGB Folder/Save/Load Project/thumbnail-output/change-folder pickers,
@@ -787,7 +794,9 @@ tiles are not in memory the tiles of it and the following items (`_REMOTE_PREFET
 come down in one parallel round (`LazyChannels.prefetch` -> `TiledRasterReader.prefetch_rects`,
 compressed bytes held in the reader's raw cache). Downloads report progress
 (`remote_raster.add_progress_listener`) to the status bar's `StreamProgress`; each batch logs one
-INFO line. Still refused: Export Project Images and exiftool.
+INFO line. Still refused: Export Project Images and exiftool. Inspect: a moving mouse downloads
+nothing; a click reads its pixel in a thread, once (`_inspect_remote_later`), and when that fails
+the value stays the preview's and the status bar tells why (`payload["why"]`).
 
 ### Display stretch: statistics and Stretch to view
 

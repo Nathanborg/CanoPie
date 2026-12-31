@@ -539,6 +539,11 @@ FEATURE_MAP = {
         "Hover Inspect on a remote image streams nothing",
         "a mouse move over a .cogref asks for a hover readout, which never downloads the full-resolution tile under the cursor "
         "(the preview's value, marked ~, unless that tile is already in memory); an Inspect click still fetches the exact value"),
+    "test_refused_tile": (
+        "A part of an image that cannot be read is told",
+        "the CSV exports (the ML Manager's too), Export Shapefile and Polygon Stats name the polygons that they left out, "
+        "with their image and the reason, in every mode and in the background, and are silent when none is missing; Inspect "
+        "asks once for a tile that a server refuses, and the status bar says why the value is approximate"),
 }
 
 

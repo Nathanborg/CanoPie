@@ -216,6 +216,16 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   all the lists.
 
 ### Fixed
+- **Exports and statistics tell which polygons they had to leave out.** When a part of an image could not be read (its
+  server refused it), or a polygon was too large to be read at once, the polygon was missing in the CSV, and only the log
+  said so. It was the same in the ML Manager's CSV, in *Polygon Stats* and in the statistics of *Export Shapefile*. Now
+  each of them tells it at its end (an export in the background in the Export Manager): how many polygons are missing,
+  and five of them with their image and the reason; the log names all. Polygons that lie outside of their image, or whose
+  image is not found, are told as well. The files are the same as before. The *Stats* button of an image shows the other
+  polygons when one fails; it showed none.
+- **Inspect asks a server once for a part of an image that it refuses.** One click asked for it again and again, without
+  an end. Now the approximate value stays, the status bar says why, and only another click asks again. Close to such a
+  part, the pixels beside it have their exact values.
 - **Change Folders Path keeps the layers of every image.** When a project was led to another folder, only the first of its
   images kept its layers; those of the others were gone from the project.
 - **CanoPie no longer ends without a message some time after a layer's file could not be read** (a dead link, a drive that

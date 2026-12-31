@@ -231,6 +231,58 @@ def _export_crash_log_end():
                 pass
 
 
+def _why_failed(exc, filepath):
+    """A failed read in words for the user, without the name of the image (it is told beside them)."""
+    if isinstance(exc, MemoryError):
+        return "too large to be read at once" if "smaller windows" in str(exc) else "not enough memory"
+    text = str(exc).strip()
+    name = os.path.basename(filepath) + ": "
+    if text.startswith(name):
+        text = text[len(name):]
+    elif not (text and isinstance(exc, OSError)):
+        text = f"{type(exc).__name__}: {text}"
+    if "ConnectionPool(" in text:            # (what the network library says: some 300 letters)
+        from .remote_raster import failure_reason
+        text = failure_reason(ConnectionError(text))
+    return text if len(text) <= 160 else text[:159] + "…"
+
+
+def _note_no_rows(opts, group_name, filepath, polygon, why):
+    """A polygon of which an export, or a table of statistics, has nothing, and why (an exception, or words). It is
+    kept with the options of that run, opts["_no_rows"], which tells it at its end (_no_rows_text)."""
+    told = (opts or {}).get("_no_rows")
+    if told is None:
+        return
+    try:
+        polygon = polygon if isinstance(polygon, dict) else {}
+        layer = polygon.get("_layer") or {}
+        name = polygon.get("name") or group_name
+        name += f" ({group_name})" if name != group_name else ""
+        image = os.path.basename(filepath) + (f", a layer of {os.path.basename(layer['main'])}" if layer else "")
+        if isinstance(why, Exception):
+            why = _why_failed(why, filepath)
+        logging.warning("[left out] %s in %s: %s", name, image, why)
+        told.setdefault((group_name, filepath, layer.get("main")), (f"{name} in {image}: {why}", why))
+    except Exception:
+        logging.warning("[left out] a polygon was not noted", exc_info=True)
+
+
+def _no_rows_text(opts, what="rows"):
+    """The polygons that were left out: how many have no `what`, and five of them with their image and the reason, one of
+    each reason first; app.log has them all. "" for none."""
+    first, rest = {}, []
+    for text, why in ((opts or {}).get("_no_rows") or {}).values():
+        if why in first:
+            rest.append(text)
+        else:
+            first[why] = text
+    told = list(first.values()) + rest
+    if not told:
+        return ""
+    more = [f"and {len(told) - 5} more"] if len(told) > 5 else []
+    return "\n".join([f"{len(told)} polygon{'s have' if len(told) > 1 else ' has'} no {what}:"] + told[:5] + more)
+
+
 class ExportWorker(QtCore.QThread):
     """
     Background worker thread for CSV polygon export.
@@ -382,6 +434,7 @@ class ExportWorker(QtCore.QThread):
             self.project_tab._export_errors = {}
         except Exception:
             pass
+        self.opts = dict(self.opts, _no_rows={})        # (see _note_no_rows)
 
         def _load_snapshot_jobs():
             if not self.snapshot_json_path:
@@ -487,6 +540,7 @@ class ExportWorker(QtCore.QThread):
                     except Exception as e:
                         errors += 1
                         logging.error(f"[CSV export] Error in {os.path.basename(filepath)} / {group_name}: {e}", exc_info=True)
+                        _note_no_rows(self.opts, group_name, filepath, polygon_dict, e)
 
                     processed_poly += 1
                     if (processed_poly % 25) == 0:
@@ -570,8 +624,11 @@ class ExportWorker(QtCore.QThread):
                 self.finished.emit(self.output_path, False, "Cancelled by user")
                 return
 
+            no_rows_note = _no_rows_text(self.opts)
+            no_rows_note = no_rows_note and f"\nWARNING: {no_rows_note}"
+
             if not keys_union:
-                self.finished.emit(self.output_path, False, "No data to export")
+                self.finished.emit(self.output_path, False, f"No data to export{no_rows_note}")
                 return
 
             # Canonical order, identical to the foreground export's. Plain
@@ -673,7 +730,7 @@ class ExportWorker(QtCore.QThread):
                         if self._filter_left_out else "")
             lay_note = f"; {self._layers_note}" if self._layers_note else ""
             self.finished.emit(self.output_path, True,
-                               f"Exported {len(all_keys)} columns ({errors} errors){rf_note}{ab_note}{mem_note}{shp_note}{flt_note}{lay_note}")
+                               f"Exported {len(all_keys)} columns ({errors} errors){rf_note}{ab_note}{mem_note}{shp_note}{flt_note}{lay_note}{no_rows_note}")
 
         except Exception as e:
             self.finished.emit(self.output_path, False, str(e))
@@ -1601,6 +1658,7 @@ class ExportManagerDialog(QtWidgets.QDialog):
         # Status label
         status_label = QtWidgets.QLabel("Starting...")
         status_label.setStyleSheet("font-size: 11px;")
+        status_label.setWordWrap(True)          # (warnings are longer than the window is wide)
         frame_layout.addWidget(status_label)
         
         # Store reference
@@ -14354,6 +14412,7 @@ class ProjectTab(QtWidgets.QWidget):
             except Exception as e:
                 _failed += 1
                 logging.error(f"[_process_file_batch] Error processing polygon '{group_name}': {e}")
+                _note_no_rows(opts, group_name, filepath, polygon_dict, e)
 
         # A polygon that raises here contributes NO rows to the CSV, and this
         # is the only place that knows it happened -- the per-polygon except
@@ -15250,6 +15309,9 @@ class ProjectTab(QtWidgets.QWidget):
             _exp_info = _C if isinstance(_C, dict) else {}
             if img is None:
                 logging.warning(f"Could not build export image for {filepath}")
+                if not _exp_info.get("error"):        # (else the image is told: _export_errors)
+                    _note_no_rows(opts, group_name, filepath, polygon_dict, "the image "
+                                  + ("could not be read" if os.path.exists(filepath) else "was not found"))
                 return data_rows, modified_polygons
             if getattr(img, "ndim", 3) == 2:
                 img = img[..., None]
@@ -16157,6 +16219,7 @@ class ProjectTab(QtWidgets.QWidget):
             parsed_points = polygon_dict.get("points", [])
             if not polygon_dict.get("name"):
                 logging.warning(f"Point in group '{group_name}' for '{filepath}' has no name. Skipping.")
+                _note_no_rows(opts, group_name, filepath, polygon_dict, "it has no name")
                 return data_rows, modified_polygons
 
             name = polygon_dict.get("name", "")
@@ -16172,6 +16235,7 @@ class ProjectTab(QtWidgets.QWidget):
 
             if not pts_img:
                 logging.warning(f"All points for '{filepath}' are outside image bounds. Skipping.")
+                _note_no_rows(opts, group_name, filepath, polygon_dict, "it lies outside the image")
                 return data_rows, modified_polygons
 
             # PERF: on a lazily-read cube, `chans[bi][yi, xi]` below reads band
@@ -16214,6 +16278,12 @@ class ProjectTab(QtWidgets.QWidget):
                     logging.warning(
                         "[process_polygon] windowed point read failed for %s: %s",
                         os.path.basename(filepath), e)
+                    from .remote_raster import RemoteError
+                    if isinstance(e, RemoteError):
+                        try:
+                            chans[0]                     # (the whole bands are read next)
+                        except MemoryError:              # (they are too large: what the server said is the reason)
+                            raise e
 
                 # NoData for POINTS on the lazy path (BUG-036). The full-frame
                 # masks are never built here -- they are deferred to each ROI as
@@ -16665,6 +16735,7 @@ class ProjectTab(QtWidgets.QWidget):
             name = polygon_dict.get("name", "")
             if not polygon_dict.get("name"):
                 logging.warning(f"Polygon in group '{group_name}' for '{filepath}' has no name. Skipping.")
+                _note_no_rows(opts, group_name, filepath, polygon_dict, "it has no name")
                 return data_rows, modified_polygons
 
             original_points = polygon_dict["points"]
@@ -16737,6 +16808,7 @@ class ProjectTab(QtWidgets.QWidget):
 
                 if x0 >= x1 or y0 >= y1:
                     logging.warning(f"Degenerate ROI for '{filepath}'. Skipping.")
+                    _note_no_rows(opts, group_name, filepath, polygon_dict, "it lies outside the image")
                     return data_rows, modified_polygons
 
                 roi_h, roi_w = (y1 - y0), (x1 - x0)
@@ -16753,6 +16825,7 @@ class ProjectTab(QtWidgets.QWidget):
                 num_pixels = int(mask_b.sum())
                 if num_pixels == 0:
                     logging.warning(f"No pixels found within polygon for '{filepath}'. Skipping.")
+                    _note_no_rows(opts, group_name, filepath, polygon_dict, "no pixel of the image lies in it")
                     return data_rows, modified_polygons
                 if _of_layer and _of_layer.get("masks"):
                     # what the mask polygons leave out of the image, on the layer too
@@ -17741,6 +17814,7 @@ class ProjectTab(QtWidgets.QWidget):
             An EMPTY list means process_polygon found nothing exportable for that
             shape (masked / out of image bounds / invalid) — callers should treat
             that the same way CSV would: no row, so skip the shape.
+            Which shapes have none, and why, is left in _no_statistics, for its box.
         """
         import os, logging, threading
 
@@ -17809,6 +17883,7 @@ class ProjectTab(QtWidgets.QWidget):
             self._sklearn_predict_lock = threading.Lock()
         self._active_csv_delimiter = opts.get('csv_delimiter', ',')
         self.analysis_options = opts
+        opts = dict(opts, _no_rows={})                         # (see _note_no_rows)
 
         results = {}
         for group_name, by_fp in selected_polys.items():
@@ -17825,6 +17900,7 @@ class ProjectTab(QtWidgets.QWidget):
                         f"[shapefile export] stats computation failed for "
                         f"'{group_name}'/{os.path.basename(filepath)}: {e}"
                     )
+                    _note_no_rows(opts, group_name, filepath, polygon_dict, e)
                     rows = []
                 results[(group_name, filepath)] = rows or []
         jobs = self._layer_jobs([(g, fp, pd) for g, by_fp in selected_polys.items() if isinstance(by_fp, dict)
@@ -17833,6 +17909,8 @@ class ProjectTab(QtWidgets.QWidget):
             from . import layer_values
             said = layer_values.into_shapes(results, self._rows_of_layers(jobs, opts, exif_data_dict, exif_tags), jobs)
             self._layers_note = "; ".join(x for x in (self._layers_note, said) if x)
+        self._no_statistics = [x for x in [_no_rows_text(opts, "statistics")] + self._layers_note.split("; ")
+                               if x and "measured too" not in x]
         return results
 
     # ---------------- the added layers (layer_values.py) ----------------
@@ -17876,8 +17954,7 @@ class ProjectTab(QtWidgets.QWidget):
                 rows += self.process_polygon(group, path, record, exif_data_dict, exif_tags, False, opts)[0]
             except Exception as e:
                 logging.warning("Stats of %s on the layer %s failed: %s", group, path, e)
-                self._layers_note = "; ".join(x for x in (
-                    self._layers_note, f"{group} was NOT measured on {os.path.basename(path)}: {e}") if x)[:2000]
+                _note_no_rows(opts, group, path, record, e)
         return rows
 
     def save_polygons_to_csv(self, options=None):
@@ -18005,7 +18082,7 @@ class ProjectTab(QtWidgets.QWidget):
         else:
             self.analysis_options = options
 
-        opts = self.analysis_options
+        opts = dict(self.analysis_options, _no_rows={})        # (see _note_no_rows)
         include_exif_opt = bool(opts.get("include_exif", True))
         use_rf = bool(opts.get("use_random_forest", False))
         export_mods = bool(opts.get("export_modified_polygons", True))
@@ -18616,6 +18693,10 @@ class ProjectTab(QtWidgets.QWidget):
         processed_count = 0
         errors = 0
         
+        def _image_failed(filepath, polygons, e):
+            for g, pd in polygons:
+                _note_no_rows(opts, g, filepath, pd, e)
+
         # Build file-batched job list: {filepath_key: [(group_name, polygon_dict), ...]}
         from collections import defaultdict
         file_batches = defaultdict(list)
@@ -18659,6 +18740,7 @@ class ProjectTab(QtWidgets.QWidget):
                 except Exception as e:
                     errors += 1
                     logging.error(f"[File-batch] Error processing {os.path.basename(filepath)}: {e}")
+                    _image_failed(filepath, poly_list, e)
                 
                 processed_count += len(poly_list)
                 progress_dialog.setValue(processed_count)
@@ -18732,6 +18814,7 @@ class ProjectTab(QtWidgets.QWidget):
                 except Exception as e:
                     errors += 1
                     logging.error(f"[Sequential] Error: {e}")
+                    _note_no_rows(opts, group_name, filepath, polygon_dict, e)
                 
                 processed_count += 1
                 progress_dialog.setValue(processed_count)
@@ -18978,10 +19061,12 @@ class ProjectTab(QtWidgets.QWidget):
                             stop_submit = True
                             MAX_IN_FLIGHT = 1
                             logging.error(f"[Threading] MemoryError in file {idx}: {e}")
+                            _image_failed(filepath_map[fp_key], file_items[idx][1], e)
                             gc.collect()
                         except Exception as e:
                             errors += 1
                             logging.error(f"[Threading] File {idx} error: {e}")
+                            _image_failed(filepath_map[fp_key], file_items[idx][1], e)
 
                         processed_count += poly_count
                         files_completed += 1
@@ -19102,6 +19187,7 @@ class ProjectTab(QtWidgets.QWidget):
                         except Exception as e:
                             errors += 1
                             logging.error(f"[Sequential fallback] Error processing {os.path.basename(filepath)}: {e}")
+                            _image_failed(filepath, poly_list, e)
 
                         processed_count += len(poly_list)
                         progress_dialog.setValue(processed_count)
@@ -19322,6 +19408,9 @@ class ProjectTab(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(
                 self, "Images skipped",
                 f"The CSV was saved, but {len(_lines)} image(s) were skipped and have no rows:\n\n{_txt}")
+        _no_rows = _no_rows_text(opts)
+        if _no_rows:
+            QtWidgets.QMessageBox.warning(self, "Polygons without rows", f"The CSV was saved, but {_no_rows}")
 
         # ===== SHAPEFILE EXPORT (optional) ================================
         # Delegated to export_shapefile_bundle() so the BACKGROUND path can run the
@@ -34984,12 +35073,13 @@ class ProjectTab(QtWidgets.QWidget):
                 "channel_nodata": [not np.isfinite(x) for x in vals], "pixel": (int(ex), int(ey))}
 
     def _inspect_remote_later(self, viewer, img, ex, ey):
-        """Fetch the remote tile under (ex, ey) off the GUI thread, then redo
-        the readout there. Only the newest position matters: while a fetch
-        runs, newer hovers just replace the wanted pixel, and the worker goes
+        """Read the remote pixel (ex, ey) off the GUI thread, once, then redo
+        the readout there. Only the newest position matters: while a read
+        runs, a newer click just replaces the wanted pixel, and the worker goes
         on to that one."""
         import concurrent.futures
-        self._inspect_want = (viewer, img, int(ex), int(ey))
+        self._inspect_want = {"viewer": viewer, "img": img, "at": (int(ex), int(ey)),
+                              "path": viewer.image_data.filepath}
         if getattr(self, "_inspect_busy", False):
             return
         self._inspect_busy = True
@@ -35003,11 +35093,13 @@ class ProjectTab(QtWidgets.QWidget):
                     want = self._inspect_want
                     if want is None:
                         break
-                    _v, im, x, y = want
+                    x, y = want["at"]
                     try:
-                        im.prefetch([(x - 32, y - 32, x + 33, y + 33)])
+                        want["img"].read_window(x, y, x + 1, y + 1)
+                        want["why"] = ""
                     except Exception as e:
                         logging.debug("[inspect] remote fetch failed: %s", e)
+                        want["why"] = _why_failed(e, want["path"])
                     if self._inspect_want is want:
                         break
             finally:
@@ -35021,15 +35113,25 @@ class ProjectTab(QtWidgets.QWidget):
 
     @QtCore.pyqtSlot()
     def _inspect_redo(self):
-        """GUI thread: the tile for the wanted pixel has landed; show its exact value."""
+        """GUI thread: the tile for the wanted pixel has landed; show its exact
+        value. When it was refused, the value stays the preview's and the status
+        bar says why: only another click asks for it again."""
         want = getattr(self, "_inspect_want", None)
         if want is None:
             return
-        viewer, _img, x, y = want
+        viewer, (x, y) = want["viewer"], want["at"]
+        if "why" not in want:                  # clicked as the fetch before it ended
+            if not self._inspect_busy:
+                self._inspect_remote_later(viewer, want["img"], x, y)
+            return
+        self._inspect_want = None
         try:
-            payload = self.inspect_export_pixel(viewer, x, y)
-            if payload is not None and not payload.get("approximate"):
-                self._inspect_want = None
+            if viewer.image_data.filepath != want["path"]:   # (it shows another image by now)
+                return
+            payload = self.inspect_export_pixel(viewer, x, y, hover=True)      # (hover: without asking)
+            if payload is not None:
+                if payload.get("approximate"):
+                    payload["why"] = want["why"]
                 if getattr(viewer, "layer_items", None):
                     payload = self.viewer_layers().inspected_again(viewer, payload)
                 viewer.pixel_clicked.emit(QtCore.QPointF(float(x), float(y)), payload)
@@ -35131,6 +35233,8 @@ class ProjectTab(QtWidgets.QWidget):
         if beside and len(parts) > 8:            # (room for the layers)
             parts[8:] = [f"… {len(parts)} bands"]
         message = f"Pixel at ({int(point.x())}, {int(point.y())}): " + ", ".join(parts)
+        if isinstance(payload, dict) and payload.get("why"):         # (_inspect_redo)
+            message += f"  (approximate, the exact value could not be read: {payload['why']})"
         sb.showMessage(message + beside)
            
     _AX_TEMP_DIR_NAME = "CanoPie_AX"
@@ -37053,7 +37157,7 @@ class ProjectTab(QtWidgets.QWidget):
             except Exception as e:
                 logging.warning(f"RF model load failed for stats: {e}")
                 model_loaded = False
-        return opts, exif_data_dict, exif_tags, model_loaded
+        return dict(opts, _no_rows={}), exif_data_dict, exif_tags, model_loaded      # (see _note_no_rows)
 
     def stats_rows_for_polygons(self, pairs, inputs=None):
         """process_polygon rows -- the CSV export's statistics -- for the given
@@ -37093,6 +37197,7 @@ class ProjectTab(QtWidgets.QWidget):
                         model_loaded=model_loaded, opts=opts)
                 except Exception as e:
                     logging.warning("Polygon stats failed for %s @ %s: %s", group_name, key, e)
+                    _note_no_rows(opts, group_name, key, poly, e)
                     continue
                 if rows:
                     rows_all.extend(rows)
@@ -37121,15 +37226,17 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, "Polygon Stats", "Failed to compute stats:\n" + str(e))
             return None
+        lost = _no_rows_text(inputs[0], "statistics")
         if not rows:
-            QtWidgets.QMessageBox.information(self, "Polygon Stats", "No stats available for these polygons.")
+            tell = QtWidgets.QMessageBox.warning if lost else QtWidgets.QMessageBox.information
+            tell(self, "Polygon Stats", lost or "No stats available for these polygons.")
             return rows
         if title is None:
             groups = sorted({g for g, _fp in pairs})
             files = sorted({os.path.basename(fp) for _g, fp in pairs})
             title = ("Polygon Stats: " + (groups[0] if len(groups) == 1 else f"{len(groups)} polygons")
                      + (f" @ {files[0]}" if len(files) == 1 else f" on {len(files)} images"))
-        self._show_stats_rows_dialog(rows, title=title)
+        self._show_stats_rows_dialog(rows, title=title, lost=lost)
         return rows
 
     def _stats_image(self, viewer):
@@ -37233,15 +37340,20 @@ class ProjectTab(QtWidgets.QWidget):
         try:
             with self._busy_dialog("Computing stats…"):
                 for (group_name, poly) in polys:
-                    rows, _mods = self.process_polygon(
-                        group_name=group_name,
-                        filepath=filepath,
-                        polygon_dict=poly,
-                        exif_data_dict=exif_data_dict,
-                        exif_tags=exif_tags,
-                        model_loaded=model_loaded,
-                        opts=opts,
-                    )
+                    try:
+                        rows, _mods = self.process_polygon(
+                            group_name=group_name,
+                            filepath=filepath,
+                            polygon_dict=poly,
+                            exif_data_dict=exif_data_dict,
+                            exif_tags=exif_tags,
+                            model_loaded=model_loaded,
+                            opts=opts,
+                        )
+                    except Exception as e:                     # (the others are shown)
+                        logging.warning("Stats failed for %s @ %s: %s", group_name, filepath, e)
+                        _note_no_rows(opts, group_name, filepath, poly, e)
+                        continue
                     if rows:
                         rows_all.extend(rows)
                 jobs = self._layer_jobs([(g, filepath, poly) for g, poly in polys], opts)
@@ -37251,15 +37363,17 @@ class ProjectTab(QtWidgets.QWidget):
             QtWidgets.QMessageBox.critical(self, "Stats Error", f"Failed to compute stats:\n{e}")
             return
 
+        lost = _no_rows_text(opts, "statistics")
         if not rows_all:
-            QtWidgets.QMessageBox.information(self, "Stats", "No stats available for this image/polygons.")
+            tell = QtWidgets.QMessageBox.warning if lost else QtWidgets.QMessageBox.information
+            tell(self, "Stats", lost or "No stats available for this image/polygons.")
             return
 
         # --------- show result table ----------
-        self._show_stats_rows_dialog(rows_all, title=f"Stats: {os.path.basename(filepath)}")
+        self._show_stats_rows_dialog(rows_all, title=f"Stats: {os.path.basename(filepath)}", lost=lost)
 
-    def _show_stats_rows_dialog(self, rows, title="Stats"):
-        """Minimal read-only table to present the rows from process_polygon."""
+    def _show_stats_rows_dialog(self, rows, title="Stats", lost=""):
+        """Minimal read-only table to present the rows from process_polygon; `lost` (the polygons without any) under it."""
         from PyQt5 import QtWidgets, QtCore  # <- add QtCore
         import re
 
@@ -37307,9 +37421,9 @@ class ProjectTab(QtWidgets.QWidget):
 
         table.resizeColumnsToContents()
         layout.addWidget(table)
-        said = getattr(self, "_layers_note", "")
+        said = "\n".join(x for x in (lost, getattr(self, "_layers_note", "").replace("; ", "\n")) if x)
         if said:
-            note = QtWidgets.QLabel(said.replace("; ", "\n"), dlg)
+            note = QtWidgets.QLabel(said, dlg)
             note.setTextFormat(QtCore.Qt.PlainText)
             note.setWordWrap(True)
             layout.addWidget(note)
