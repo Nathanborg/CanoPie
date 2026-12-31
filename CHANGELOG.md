@@ -223,6 +223,11 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
 - **Inspect tells the exact values of the layers over an image of the web.** When the pixel of the image arrived before
   those of its layers, the values of the layers stayed those of the picture on screen (with a "~").
 - **A small move of the view no longer reads the layers again.** At some zooms the part on screen was read anew each time.
+- **Aligning the bands of one MicaSense shot takes about a minute the first time**, not four to five. These photos do not
+  tell their height, so CanoPie measures the size of a pixel on the ground on the shots before and after. It did so for
+  each of the nine bands. Now one band is measured and the others take its value; the nine lay within 5 % of one another.
+  *Find canopy* and *Align viewers* take it too when another band of the shot was measured before. And a photo at a turn or
+  at the end of a flight line is no longer measured again each time its place is asked for.
 - **The file of a layer can be replaced while CanoPie is open**, also one of a single band that is not compressed: Windows
   said that it was in use.
 - **Images in the sinusoidal projection of MODIS are laid in their place.** Their files tell the projection by its numbers,

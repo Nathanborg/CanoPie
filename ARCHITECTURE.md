@@ -932,6 +932,9 @@ values measured on its own pixels.
   the two pictures first (`first_guess`), and from `PARTS` shared parts on it is laid by these. Layers over the same part
   of the image have their spots in common, others their own (`_together`; a spot's `only` names the files it is searched
   in), and each has its own search radius (`_cfg_of`). The result is `layer["align"]`: the viewers' sets are not touched.
+  The metres, and the scale and turn a fit starts from, come from the ground size of the files. A raw frame that does not
+  tell its height is measured on the frames around it (`canopy_finder.calibrate_frame`, up to six pairs, some seconds each,
+  kept per frame), once for all files of a shot (`canopy_finder_meta.frame_calibration`: the bands of a MicaSense).
 - **On screen**: a name pressed in a list shows that layer alone (`select`), its box adds it (`set_visible`), and `add`
   puts new ones hidden in the list and selects the first. Nothing is read of a hidden layer: `told` and
   `projection(read=False)` say what is known. One seen before is put back from `_kept` in the same turn (`_at_once`),

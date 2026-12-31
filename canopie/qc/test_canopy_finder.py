@@ -1016,6 +1016,75 @@ def test_a_gps_only_flight_is_calibrated_from_its_own_overlap(flight):
     assert M.get_calibration("frame|" + os.path.normcase(os.path.abspath(frames[2][0]))) is not None
 
 
+def _band(d, name, size=(64, 48), lat=-3.0, steps=(0.5, 30.0, 0.5) + (8.0,) * 6):
+    """The files of one band, `name`.format(shot), of shots along a line to the north. The GPS and the pictures (`shots`
+    below: every step 100 px) disagree around the first shot, and agree 4 shots on."""
+    from .. import canopy_finder_meta as M
+    out = []
+    for k in range(len(steps) + 1):
+        out.append(os.path.join(d, name.format(100 + k)))
+        tifffile.imwrite(out[-1], np.zeros(size[::-1], np.uint16))
+        M._put(out[-1], {"lat": lat + sum(steps[:k]) / 110540.0, "lon": -60.0, "alt_abs": 190.0, "alt_rel": None,
+                         "focal": None, "yaw": None, "track": None, "model": "TestCam", "full": True})
+    return out
+
+
+@pytest.fixture
+def shots(tmp_path, monkeypatch):
+    """(folder, the files of three bands of ten shots, the pairs of pictures registered so far, those that match badly)."""
+    pairs, weak = [], set()
+
+    def shift(a, b, cancel=None):
+        pairs.append((os.path.basename(a), os.path.basename(b)))
+        return (0.0, 100.0), 0.1 if pairs[-1] in weak else 0.9
+    monkeypatch.setattr(CF, "_pair_shift", shift)
+    d = str(tmp_path)
+    return d, [_band(d, "IMG_{:04d}_%d.tif" % b) for b in (1, 2, 3)], pairs, weak
+
+
+def test_the_bands_of_a_shot_are_measured_once(shots):
+    """What was measured for one file of a shot serves the others, a failure too: that of the first shot here, which
+    then borrows from the shots after it."""
+    from concurrent.futures import ThreadPoolExecutor
+    _d, bands, pairs, _weak = shots
+    with ThreadPoolExecutor(3) as pool:                    # (at once, as the layers of an image are looked up)
+        first = list(pool.map(CF.frame_for, [files[0] for files in bands]))
+    assert len(pairs) == 3 + 6, pairs                      # (3 that fail, then those around the fifth shot)
+    assert first[0].kind == "exif" and "borrowed" in first[0].note
+    # a shot of the stretch it was borrowed from: known for every band, also where nothing may be measured
+    later = [CF.frame_for(files[3], measure=False) for files in bands] + [CF.frame_for(files[3]) for files in bands]
+    assert later[0].kind == "exif" and len(pairs) == 9
+    for frames in (first, later):
+        assert len({g.transform for g in frames}) == 1
+
+
+def test_only_the_files_of_one_shot_share_what_was_measured(shots):
+    """The same number in the name is not enough: another size (a thermal band) or another place is measured for itself,
+    and what a file has of its own comes first."""
+    from .. import canopy_finder_meta as M
+    d, bands, pairs, _weak = shots
+    own = CF.frame_for(bands[0][5])
+    n = len(pairs)
+    for other in (_band(d, "IMG_{:04d}_7.tif", size=(32, 24)), _band(d, "SET2_{:04d}_1.tif", lat=-4.0)):
+        assert CF.frame_for(other[5], measure=False).kind == "pixel"
+        assert CF.frame_for(other[5]).kind == "exif" and len(pairs) == 2 * n
+        del pairs[n:]
+    key = "frame|" + os.path.normcase(bands[1][5])
+    M.put_calibration(key, {"gsd_m": 0.05, "yaw_deg": 0.0})
+    assert CF.gsd_m(CF.frame_for(bands[1][5]), 32, 24)[0] == pytest.approx(0.05, rel=0.01)
+    assert CF.frame_for(bands[0][5]).transform == own.transform and len(pairs) == n
+
+
+def test_a_frame_beside_a_weak_pair_is_measured_once(shots):
+    """Only the stretch before it can be measured: that is kept for the frame, and no other frame borrows it."""
+    from .. import canopy_finder_meta as M
+    _d, bands, pairs, weak = shots
+    weak.update((f"IMG_0108_{b}.tif", f"IMG_0109_{b}.tif") for b in (1, 2, 3))
+    found = [CF.frame_for(files[-1]) for files in bands + bands]
+    assert len(pairs) == 3 and {g.transform for g in found} == {found[0].transform} and found[0].kind == "exif"
+    assert M.frame_calibration(bands[0][-1]).get("gsd_m") is None
+
+
 def test_an_orthomosaic_crown_is_found_in_gps_only_frames(flight, tmp_path):
     d, B, frames = flight
     ortho = _write_geotiff(str(tmp_path / "ortho.tif"), B, OX, OY, GSD)

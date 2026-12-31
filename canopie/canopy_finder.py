@@ -402,7 +402,7 @@ def _base_frame(path, fetch_missing=True, measure=True):
         if measure:
             calib = calibrate_frame(path) or _borrowed_calibration(path)
         else:
-            calib = M.get_calibration("frame|" + os.path.normcase(os.path.abspath(path)))
+            calib = M.frame_calibration(path)
         if calib and calib.get("gsd_m"):
             tr, info = M.exif_transform(meta, w, h, calib=calib)
             if calib.get("borrowed_from"):
@@ -448,10 +448,11 @@ def _pair_shift(a_fp, b_fp, cancel=None):
     return (float(d[0]), float(d[1])), float(info.get("score") or -1)
 
 
-def _borrowed_calibration(path, reach=8):
+def _borrowed_calibration(path, reach=8, measure=True):
     """The calibration of the nearest measured frame of the same collection
     (its heading turned by the GPS-track difference), for a frame whose own
-    stretch could not be measured (a turn, a weak overlap)."""
+    stretch could not be measured (a turn, a weak overlap). `measure` off: only
+    from what is measured already."""
     from . import canopy_finder_meta as M
     members = M.collection_members(path)
     norm = [os.path.normcase(m) for m in members]
@@ -463,7 +464,7 @@ def _borrowed_calibration(path, reach=8):
     for d in range(1, reach + 1):
         for j in (i - d, i + d):
             if 0 <= j < len(members):
-                c = M.get_calibration("frame|" + norm[j])
+                c = M.frame_calibration(members[j])
                 if c and c.get("gsd_m"):
                     out = dict(c, borrowed_from=os.path.basename(members[j]))
                     other = M.get_meta(members[j], full=False) or {}
@@ -471,9 +472,9 @@ def _borrowed_calibration(path, reach=8):
                         out["yaw_deg"] = (c["yaw_deg"] + me["track"] - other["track"]) % 360.0
                     return out
     # nothing measured nearby yet: measure a neighbour's stretch, then borrow it
-    for j in (i + 4, i - 4):
+    for j in (i + 4, i - 4) if measure else ():
         if 0 <= j < len(members) and calibrate_frame(members[j]) is not None:
-            return _borrowed_calibration(path, reach=reach) if reach > 0 else None
+            return _borrowed_calibration(path, reach, measure=False)
     return None
 
 
@@ -518,13 +519,14 @@ def _calibrate_frame(path, cancel=None, span=3):
     the shutter (consecutive frames even repeat a position), so single pairs gave
     0.0085 / 0.014 / 0.030 m / px for three frames of one cruise line; over a
     20-40 m baseline the noise averages out. Every frame of the stretch is
-    cached with the result. None when the stretch can't be measured."""
+    cached with the result, and the other files of a shot (its bands) take it
+    from there. None when the stretch can't be measured."""
     from . import canopy_finder_meta as M
     M.fetch([path], full=False)
     key = "frame|" + os.path.normcase(os.path.abspath(path))
-    hit = M.get_calibration(key)
+    hit = M.frame_calibration(path)
     if hit is not None:
-        return hit if hit.get("gsd_m") else None
+        return hit if hit.get("gsd_m") else hit.get("beside")
     if key in _CALIB_UNREAD:
         return None                     # (a frame could not be read: not tried again this session)
     members = M.collection_members(path)
@@ -624,6 +626,11 @@ def _calibrate_frame(path, cancel=None, span=3):
     if cancel is not None and cancel():
         return None
     if best is not None:
+        if path not in seg:
+            # past a weak pair, only the stretch beside the frame was measured. Kept
+            # for this frame alone, as a failure no other frame borrows: without it
+            # the frame was measured again each time it was asked for
+            M.put_calibration(key, {"failed": why, "beside": best})
         for m in seg:
             k = "frame|" + os.path.normcase(os.path.abspath(m))
             cur = M.get_calibration(k)

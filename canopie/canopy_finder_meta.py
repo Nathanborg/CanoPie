@@ -604,10 +604,16 @@ def _pattern(path):
     return re.sub(r"\d{3,}", "#", stem) + ext.lower()
 
 
-def collection_members(path):
-    """The frames of the same camera / band in the same folder, in name (= time) order."""
+def _numbers(path):
+    """The numbers _pattern blanks, which the files of one shot share: IMG_0113_1_radiance.tif and
+    IMG_0113_2_radiance.tif are two bands of capture 0113."""
+    return tuple(re.findall(r"\d{3,}", os.path.splitext(os.path.basename(path))[0]))
+
+
+def collection_members(path, alike=_pattern):
+    """The frames of the same camera / band in the same folder, in name (= time) order. `alike` = _numbers: the files
+    of the same shot."""
     d = os.path.dirname(os.path.abspath(path))
-    pat = _pattern(path)
     try:
         st = os.stat(d).st_mtime
     except OSError:
@@ -620,10 +626,11 @@ def collection_members(path):
             names = []
         groups = {}
         for n in names:
-            groups.setdefault(_pattern(n), []).append(os.path.join(d, n))
+            for key in (_pattern(n), _numbers(n)):
+                groups.setdefault(key, []).append(os.path.join(d, n))
         hit = (st, groups)
         _DIR_CACHE[d] = hit
-    return hit[1].get(pat, [os.path.abspath(path)])
+    return hit[1].get(alike(path), [os.path.abspath(path)])
 
 
 def collection_key(path):
@@ -636,6 +643,27 @@ def get_calibration(key):
     _ensure_loaded(_folder_of_key(key))
     with _LOCK:
         return _CALIB.get(key)
+
+
+def frame_calibration(path):
+    """What canopy_finder._calibrate_frame kept for a frame, or for another file of its shot: the bands of a MicaSense
+    shot are taken by one camera at one place, so what was measured for one of them, a failure too, serves the others.
+    None: not measured yet."""
+    own = get_calibration("frame|" + _key(path))
+    if own is not None or not _numbers(path):
+        return own
+    kept = [(get_calibration("frame|" + _key(p)), p) for p in collection_members(path, _numbers)]
+    for c, p in sorted((x for x in kept if x[0]), key=lambda x: not x[0].get("gsd_m")):
+        if _same_shot(path, p):
+            return c
+    return None
+
+
+def _same_shot(a, b):
+    """Do two files with the same numbers in their names have the same header (place, height, lens, camera) and size?"""
+    fetch([a, b], full=False)
+    ma, mb = (dict(get_meta(p, full=False) or {}, stamp=None) for p in (a, b))
+    return ma.get("lat") is not None and ma == mb and image_size(a) == image_size(b)
 
 
 def put_calibration(key, calib):
