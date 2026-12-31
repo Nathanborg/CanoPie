@@ -126,6 +126,14 @@ the viewer slower. When you add several files, the first one is shown.
   *Layers* window (also **View > Image Layers…**), where the lines can be dragged.
 - **Stretch and bands.** The stretch bar, the band buttons and **Stretch…** act on the layer
   whose name you pressed, or on the image after you press the last line.
+- **Colours from several files.** Choose *RGB composite of the layers…* in the layers menu (or right-click a line), or set
+  *Display* to *RGB composite* in the Stretch window: the lists of red, green and blue have the bands of the image and of all its
+  layers. With the three bands of a satellite scene, a file each, that is its natural colour picture; with another band as
+  red, vegetation or water stands out. The bands of one shot of a MicaSense camera are listed by what they are (*2 Red*,
+  *3 NIR*): align them to one another first. **OK** keeps the composite as one more line of the list, with a stretch of its own;
+  **Cancel** leaves the layers as they were. A colour lies where its file lies: align the file, and the composite follows.
+  Tick *Over the other images too* to have the same one over the other dates. It is a picture only: the CSV has the values
+  of the files.
 - **Aligning.** A layer lies as well as the two georeferences agree, and the example's dates are
   a few metres apart. Right-click the layer > *Align to this image…*: CanoPie looks for the same
   spots in both pictures; press **Apply** to lay the layer by them. When the pictures are too

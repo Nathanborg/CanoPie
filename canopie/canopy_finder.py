@@ -914,6 +914,8 @@ def file_band_count(path):
             from PIL import Image
             with Image.open(path) as im:
                 n = len(im.getbands())
+                if im.format in ("PNG", "BMP", "JPEG") and im.mode in ("P", "PA", "LA", "CMYK"):
+                    n = int(_decode(path).shape[2])          # (a palette, gray with alpha, inks: the colours it is read as)
         except Exception:
             n = None
         if n is not None:

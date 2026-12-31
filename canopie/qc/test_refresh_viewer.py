@@ -58,7 +58,8 @@ def test_a_refresh_writes_what_was_changed_and_nothing_else(saved, screen):
     pt, folder, ready = saved
 
     def files():
-        return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in folder.iterdir()}
+        # (the overview is written under another name first, by a thread: that one can be gone the next moment)
+        return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in folder.iterdir() if p.suffix != ".tmp"}
     for g in ("c00", "c01", "c02"):
         for r in pt.all_polygons[g].values():
             assert len(r["points"]) == 150 and r.is_materialised

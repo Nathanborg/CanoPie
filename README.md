@@ -93,6 +93,10 @@ and has a stretch and bands of its own. GeoTIFFs may have different projections 
 are not changed). A layer without a georeference, or with one that is off, can be dragged into place or aligned to the
 image under it, alone or with all the layers of the viewer (⌖).
 
+Satellite images often come with a file for each band. Lay them over a viewer and choose *RGB composite of the layers…* in
+the layers menu, or *RGB composite* in the Stretch window: red, green and blue can be a band of any of the files, or of the image
+itself. The composite is one more layer, kept with the project.
+
 Polygons are drawn once, on the image at the bottom, and measured on the layers as well, on each file's own pixels. In
 the CSV the column `Layer` says which image a row comes from; the shapefile and the ML Manager's CSV have the layers in
 columns `L1_...`, `L2_...`. See the [tutorial](docs/tutorial.md#lay-other-images-over-a-viewer).

@@ -28,6 +28,12 @@ screen, from an overview or every n-th pixel -- so a mosaic of any size costs
 MAX_PIXELS at most. What was read is kept as values (Sampled): another stretch is
 another picture of them, without the file.
 
+A composite is a layer without a file of its own: its red, green and blue are
+bands of the image and of the files over it (one file a band is how satellite
+images come). The three are read as layers are, and laid on the pixels of the
+finest of them (composite); from there on it is drawn like any other. It is a
+picture: what is measured are the files.
+
 The list is kept in <project>/viewer_layers.json (LayerStore), beside the
 project's other per-feature files. Not in global.ax: that file is also read as
 the .ax of an image that has none.
@@ -41,7 +47,9 @@ import json
 import logging
 import math
 import os
+import re
 import threading
+import uuid
 from dataclasses import dataclass
 
 import cv2
@@ -52,8 +60,10 @@ from . import canopy_finder as CF
 from . import view_alignment as VA
 from .stretch_stats import channel_bounds, data_range, valid_mask
 
-__all__ = ["FILE_NAME", "LayerError", "LayerStore", "Picture", "Placement", "Sampled", "find_file", "layer_key",
-           "limits_of", "new_layer", "norm", "place", "projection", "read", "read_frame", "sample", "short_names", "shown_bands"]
+__all__ = ["FILE_NAME", "LayerError", "LayerStore", "Picture", "Placement", "Sampled", "colour", "composite", "find_file",
+           "in_a_line", "layer_key", "limits_of", "moved", "natural", "new_composite", "new_layer", "norm", "of_files",
+           "onto", "place", "projection", "read", "read_frame", "same_bands", "same_rgb", "sample", "short_names",
+           "shown_bands", "tell_apart"]
 
 #: in the project folder
 FILE_NAME = "viewer_layers.json"
@@ -78,6 +88,8 @@ NEW_OPACITY = 0.7
 STRAIGHT_PX = 0.1
 #: ... and then: picture pixels between two exactly computed positions
 _NODE = 32
+#: what the id of a composite begins with
+_RGB = "rgb:"
 #: a file of so many bands is kept with all of them: other bands are then shown without reading it
 KEEP_BANDS = 4
 #: two frames whose sides differ by less than this (a share) have the same shape
@@ -97,8 +109,13 @@ def norm(fp):
 
 
 def layer_key(layer):
-    """What tells one layer of an image from another: its file."""
-    return norm(layer["path"])
+    """What tells one layer of an image from another: its file; a composite has an id."""
+    return layer["id"] if "rgb" in layer else norm(layer["path"])
+
+
+def of_files(layers):
+    """The layers that are files, without the composites made of them."""
+    return [x for x in layers if "rgb" not in x]
 
 
 def _rel(path, main_fp):
@@ -112,6 +129,116 @@ def _rel(path, main_fp):
 def new_layer(path, main_fp, visible=True, opacity=NEW_OPACITY):
     path = os.path.abspath(str(path))
     return {"path": path, "rel": _rel(path, main_fp), "visible": bool(visible), "opacity": float(opacity)}
+
+
+def new_composite(rgb, main_fp):
+    """A layer whose red, green and blue are bands of the image and of files over it: rgb = [(name, path, band), ...],
+    counted from 0. "id" tells it from the others."""
+    return {"id": _RGB + uuid.uuid4().hex[:10], "rgb": [colour(*c, main_fp) for c in rgb], "visible": False, "opacity": 1.0}
+
+
+def colour(name, path, band, main_fp):
+    """One of the three bands of a composite, as the list keeps it."""
+    return {"path": os.path.abspath(str(path)), "rel": _rel(path, main_fp), "band": int(band), "name": str(name)}
+
+
+def same_rgb(a, b):
+    """Do two layers show the same three bands?"""
+    of = lambda x: [(norm(p["path"]), p["band"]) for p in x.get("rgb") or ()]
+    return bool(of(a)) and of(a) == of(b)
+
+
+def moved(layer, to):
+    """The layer with its files at another place, to(path)."""
+    if "rgb" in layer:
+        return dict(layer, rgb=[dict(p, path=to(p["path"])) for p in layer["rgb"]])
+    return dict(layer, path=to(layer["path"]))
+
+
+def _stem(path):
+    return os.path.splitext(os.path.basename(str(path)))[0]
+
+
+#: a word of a name: what stands between separators; "red edge" is one, a band other than the red
+_WORD = re.compile(r"red[\s_.\-]*edge|[^\s_.\-]+", re.IGNORECASE)
+
+
+def _words(text):
+    """The words of a name, in small letters."""
+    return [re.sub(r"[\s_.\-]", "", w).lower() for w in _WORD.findall(text)]
+
+
+def tell_apart(paths):
+    """What each of some files is called where there is little room: the words that only its name has among those built
+    alike ("B04" of T20MRB_20261227T142719_B04_10m among the bands of that day), else all of its name. Of words that
+    change together, as a product and the time it was made, the first are enough, with the last (that is the band)."""
+    split, out = [_WORD.findall(_stem(p)) for p in paths], []
+    for path, mine in zip(paths, split):
+        # (as many words, and one of them the same at its place)
+        alike = [w for w in split if len(w) == len(mine) and any(a.lower() == b.lower() for a, b in zip(w, mine))]
+        # for each word: which of these files have the same one there (all of them: 0, 0, 0 ...)
+        ways = [tuple(map(c.index, c)) for c in zip(*([w.lower() for w in o] for o in alike))]
+        last = max((i for i, way in enumerate(ways) if any(way)), default=None)
+        own = [w for i, (w, way) in enumerate(zip(mine, ways)) if any(way) and (
+            i == last and not w.isdigit() or set(ways[ways.index(way):i + 1]) == {way})]
+        out.append("_".join(own) or _stem(path))
+    return out if len({n.lower() for n in out}) == len(set(map(norm, paths))) else short_names(paths)
+
+
+def in_a_line(names):
+    """The names of the bands of a composite; what all of them begin with is said once ("20261220_B04, B03, B02")."""
+    same = re.match("(.*[_ ])?", os.path.commonprefix(names))[0]
+    if same.endswith("_") and any(n[len(same):][:1].isdigit() for n in names):                 # (half of a date)
+        same = ""
+    return same + ", ".join(n[len(same):] for n in names)
+
+
+def _telling(files):
+    """For each file the words of its name, and those that tell which one it is: most of the files that share a word with
+    it do not have them (its "B04", and neither the day they all are of nor "10m")."""
+    words = [set(_words(_stem(f))) for f in files]
+    near = [[o for o in words if o != w and o & w] for w in words]
+    return [(w, {x for x in w if 2 * sum(x in o for o in ns) <= len(ns)} if ns else set()) for w, ns in zip(words, near)]
+
+
+def same_bands(rgb, here, there):
+    """The bands of a composite (its "rgb") among the files of another image, as new_composite() takes them; None when
+    they are not all there. `here`, `there`: the files of the two images, the image itself first. A file is known by
+    the words that tell it from the others here: the B04 of one date is the B04 of the next."""
+    files = list({norm(f): f for f in here + [p["path"] for p in rgb]}.values())     # (a band may be off the list by now)
+    mine, theirs, out = dict(zip(map(norm, files), zip(_telling(files), tell_apart(files)))), _telling(there), []
+    for p in rgb:
+        (words, own), name = mine[norm(p["path"])]
+        has = [i for i, (w, _own) in enumerate(theirs) if (own or words) <= w]
+        found = [i for i in has if not any(theirs[o][0] < theirs[i][0] for o in has)]              # (green, not green i)
+        if not found and not own and norm(p["path"]) == norm(here[0]):
+            found = [0]                              # (the image itself, whose name is its own)
+        elif not all(theirs[i][1] <= words for i in found):
+            return None                              # (there is a green i, and no green)
+        if len(found) != 1:
+            return None
+        i = found[0]
+        told = p["name"] if set(_words(name)) <= theirs[i][0] else p["name"].replace(name, tell_apart(there)[i], 1)
+        out.append((told, there[i], p["band"]))
+    return out
+
+
+#: natural colours: what the red, the green and the blue band are called, where a name has one of the words before them
+_NATURAL = ((("refl",), ("b01", "b04", "b03")), (("nadir",), ("band1", "band4", "band3")),            # MODIS
+            (("lt04", "lt05", "le07"), ("b3", "b2", "b1")),                                           # Landsat 4-7
+            ((), ("red", "green", "blue")), ((), ("b04", "b03", "b02")), ((), ("b4", "b3", "b2")))
+
+
+def natural(bands):
+    """Three of these bands, [(name, path, band), ...], for a first composite: natural colours when their names tell
+    which they are, else the first three. Of two that have the word, the one with less beside it: green, not green i."""
+    words = [set(_words(name) + _words(_stem(path))) for name, path, _b in bands]
+    for of, names in _NATURAL:
+        at = [min((i for i, w in enumerate(words) if n in w and (not of or w & set(of))), key=lambda i: len(words[i]),
+                  default=None) for n in names]
+        if None not in at:
+            return [bands[i] for i in at]
+    return [bands[min(i, len(bands) - 1)] for i in range(3)]
 
 
 def short_names(paths):
@@ -196,17 +323,40 @@ def look_key(bands):
     return ",".join(str(int(b)) for b in bands or ()) or "auto"
 
 
+def _file_of(v):
+    """{"path", "rel"} of a file as read from the list, or None for something else."""
+    if not isinstance(v, dict) or not isinstance(v.get("path"), str) or not v["path"]:
+        return None
+    rel = v.get("rel")
+    return {"path": v["path"], "rel": rel if isinstance(rel, str) and rel else None}
+
+
+def _rgb_of(v):
+    """The bands of a composite: {"path", "rel", "band", "name"} of its red, green and blue, with the "align" of a file
+    that was taken off the list; None for something else."""
+    out = []
+    for p in v if isinstance(v, list) and len(v) == 3 else ():
+        file = _file_of(p)
+        if file is None or type(p.get("band")) is not int or p["band"] < 0:
+            return None
+        name, align = p.get("name"), _align_of(p.get("align"))
+        out.append(dict(file, band=p["band"], name=name if isinstance(name, str) and name else _stem(p["path"]),
+                        **({"align": align} if align else {})))
+    return out or None
+
+
 def _clean(layer):
     """A layer as read from a file, or None for something else."""
-    if not isinstance(layer, dict) or not isinstance(layer.get("path"), str) or not layer["path"]:
+    made = isinstance(layer, dict) and isinstance(layer.get("id"), str) and layer["id"].startswith(_RGB)
+    rgb = _rgb_of(layer.get("rgb")) if made else None
+    file = {"id": layer["id"], "rgb": rgb} if rgb else _file_of(layer)
+    if file is None:
         return None
     try:
         opacity = min(1.0, max(0.0, float(layer.get("opacity", NEW_OPACITY))))
     except (TypeError, ValueError):
         opacity = NEW_OPACITY
-    rel = layer.get("rel")
-    out = {"path": layer["path"], "rel": rel if isinstance(rel, str) and rel else None,
-           "visible": bool(layer.get("visible", True)), "opacity": opacity}
+    out = dict(file, visible=bool(layer.get("visible", True)), opacity=opacity)
     bands, align = _bands_of(layer.get("bands")), _align_of(layer.get("align"))
     stretch = layer.get("stretch")
     stretch = {str(k): s for k, s in ((k, _stretch_of(v)) for k, v in stretch.items()) if s} \
@@ -219,7 +369,8 @@ class LayerStore:
     """The layers of every image: {main image: [layer, ...]}, the first of a
     list on top. A layer is {"path", "rel", "visible", "opacity"} and, when they
     were chosen for it here: "bands" (_bands_of), "stretch" ({look_key(bands):
-    _stretch_of}) and "align" (_align_of)."""
+    _stretch_of}) and "align" (_align_of). A composite has "id" and "rgb"
+    (new_composite) in the place of a file; "bands" is then one of its three."""
 
     def __init__(self, data=None):
         self._lists = {}                       # normalized main path -> (main path, [layer, ...])
@@ -274,6 +425,18 @@ class LayerStore:
         else:
             self._lists.pop(norm(fp), None)
 
+    def take(self, other):
+        """Hold what `other` holds. A layer that is in both stays the object it is: a window may be open on it."""
+        for at, (_fp, layers) in other._lists.items():
+            mine = {layer_key(x): x for x in self._lists.get(at, ("", ()))[1]}
+            for i, x in enumerate(layers):
+                was = mine.get(layer_key(x), x)
+                if was is not x:
+                    was.clear()
+                    was.update(x)
+                    layers[i] = was
+        self._lists = other._lists
+
     def adopt(self, fp, only_one=lambda: True):
         """Give `fp`, which has no layers, those stored for the same file name at
         a place that is gone: the project's images were moved (Change Folders
@@ -290,8 +453,10 @@ class LayerStore:
             hits = [(key, old) for key, old in hits if parts(old)[-2:] == mine[-2:]]
         if len(hits) != 1:
             return None
-        self._lists[norm(fp)] = (str(fp), self._lists.pop(hits[0][0])[1])
-        return hits[0][1]
+        old, layers = self._lists.pop(hits[0][0])
+        # (a colour of a composite that is the image itself: at its new place, too)
+        self._lists[norm(fp)] = (str(fp), [moved(x, lambda p: str(fp) if norm(p) == norm(old) else p) for x in layers])
+        return old
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -307,12 +472,14 @@ class Placement:
     layer_h: int
     to_layer: object              # callable((N, 2) frame px) -> layer px
     to_main: object               # callable((N, 2) layer px) -> frame px
-    how: str                      # "own" | "alignment" | "georeference" | "dsm" | "gps" | "frame" | "loose"
+    how: str                      # "own" | "alignment" | "georeference" | "dsm" | "gps" | "frame" | "loose" | "itself"
     note: str = ""
     px_m: object = None           # callable(x, y) -> metres of one layer pixel there
     #: over a relief: callable((N, 2) frame px, an outline) -> layer px, or None. A crown is carried as one surface at
     #: its own height; corner by corner it would come out jagged (the DSM drops between two crowns, dsm_prior)
     outline: object = None
+    #: the file's georeference when it lies by that: two such files lie on one another without the main image (onto)
+    world: object = None
 
     @property
     def sure(self):
@@ -568,7 +735,7 @@ def nudged(where, own, main_ax, mwh):
         return dataclasses.replace(where, note=note)
     before = lambda p: VA.raw_to_export(VA.warp_forward(own, VA.export_to_raw(p, ax, *mwh)), ax, *mwh)
     return dataclasses.replace(
-        where, note=note, how=where.how, to_layer=lambda p: where.to_layer(before(p)),
+        where, note=note, how=where.how, world=None, to_layer=lambda p: where.to_layer(before(p)),
         outline=None if where.outline is None else lambda p: where.outline(before(p)),
         to_main=lambda p: VA.raw_to_export(VA.warp_inverse(own, VA.export_to_raw(where.to_main(p), ax, *mwh)), ax, *mwh))
 
@@ -584,6 +751,9 @@ def place(main_fp, main_ax, layer_fp, chain=None, dsm=None, own=None):
     g_layer, known = georef(layer_fp)
     if not known:
         raise LayerError("the file could not be read")
+    if norm(layer_fp) == norm(main_fp):              # (a colour of a composite)
+        same = {"a": VA.IDENTITY_WARP, "b": VA.IDENTITY_WARP}
+        return _by_pixels(main_fp, ax, layer_fp, same, "itself", g_layer=g_layer)
     if own is not None:
         own, said = _own_now(own, main_fp, layer_fp)
     if own is not None and not own.get("nudge"):
@@ -641,7 +811,8 @@ def _by_the_world(main_fp, ax, layer_fp, g_layer, dsm):
         to_layer, to_main, outline, on = _over_relief(g_main, g_layer, main_fp, layer_fp, dsm)
         how, note = "dsm", "; ".join(x for x in (on, note) if x)
     return Placement(int(g_main.raw_w), int(g_main.raw_h), int(g_layer.raw_w), int(g_layer.raw_h), to_layer, to_main,
-                     how, note=note, px_m=lambda x, y: min(CF.gsd_m(g_layer, x, y)), outline=outline)
+                     how, note=note, px_m=lambda x, y: min(CF.gsd_m(g_layer, x, y)), outline=outline,
+                     world=None if g_layer.kind == "exif" or g_layer.crs is None else g_layer)
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -661,6 +832,7 @@ class Picture:
     px_m: object = None           # metres of one pixel of the file, or None
     step: float = 1.0             # pixels of the file for one of the picture (1: all of its detail)
     box: tuple = None             # (x0, y0, x1, y1) of the frame
+    coarse: float = 0.0           # of a composite: frame pixels for one pixel of its file that was read coarsest
 
 
 def shown_bands(n, bands=None):
@@ -698,7 +870,9 @@ class Sampled:
         # `grid` None: a picture has the pixels of `arr`. Else (x, y, w, h): it has w x h of its own, whose place in
         # `arr` (as cv2.remap counts) is known for every _NODE-th
         self.M, self.grid = M, grid
-        self.px_m, self.step = px_m, step
+        self.px_m, self.step, self.coarse = px_m, step, 0.0
+        self.exact = pixel is not None and max(pixel[0]) <= 1.0            # (are they the file's own pixels?)
+        self.colours = True                                   # (may three bands of 0 be the black around a mosaic?)
         self._ok, self._range = {}, {}
 
     def moved(self, own, main_ax, mwh):
@@ -717,15 +891,30 @@ class Sampled:
     def at(self, x, y):
         """What it holds at a place of the frame: (its values, one for each of `bands`; are they those of the file's own
         pixel there, not of one that stands for some). None where the layer is not."""
-        if self.pixel is None:
-            c, r = np.linalg.solve(self.M[:, :2], np.array([x, y], np.float64) - self.M[:, 2])
-        else:
-            q = np.asarray(self.placement.to_layer(np.array([[x, y]], np.float64)), np.float64)[0]
-            c, r = (q - self.pixel[1]) / self.pixel[0]
+        c, r = self.of_frame(np.array([[x, y]], np.float64))[0]
         h, w = self.arr.shape[:2]
         if not (0 <= c < w and 0 <= r < h):                   # (nor when it is not a number)
             return None
-        return self.arr[int(r), int(c)], self.pixel is not None and max(self.pixel[0]) <= 1.0
+        return self.arr[int(r), int(c)], self.exact
+
+    def of_frame(self, P):
+        """Places of the frame, (N, 2), in pixels of `arr` (0, 0: the corner of the first)."""
+        if self.pixel is None:
+            return VA.apply(VA.invert(self.M), P)
+        return (np.asarray(self.placement.to_layer(P), np.float64) - self.pixel[1]) / self.pixel[0]
+
+    def to_frame(self, P):
+        """... and back."""
+        if self.pixel is None:
+            return VA.apply(self.M, P)
+        return np.asarray(self.placement.to_main(P * np.array(self.pixel[0]) + self.pixel[1]), np.float64)
+
+    def fine(self):
+        """How many of its pixels lie along one of the frame's, about."""
+        if self.pixel is None:
+            return 1.0 / math.hypot(self.M[0, 0], self.M[1, 0])
+        x0, y0, x1, y1 = self.box
+        return (self.placement.scale((x0 + x1) / 2.0, (y0 + y1) / 2.0) or 0.0) / max(self.pixel[0])
 
     @property
     def bytes(self):
@@ -742,7 +931,8 @@ class Sampled:
         key = tuple(bands)
         if key not in self._ok:
             self._ok[key] = _has_data(self.arr, self._at(bands),
-                                      self.bands.index(self.alpha) if self.alpha in self.bands else None, self.nodata)
+                                      self.bands.index(self.alpha) if self.alpha in self.bands else None, self.nodata,
+                                      self.colours)
         return self._ok[key]
 
     def few(self, bands):
@@ -767,7 +957,8 @@ class Sampled:
         return self._range[key]
 
     def within(self, box):
-        """The values of the part `box` (x0, y0, x1, y1) of the frame, for the statistics."""
+        """The values of the part `box` (x0, y0, x1, y1) of the frame, for the statistics; those of a raw frame on the
+        DSM can be drawn, too."""
         x, y = np.array([box[0], box[2]]), np.array([box[1], box[3]])
         if self.grid is None:
             p = np.linalg.solve(self.M[:, :2], np.array([(a, b) for a in x for b in y], np.float64).T - self.M[:, 2:])
@@ -786,6 +977,8 @@ class Sampled:
         out = copy.copy(self)
         out.arr, out._ok, out._range = self.arr[r0:r1, c0:c1], {}, {}
         out.pixel = self.pixel and (self.pixel[0], tuple(o + k * s for o, k, s in zip(self.pixel[1], (c0, r0), self.pixel[0])))
+        if self.grid is None:
+            out.M, out.box = VA.compose(self.M, [[1.0, 0.0, c0], [0.0, 1.0, r0]]), _shared(self.box, box)
         return out
 
     def picture(self, bands, limits, every=1, stop=lambda: False):
@@ -808,7 +1001,70 @@ class Sampled:
         if not bgra[:, :, 3].any():
             raise LayerError(NO_DATA)
         p = self.placement
-        return Picture(bgra, VA.compose(self.M, cut), (p.W, p.H), p.how, p.note, self.px_m, self.step * e, self.box)
+        return Picture(bgra, VA.compose(self.M, cut), (p.W, p.H), p.how, p.note, self.px_m, self.step * e, self.box, self.coarse)
+
+
+def _shared(*boxes):
+    """The part of the frame that lies in all of these (x0, y0, x1, y1)."""
+    lo, hi = zip(*(b[:2] for b in boxes)), zip(*(b[2:] for b in boxes))
+    return (*map(max, lo), *map(min, hi))
+
+
+def onto(base, s, band):
+    """(values, data) of a band of `s`, (h, w) each, on the pixels of `base`: what the file has under the middle of
+    each, its nearest pixel, never a mixture of two."""
+    (h, w), (sh, sw) = base.arr.shape[:2], s.arr.shape[:2]
+    plane, ok = s.arr[:, :, s.bands.index(band)], s.data((band,))
+    colours = [i for i, b in enumerate(s.bands) if b != s.alpha][:3]
+    if len(colours) == 3:                          # (black in all three: the surroundings of a mosaic, as in _has_data)
+        ok = ok & np.logical_or.reduce([s.arr[:, :, i] != 0 for i in colours])
+    if s is base:
+        return plane, ok
+    nx, ny = (int(math.ceil((n - 1) / float(_NODE))) + 2 for n in (w, h))
+    P = np.dstack(np.meshgrid(np.arange(nx) * _NODE + 0.5, np.arange(ny) * _NODE + 0.5)).reshape(-1, 2)
+    one, two = base.placement.world, s.placement.world
+    if one is None or two is None:
+        Q = s.of_frame(base.to_frame(P))
+    else:                                          # (straight from map to map: a raw frame sees the ground by the DSM only)
+        Q = (np.asarray(CF.map_px(one, two, P * base.pixel[0] + base.pixel[1]), np.float64) - s.pixel[1]) / s.pixel[0]
+    if (h, w) == (sh, sw) and np.abs(Q - P).max() < 0.49:      # (as the bands of one scene: the nearest is the same one)
+        return plane, ok
+    Q[~np.isfinite(Q).all(axis=1)] = -1e9                       # outside of any file
+    Q = Q.reshape(ny, nx, 2)
+    out, has, across = np.zeros((h, w), plane.dtype), np.zeros((h, w), bool), np.arange(w) / float(_NODE)
+    for r in range(0, h, 256):
+        rows = np.arange(r, min(h, r + 256)) / float(_NODE)
+        x, y = (_lerp(_lerp(Q[:, :, i], rows).T, across).T for i in (0, 1))
+        there = (x >= 0) & (y >= 0) & (x < sw) & (y < sh)
+        at = np.where(there, y, 0).astype(np.intp), np.where(there, x, 0).astype(np.intp)
+        out[r:r + 256], has[r:r + 256] = plane[at], ok[at] & there
+    return out, has
+
+
+def composite(parts):
+    """The Sampled of a composite: parts = [(Sampled, band)] of its red, green and blue, which may come from files of
+    another size, pixel or coordinate system. They are laid on the pixels of the finest as they were read. Its bands are
+    0, 1, 2; the fourth says where all three have data: a colour needs its three bands. What can be read finer, and what
+    is said of its pixels, goes by the file that was read coarsest."""
+    base = max((s for s, _b in parts), key=lambda s: (round(s.fine(), 3), -(s.px_m or 0.0)))
+    got = [onto(base, s, b) for s, b in parts]
+    ok = got[0][1] & got[1][1] & got[2][1]
+    if not ok.any():
+        raise LayerError("there is no place here where its three bands have data")
+    dtype = np.result_type(np.uint8, *(v.dtype for v, _ok in got))
+    arr = np.empty(ok.shape + (4,), np.float32 if dtype.itemsize > 4 else dtype)
+    for i, v in enumerate([v for v, _ok in got] + [ok]):
+        arr[:, :, i] = v
+    lie = [base.placement] + [s.placement for s, _b in parts]
+    said = min(lie, key=lambda p: ("loose", "gps", "dsm", p.how).index(p.how))            # (that of the least sure place)
+    note = "; ".join(dict.fromkeys(p.note for p in [said] + lie if p.note and (p is said or p.how != "own")))
+    # (not a raw frame on the DSM, which is read once)
+    worst = max((s for s, _b in parts if s.pixel is not None), key=lambda s: (s.step, s is base), default=base)
+    out = Sampled(arr, range(4), 3, (), dataclasses.replace(base.placement, how=said.how, note=note),
+                  _shared(*(s.box for s, _b in parts)), base.M, base.grid, worst.px_m, worst.step, base.pixel)
+    out.exact, out.coarse = all(s.exact for s, _b in parts), 1.0 / max(worst.fine(), 1e-9)
+    out.colours = any(s.colours for s, _b in parts)            # (black where all three are 0 of three maps: heights, say)
+    return out
 
 
 @functools.lru_cache(maxsize=256)
@@ -828,6 +1084,22 @@ def _alpha_band(path, _mtime):
             return next((first + i for i, e in enumerate(extra) if e in (1, 2)), None)
     except Exception:
         logging.debug("[layers] the transparency of %s was not read", path, exc_info=True)
+        return None
+
+
+#: what the makers of drones write into a photo of one band: <Camera:BandName>Red edge</Camera:BandName>
+_CAMERA_BAND = re.compile(rb'BandName(?:>|=")\s*(?:<[^>]+>\s*)*([^<">]+)')
+
+
+def camera_band(path):
+    """The band that a photo of one band says it is ("Red edge"), or None: its name has only a number for it."""
+    try:
+        import tifffile
+        with tifffile.TiffFile(path) as tif:
+            xmp = tif.pages[0].tags.valueof(700, b"")
+        said = _CAMERA_BAND.search(xmp if isinstance(xmp, bytes) else str(xmp).encode("utf-8"))
+        return said and said[1].decode("utf-8", "replace").strip() or None
+    except Exception:                                # (no TIFF: a JPEG, a link to a file on the web)
         return None
 
 
@@ -932,19 +1204,22 @@ def _read_file(path, box, bands, factor, stop=lambda: False):
         arr = np.asarray(rd.read_window(lx0, ly0, lx1, ly1, bands=bands, level=level, step=k))
     else:
         arr = _read_strips(rd, level, lx0, ly0, lx1, ly1, bands, stop)
+    if getattr(rd, "_memmap", None) is not None and np.may_share_memory(arr, rd._memmap):
+        arr = np.array(arr)                      # (one band, not compressed: as long as it is kept the file is in use)
     if arr.ndim == 2:
         arr = arr[:, :, None]
     return arr, (sx * k, sy * k), (sx * (lx0 + 0.5 - 0.5 * k), sy * (ly0 + 0.5 - 0.5 * k))
 
 
-def _has_data(arr, shown, alpha, nodata):
+def _has_data(arr, shown, alpha, nodata, colours=True):
     """(h, w) bool: where the layer hides what is under it. Not where a shown
     band is not a number or every shown band is NoData (stretch_stats.
     valid_mask: the rule of every display here); not where the file's
     transparency is 0 -- a mask, not a degree: GDAL also marks the 4th band of
     an 8-bit file that way when it is NIR or thermal; and in a colour picture
-    not where all three bands are 0, the surroundings of a mosaic that names no
-    NoData (a single band is left alone: 0 can be a height or a class)."""
+    (`colours`) not where all three bands are 0, the surroundings of a mosaic that
+    names no NoData (a single band is left alone, and so are three files with one
+    each: 0 can be a height or a class)."""
     planes = [arr[:, :, i] for i in shown]
     ok = np.zeros(arr.shape[:2], bool)
     for p in planes:
@@ -952,7 +1227,7 @@ def _has_data(arr, shown, alpha, nodata):
     if arr.dtype.kind == "f":
         for p in planes:
             ok &= np.isfinite(p)
-    if len(planes) >= 3:
+    if colours and len(planes) >= 3:
         some = planes[0] != 0
         for p in planes[1:]:
             some |= p != 0
@@ -1143,6 +1418,7 @@ def sample(placement, layer_fp, bands=None, nodata=(), box=None, step=None, max_
     out = Sampled(arr, wanted, alpha, list(nodata or ()) + ([nd] if nd is not None and nd == nd else []), placement,
                   (x0, y0, x1, y1), M, grid, px_m, max(1.0, max(scale) if straight else max(k * max(sx, sy), *scale)),
                   (scale, origin))
+    out.colours = n >= 3
     if not out.data(use).any():
         raise LayerError(NO_DATA)
     return out

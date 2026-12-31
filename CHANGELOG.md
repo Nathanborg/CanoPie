@@ -30,6 +30,16 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
     picture shows: 3 MB for a band of a Sentinel-2 scene on the web.
   - **Each layer has a stretch and bands of its own.** The stretch bar, the band buttons and the Stretch window act on
     the layer whose name was pressed. Press the last line, the image, to put them back on it.
+  - **RGB composites from the layers.** Red, green and blue can be bands of different files, such as B04, B03 and B02 of a
+    Sentinel-2 scene, which come as a file each. In the Stretch window choose *RGB composite*: the three lists now have the
+    bands of the image and of every layer over it. Or use *RGB composite of the layers…* in the layers menu. CanoPie starts
+    with natural colours when the names of the files tell which bands they are. A MicaSense camera writes the band into each
+    photo: the lists say "2 Red" there, not only "2". The composite is one more line in the list,
+    with its own stretch, band buttons, opacity and place in the order, and the project keeps it. The files can have
+    other pixel sizes and projections; the colours are laid on the pixels of the finest. **Cancel** leaves the layers as
+    they were. A tick in the Stretch window makes the same composite, with the same stretch, over the other images whose
+    layers have these bands (the next dates). A colour lies where its file lies: align the file, and the composite follows.
+    **Inspect** shows the value of each file. A composite is a picture: the CSV measures the files, as before.
   - **Values from the layers.** The CSV export and *Polygon Stats* measure each polygon on every layer too, on the
     layer's own pixels, and write them as rows of their own. Three new columns say where a row comes from: *Layer*,
     *Layer Folder* and *Layer Placement* (how the layer was put in its place). They are empty in the rows of the image.
@@ -206,6 +216,15 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   all the lists.
 
 ### Fixed
+- **Change Folders Path keeps the layers of every image.** When a project was led to another folder, only the first of its
+  images kept its layers; those of the others were gone from the project.
+- **CanoPie no longer ends without a message some time after a layer's file could not be read** (a dead link, a drive that
+  is not connected). The clock of the waiting went on, and was sometimes cleared away while it ran.
+- **Inspect tells the exact values of the layers over an image of the web.** When the pixel of the image arrived before
+  those of its layers, the values of the layers stayed those of the picture on screen (with a "~").
+- **A small move of the view no longer reads the layers again.** At some zooms the part on screen was read anew each time.
+- **The file of a layer can be replaced while CanoPie is open**, also one of a single band that is not compressed: Windows
+  said that it was in use.
 - **Images in the sinusoidal projection of MODIS are laid in their place.** Their files tell the projection by its numbers,
   without a name, and CanoPie took their metres for those of the other image: a layer was thousands of pixels away.
 - **In *Find in a data portal*, Enter searches.** It also pressed *Add selected*, which closed the window when a line was

@@ -440,7 +440,9 @@ def test_the_stretch_window_works_on_the_layer(screen, tmp_path, monkeypatch):
         """What the user does in the window."""
         def exec_(dlg):
             seen.append(dlg)
-            assert "stack.tif" in dlg.windowTitle() and dlg.cb_r.count() == 6 and dlg._btn_reset_root.isHidden()
+            assert "stack.tif" in dlg.windowTitle() and dlg._btn_reset_root.isHidden()
+            # (its own six bands, then those of the image: test_layer_composites)
+            assert [dlg.cb_r.itemData(i) for i in range(6)] == list(range(6)) and dlg.cb_r.itemData(6) >= dlg.OTHERS
             return use(dlg)
         monkeypatch.setattr(PT.ImageStretchDialog, "exec_", exec_)
         screen.pt.open_stretch_dialog(v, screen.pt.get_current_root_name())
@@ -544,6 +546,49 @@ def test_zoomed_in_a_layer_is_as_fine_as_its_file(screen, tmp_path, monkeypatch)
     zoom_in(v, 0.4)
     screen.pump(0.4)
     assert item.part is None
+
+
+def test_a_small_move_of_the_view_reads_nothing_again(screen, tmp_path, monkeypatch):
+    """At no zoom: every other pixel of a file can be a little coarser than the screen, and is all that is to be had."""
+    monkeypatch.setattr(VL, "MAX_PIXELS", 30_000)
+    main = textured(tmp_path / "main.tif")
+    layer = textured(tmp_path / "fine.tif", 60, 50, 0.1, 1200, 1200, seed=3)               # (10 cm over 50 cm)
+    v, = screen.open(main)
+    screen.add(main, layer, opacity=1.0)
+    item, reads, real = v.layer_items[VL.norm(layer)], [], LD.ViewerLayers._read_part
+    monkeypatch.setattr(LD.ViewerLayers, "_read_part", lambda self, *a: (reads.append(a[4]), real(self, *a))[1])
+    calm = lambda: (screen.pump(0.35), screen.settled(), screen.pump(20, lambda: not screen.L._parts))
+    for wide in (0.6, 0.8, 1.1):                               # screen pixels for one of the file
+        v.scale(*[wide * 5 / v.transform().m11()] * 2)
+        v.centerOn((60 + 60) / PX, (50 + 60) / PX)
+        screen.L.view_moved(v)
+        calm()
+        assert item.part is not None and reads, wide
+        del reads[:]
+        for d in (5, -5):
+            v.horizontalScrollBar().setValue(v.horizontalScrollBar().value() + d)
+            screen.L.view_moved(v)
+            calm()
+        assert not reads, wide
+
+
+@pytest.mark.parametrize("most", [10 ** 6, 2000])
+def test_a_file_can_be_replaced_when_it_was_read(screen, tmp_path, monkeypatch, most):
+    """Not compressed, of one band: read whole, and every few pixels of it. (Windows refuses it while a file is in use.)"""
+    monkeypatch.setattr(VL, "MAX_PIXELS", most)
+    main, one = textured(tmp_path / "main.tif"), tmp_path / "one.tif"
+    maps = [np.random.default_rng(i).integers(1, 250, (90, 100)).astype(np.uint8) for i in range(2)]
+    write(one, maps[0], X0 + 10, Y0 - 10, 1.0)
+    v, = screen.open(main)
+    screen.add(main, one)
+    assert screen.pump(10, lambda: not screen.L._open)         # (closed when nothing was read for a while)
+    write(one, maps[1], X0 + 10, Y0 - 10, 1.0)
+    os.utime(one, (1e9, 1e9))
+    screen.L.reload(main)
+    screen.settled()
+    got = screen.L.values_of(v.layer_items[VL.norm(str(one))].base).arr[:, :, 0]
+    k = 90 // len(got)
+    assert k == (1 if most > 2000 else 2) and any((got == maps[1][i::k, i::k]).all() for i in range(k))
 
 
 # ---------------- the list ----------------
@@ -1025,7 +1070,7 @@ def test_the_menu_of_the_button(screen, tmp_path, monkeypatch):
     zb = v._zoombar
     texts = lambda: [x.text() for x in zb._layers_menu.actions() if x.text()]
     zb._layers_menu.aboutToShow.emit()
-    assert texts() == ["Add layers…", "Layers window…"]
+    assert texts() == ["Add layers…", "RGB composite of the layers…", "Layers window…"]
     monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileNames", lambda *x, **k: ([a, b], ""))
     zb._layers_menu.actions()[0].trigger()
     screen.settled()
@@ -1035,7 +1080,7 @@ def test_the_menu_of_the_button(screen, tmp_path, monkeypatch):
     screen.settled()
     assert len(v.layer_items) == 2
     zb._layers_menu.aboutToShow.emit()
-    assert texts() == ["Add layers…", "a.tif", "b.tif", "Show all", "Hide all", "Layers window…"]
+    assert texts() == ["Add layers…", "RGB composite of the layers…", "a.tif", "b.tif", "Show all", "Hide all", "Layers window…"]
     act = next(x for x in zb._layers_menu.actions() if x.text() == "a.tif")
     assert act.isChecked()
     act.trigger()
@@ -1196,6 +1241,25 @@ def test_layers_and_alignments_go_along_with_change_folders_path(app, the_old_fo
         assert tab.viewer_layers().store().layers(x) == []
         (kept,) = tab._alignment_sets().sets.values()
         assert VL.norm(kept["reference"]) == VL.norm(x2) and [VL.norm(f) for f in kept["targets"]] == [VL.norm(y2)]
+
+
+def test_change_folders_path_keeps_the_layers_of_every_image(app):
+    """(only those of the first image were left)"""
+    ims, (z,) = pixels(app.images("a", "x.tif", "y.tif", "w.tif")), pixels(app.images("maps", "z.tif"))
+    t = app.picked(ims, 3)
+    t.project_folder = app.project
+    t.map_matching_roots()
+    for fp in ims:
+        t.viewer_layers().store().put(fp, [VL.new_layer(z, fp)])
+        t.viewer_layers()._changed(fp)
+    app.saved(t)
+    os.rename(app.where + "/a", app.where + "/b")
+    app.change_folder(t, "b", size=3)
+    app.saved(t)
+    there = {VL.norm(fp.replace(os.sep + "a" + os.sep, os.sep + "b" + os.sep)) for fp in ims}
+    for tab in (t, app.opened()):
+        store = tab.viewer_layers().store()
+        assert {VL.norm(fp) for fp in store.images()} == there and all(len(store.layers(fp)) == 1 for fp in there)
 
 
 def test_of_two_folders_each_image_goes_to_its_own(app, monkeypatch):

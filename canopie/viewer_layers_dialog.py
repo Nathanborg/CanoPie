@@ -67,6 +67,8 @@ WHAT_FOR = ("Press a name to see that layer alone, or the image alone; tick the 
             "its file, without the edits made to it in the Image Editor.")
 
 
+#: of a composite
+COLOURS = ("Red", "Green", "Blue")
 #: what is said of a layer that is not aligned by its spots
 ON_DSM = "it lies on the DSM, aligned to the mosaic already"
 
@@ -202,14 +204,15 @@ class _Drawn:
         self.bytes = image.width() * image.height() * 4
         self.frame, M = pic.frame, pic.M
         self.T = QtGui.QTransform(M[0, 0], M[1, 0], M[0, 1], M[1, 1], M[0, 2], M[1, 2])
-        self.fine = max(math.hypot(M[0, 0], M[1, 0]), math.hypot(M[0, 1], M[1, 1]))      # frame pixels for one of it
+        # frame pixels for one of it (of a composite: of its file that was read coarsest)
+        self.fine = max(math.hypot(M[0, 0], M[1, 0]), math.hypot(M[0, 1], M[1, 1]), pic.coarse)
         self.whole_detail = pic.step <= 1.05
         self.box = QtCore.QRectF(QtCore.QPointF(*pic.box[:2]), QtCore.QPointF(*pic.box[2:])) if pic.box else \
             QtCore.QRectF(0, 0, *pic.frame)
         rect, frame = self.T.mapRect(QtCore.QRectF(0, 0, image.width(), image.height())), QtCore.QRectF(0, 0, *pic.frame)
         self.covers = rect.intersected(frame)
         self.inside = frame.adjusted(-1e-6, -1e-6, 1e-6, 1e-6).contains(rect)      # (else it is cut at the edge)
-        self.text, self.how = _said_of(pic), pic.how
+        self.text, self.how = _said_of(pic, bool(of.parts)), pic.how
         self.sampled = sampled
         self.last_part = None                      # (of all of it: the fine one of a part it was shown with last)
         for k in ("key", "data_key", "quick", "path", "bands", "limits", "range", "stretch", "nodata", "whole_numbers",
@@ -222,7 +225,7 @@ def _length(m):
     return f"{m * 100:.3g} cm" if m < 1 else f"{m:.3g} m" if m < 1000 else f"{m / 1000:.3g} km"
 
 
-def _said_of(pic):
+def _said_of(pic, made=False):
     said = []
     if pic.px_m:
         said.append(f"{_length(pic.px_m)} pixels" + (f", drawn at {_length(pic.px_m * pic.step)}"
@@ -234,7 +237,7 @@ def _said_of(pic):
     elif pic.how == "alignment":
         said.append("placed by the viewer alignment")
     elif pic.how == "loose":
-        said.append("NOT PLACED: laid in the middle, align it to this image (right-click)")
+        said.append("NOT PLACED: laid in the middle, align " + ("its files" if made else "it") + " to this image (right-click)")
     elif pic.how == "gps":
         said.append("place approximate: a raw frame placed by its GPS, without a DSM")
     if pic.note and pic.how != "own":
@@ -245,12 +248,15 @@ def _said_of(pic):
 class _Job:
     """One layer asked for one viewer."""
     #: what its values are read again with
-    PLACED = ("main", "ax", "own", "chain", "dsm", "is_frame", "placement")
+    PLACED = ("main", "ax", "own", "chain", "dsm", "is_frame", "placement", "parts")
 
     def __init__(self, viewer, main, layer, quick=False):
         self.viewer = weakref.ref(viewer)          # (weak: the last reference must not go in a thread)
         self.main, self.layer = main, layer
         self.layer_key = VL.layer_key(layer)
+        self.name = layer.get("path") or "a composite"             # (for the log)
+        self.parts = None                          # of a composite: the _Job of its red, green and blue
+        self.colour = False                        # is it one of these?
         self.stop = threading.Event()
         self.quick = quick                         # a slider moves: a small picture, and soon
         self.again = False                         # asked for once more meanwhile
@@ -272,6 +278,20 @@ def _to_qimage(pic):
     image = QtGui.QImage(pic.bgra.data, w, h, 4 * w, QtGui.QImage.Format_ARGB32_Premultiplied).copy()
     pic.bgra = None
     return image
+
+
+def _each(items, work):
+    """(thread) [`work`(item), ...], at the same time: a file on the web takes its time."""
+    items = list(items)
+    if len(items) < 2:
+        return [work(x) for x in items]
+    with ThreadPoolExecutor(min(8, len(items)), "canopie-layers-part") as pool:
+        return list(pool.map(work, items))
+
+
+def _plain(x):
+    """A part of a key: the same text for the same content."""
+    return json.dumps(x, sort_keys=True, default=lambda a: np.asarray(a).tolist())
 
 
 def _quick_step(shape):
@@ -320,6 +340,7 @@ class ViewerLayers(QtCore.QObject):
         self._rest.timeout.connect(self._let_go)
         self._said = {}                            # (main, layer key) -> (text, True drawn / False not / None not yet)
         self._projections = {}                     # file -> what is said of its projection, "" until it is read
+        self._bands_of = {}                        # file -> the names of its bands (None: it does not tell), once read
         self._new = {}                             # (main, layer key) -> name: added by hand, told when not in place
         self._asked = None                         # the last click of Inspect, and what was told of the layers there
         self.hand = None                           # layer_align.PlaceByHand while a layer is dragged into place
@@ -406,7 +427,7 @@ class ViewerLayers(QtCore.QObject):
                 now.put(old, [])
             now.put(main, self._store.layers(main))
         self._write(path, now)
-        self._store = now
+        self._store.take(now)
         self._unsaved = {}
 
     def _write(self, path, store):
@@ -435,12 +456,13 @@ class ViewerLayers(QtCore.QObject):
         s = self.store()
         for fp in s.images():
             new, had = moved(fp), s.layers(fp)
-            now = [dict(x, path=moved(x["path"])) for x in had]
+            now = [VL.moved(x, moved) for x in had]
             if (new == fp and now == had) or (new != fp and s.layers(new)):
                 continue
             s.put(fp, [])
             s.put(new, now)
-            self._changed(new, None if new == fp else fp)
+            self._changed(new, None if new == fp else fp, soon=True)
+        self.flush()                               # (all of them at once)
 
     def add(self, main, paths):
         """Put files on top of the layers of an image, and the first of them on
@@ -464,7 +486,15 @@ class ViewerLayers(QtCore.QObject):
         return same
 
     def remove(self, main, keys):
-        self.store().put(main, [x for x in self.layers(main) if VL.layer_key(x) not in keys])
+        off = {VL.layer_key(x): x for x in self.layers(main) if VL.layer_key(x) in keys}
+        left = [x for x in self.layers(main) if VL.layer_key(x) not in keys]
+        for p in (p for x in left for p in x.get("rgb") or ()):
+            was = off.get(VL.norm(p["path"]))
+            if was is not None:                    # (a composite of it stays, and where it was)
+                p.pop("align", None)
+                if was.get("align"):
+                    p["align"] = was["align"]
+        self.store().put(main, left)
         self._changed(main)
         self.refresh(main)
 
@@ -518,7 +548,8 @@ class ViewerLayers(QtCore.QObject):
         """Read the layers of an image again: their files changed."""
         from .remote_raster import forget_outages
         forget_outages()                           # (a server that did not answer, a link whose file was not there)
-        paths = {VL.layer_key(x) for x in self.layers(main)}
+        paths = {VL.layer_key(x) for x in self.layers(main)} | {
+            VL.norm(p["path"]) for x in self.layers(main) for p in x.get("rgb") or ()}
         for key in [k for k in self._kept if k[-1] in paths]:
             del self._kept[key]
         with self._values_lock:
@@ -526,6 +557,7 @@ class ViewerLayers(QtCore.QObject):
                 del self._values[key]
         for key in paths | {VL.norm(main or "")}:
             self._projections.pop(key, None)
+            self._bands_of.pop(key, None)
         for v in self._viewers(main):
             for key in list(v.layer_items):
                 v.remove_layer_item(key)
@@ -548,6 +580,9 @@ class ViewerLayers(QtCore.QObject):
 
     def told(self, main, layer):
         """What the lists say of a layer when the mouse rests on it."""
+        if "rgb" in layer:
+            return "\n".join([f"{colour}: {p['name']}  ({p['path']})" for colour, p in zip(COLOURS, layer["rgb"])]
+                             + [self.said(main, layer)[0] if layer["visible"] else "Not on screen: press its name to see it"])
         if not layer["visible"]:                   # (a file on the web, or a slow drive: read when it is shown)
             known = self.projection(layer["path"], read=False)
             return "\n".join([layer["path"], "Not on screen: press its name to see it"]
@@ -563,10 +598,119 @@ class ViewerLayers(QtCore.QObject):
         return self._said.get((VL.norm(main), VL.layer_key(layer)), ("", None))
 
     def names(self, main):
-        """{layer key: what it is called}: its file name, with a folder where two of them, or the image, have the same."""
+        """{layer key: what it is called}: its file name, with a folder where two of them, or the image, have the same; of
+        a composite its three bands."""
         layers = self.layers(main)
-        names = VL.short_names([x["path"] for x in layers] + [main]) if layers else ()
-        return {VL.layer_key(x): name for x, name in zip(layers, names)}
+        files = [x["path"] for x in VL.of_files(layers)]
+        of = dict(zip(files, VL.short_names(files + [main]) if files else ()))
+        return {VL.layer_key(x): of[x["path"]] if "path" in x else "RGB: " + VL.in_a_line([p["name"] for p in x["rgb"]])
+                for x in layers}
+
+    # ---------------- composites: red, green and blue of several files ----------------
+    def bands_here(self, main):
+        """What red, green and blue can be of: [(name, path, band), ...], of the image and of the files over it. Of a
+        file not read yet the first band only (look_up_bands)."""
+        files, out = [main] + [x["path"] for x in VL.of_files(self.layers(main))], []
+        for name, path in zip(VL.tell_apart(files), files):
+            bands = self._bands_of.get(VL.norm(path)) or [None]
+            out += [(f"{name} {b or i + 1}" if b or len(bands) > 1 else name, path, i) for i, b in enumerate(bands)]
+        return out
+
+    def knows_bands(self, path):
+        return VL.norm(path) in self._bands_of
+
+    def look_up_bands(self, main, then):
+        """`then`() when the bands of all the files here are known: their headers are read, once."""
+        want = [x for x in [{"path": main}] + VL.of_files(self.layers(main)) if VL.norm(x["path"]) not in self._bands_of]
+
+        def done(paths):
+            self.read_elsewhere([p for p in paths if p])
+            then()
+        if want:                                   # (not in the threads that draw: a server may let them wait)
+            self.in_thread(lambda: _each(want, lambda x: self._look_at_bands(main, x)), done, apart=True)
+        else:
+            then()
+
+    def _look_at_bands(self, main, x):
+        """(thread) The bands of a file here, kept. Returns where it was found, None when it cannot be read."""
+        path = VL.find_file(x, main)
+        try:
+            n, names = CF.file_band_count(path), getattr(CF._probe(path), "band_names", None) or []
+            if n == 1:                             # (its file's name tells it, but of a camera's: IMG_0113_4 is "Red edge")
+                names = [VL.camera_band(path)]
+            self._bands_of[VL.norm(x["path"])] = (list(names) + [None] * n)[:n]
+            return path
+        except Exception:                          # (gone, or a server that does not answer: asked again next time)
+            logging.info("[layers] the bands of %s were not read", x["path"], exc_info=True)
+
+    def compose(self, viewer, main, rgb=None):
+        """A composite over an image: rgb = [(name, path, band), ...], or None for a first guess. It is on screen alone,
+        and its Stretch window is opened, where its bands are chosen. Cancel there takes it off again, and so does going
+        on to something else before it is drawn."""
+        self._leave()
+        was, active = list(self.layers(main)), self._active.get(VL.norm(main))
+        shown = [x for x in was if x["visible"]]
+        if not rgb:                                # (the image is on screen: its header was read)
+            def read(*files):
+                self.wait_for(lambda: [self._look_at_bands(main, x) for x in files if not self.knows_bands(x["path"])])
+            read({"path": main})
+            if VL.camera_band(main):               # (photos of one band each, beside this one)
+                read(*(x for x in VL.of_files(self.layers(main)) if not x["path"].lower().endswith(".cogref")))
+            rgb = VL.natural(self.bands_here(main))
+        new = VL.new_composite(rgb, main)
+        key = VL.layer_key(new)
+        self.store().put(main, [new] + was)
+
+        def back():
+            if self.layer(main, key) is not new:   # (taken off by hand meanwhile)
+                return
+            if new["visible"]:                     # (else another one was chosen since: that stays)
+                for x in shown:
+                    x["visible"] = True
+                self._active[VL.norm(main)] = active
+            self.store().put(main, [x for x in self.layers(main) if x is not new])
+            self._changed(main)
+            self.refresh(main)
+
+        def cannot(why):
+            name = self.names(main).get(key)
+            back()
+            if why:
+                QtWidgets.QMessageBox.information(self.tab, "Layers", f"{name} cannot be shown: {why.split(': ', 1)[-1]}.")
+        self.on_screen_then(viewer, main, key, lambda: LayerLook(self, viewer, main, key).open_window(back), cannot)
+
+    def others(self, main):
+        """The other images of the project that have layers; also of a project that was moved, whose lists follow when
+        their images are opened (adopt)."""
+        return [fp for fp in self.store().images() if VL.norm(fp) != VL.norm(main)
+                and (self.tab.get_root_by_filepath(fp) is not None or not os.path.exists(fp))]
+
+    def compose_everywhere(self, main, x):
+        """The composite `x` of an image over the other images whose layers have the same bands, with its stretch.
+        Returns the images that do not have them."""
+        files = lambda fp: [fp] + [y["path"] for y in VL.of_files(self.layers(fp))]
+        without = []
+        for fp in self.others(main):
+            rgb = VL.same_bands(x["rgb"], files(main), files(fp))
+            if rgb is None:
+                without.append(fp)
+                continue
+            new = VL.new_composite(rgb, fp)
+            old = next((y for y in self.layers(fp) if VL.same_rgb(y, new)), None)
+            if old is None:
+                self.store().put(fp, [new] + self.layers(fp))
+            else:
+                new = old
+            for k in ("bands", "stretch"):
+                new.pop(k, None)
+                if x.get(k):
+                    new[k] = json.loads(json.dumps(x[k]))
+            for y in self.layers(fp):
+                y["visible"] = y is new
+            self._active[VL.norm(fp)] = VL.layer_key(new)
+            self._changed(fp, soon=True)
+            self.refresh(fp)
+        return without
 
     # ---------------- the active one, and how it is drawn ----------------
     def active(self, main):
@@ -586,10 +730,14 @@ class ViewerLayers(QtCore.QObject):
 
     def set_look(self, main, key, quick=False, **look):
         """The bands (bands=[...] or None: those of its file) or the stretch of the bands shown (stretch={...} or None:
-        the usual one) of a layer on this image. `quick`: a slider still moves."""
+        the usual one) of a layer on this image; what a composite is made of (rgb=[...]). `quick`: a slider still moves."""
         x = next((x for x in self.layers(main) if VL.layer_key(x) == key), None)
         if x is None:
             return
+        if "rgb" in look:
+            if not VL.same_rgb(look, x):
+                x.pop("stretch", None)             # (it was of other bands)
+            x["rgb"] = look["rgb"]
         if "bands" in look:
             x.pop("bands", None)
             if look["bands"]:
@@ -614,8 +762,9 @@ class ViewerLayers(QtCore.QObject):
             x["align"] = align
         self._changed(main, soon=True)
         for v in self._viewers(main):
-            if x["visible"]:
-                self._ask(v, main, x)
+            for y in self.layers(main):            # (the composites of it lie where it lies)
+                if y["visible"] and (y is x or key in [VL.norm(p["path"]) for p in y.get("rgb") or ()]):
+                    self._ask(v, main, y)
 
     def look_changed(self, main, layer, quick=False):
         """The look of a layer in the list was changed: draw it so."""
@@ -677,7 +826,7 @@ class ViewerLayers(QtCore.QObject):
         looks, self._looks = self._looks, set()
         for v in self._viewers():
             for x in self.layers(image_of(v)):
-                if x["visible"] and VL.layer_key(x) in looks:
+                if x["visible"] and looks & {VL.norm(p["path"]) for p in x.get("rgb") or [x]}:
                     self._ask(v, image_of(v), x)
 
     # ---------------- in threads ----------------
@@ -691,28 +840,43 @@ class ViewerLayers(QtCore.QObject):
                 old.again = "quick" if quick else "whole"
                 return
             old.stop.set()
-        job = self._jobs[at] = _Job(viewer, main, dict(layer), bool(quick))
-        job.folder = self._folder
-        job.shown = sum(1 for x in self.layers(main) if x["visible"])
+        job = self._jobs[at] = self._job(viewer, main, layer, bool(quick))
         job.part = item.part if item is not None else None
         if item is None and not self._at_once(viewer, job):
             self._say(job, "reading…", None)
-        found = self._found.get((VL.norm(main), at[1])) if quick else None
-        if found is None:
-            self._submit(job, self._find)
-        else:
-            job.__dict__.update(found)
+        if quick and self._known(job):
             self._on_back(job)
+        else:
+            self._submit(job, self._look_up)
+
+    def _job(self, viewer, main, layer, quick=False):
+        job = _Job(viewer, main, dict(layer), quick)
+        job.folder = self._folder
+        job.shown = sum(1 for x in self.layers(main) if x["visible"])
+        if "rgb" in layer:                         # (each band is read as a layer is, and lies where its file does)
+            job.parts = [self._job(viewer, main, dict(
+                {k: x[k] for k in ("path", "rel", "align") if x.get(k)}, bands=[p["band"]])) for p in layer["rgb"]
+                for x in [self.layer(main, VL.norm(p["path"])) or p]]
+            for p in job.parts:
+                p.colour = True
+        return job
+
+    def _known(self, job):
+        """Put into a job what was found of its file before, or of the files of a composite. Was it?"""
+        jobs = job.parts or [job]
+        found = [self._found.get((VL.norm(j.main), j.layer_key)) for j in jobs]
+        if None in found:
+            return False
+        for j, f in zip(jobs, found):
+            j.__dict__.update(f)
+        return True
 
     def _at_once(self, viewer, job):
         """Put a layer on screen as it was there last, from memory, so that going from one to another is not waited for.
         Whether its file is still the same is looked up meanwhile. Returns whether it was there."""
-        found = self._found.get((VL.norm(job.main), job.layer_key))
-        if found is None:
+        was = self._job(viewer, job.main, job.layer)
+        if not self._known(was):
             return False
-        was = _Job(viewer, job.main, job.layer)
-        was.folder, was.shown = job.folder, job.shown
-        was.__dict__.update(found)
         try:
             self._plan(was)
             drawn = self._kept.get(was.key)
@@ -720,7 +884,7 @@ class ViewerLayers(QtCore.QObject):
                 return False
             self._put(viewer, was, drawn)
         except Exception:
-            logging.info("[layers] %s was not shown from memory", was.path, exc_info=True)
+            logging.info("[layers] %s was not shown from memory", was.name, exc_info=True)
             return False
         self._say(was, drawn.text, "loose" if drawn.how == "loose" else True)
         return True
@@ -735,7 +899,7 @@ class ViewerLayers(QtCore.QObject):
                 except VL.LayerError as e:
                     job.error = str(e)
                 except Exception as e:
-                    logging.exception("[layers] %s over %s", job.layer["path"], job.main)
+                    logging.exception("[layers] %s over %s", job.name, job.main)
                     job.error = f"it could not be drawn ({e or e.__class__.__name__})"
             try:
                 back.emit(job)
@@ -744,7 +908,11 @@ class ViewerLayers(QtCore.QObject):
         try:
             self._pool.submit(run)
         except RuntimeError:                       # closing
-            logging.debug("[layers] no thread left for %s", job.layer["path"])
+            logging.debug("[layers] no thread left for %s", job.name)
+
+    def _look_up(self, job):
+        """(thread) _find, of each file of a composite."""
+        _each(job.parts or [job], self._find)
 
     @staticmethod
     def _find(job):
@@ -779,6 +947,17 @@ class ViewerLayers(QtCore.QObject):
 
     def _plan(self, job):
         """(interface) How it is drawn: where it lies, and the look of the file."""
+        if job.parts:
+            for p in job.parts:
+                self._plan(p)
+            own = job.layer.get("bands")
+            job.ax, job.is_frame = job.parts[0].ax, all(p.is_frame for p in job.parts)
+            job.bands, job.n_bands, job.nodata = VL.shown_bands(3, own), 3, ()
+            job.stretch = (job.layer.get("stretch") or {}).get(VL.look_key(own))
+            job.data_key = tuple((p.data_key, p.bands[0], _plain(p.own) if p.is_frame else None)
+                                 for p in job.parts) + (job.layer_key,)
+            job.key = (repr((job.bands, job.stretch)), job.quick) + job.data_key
+            return
         self._found[(VL.norm(job.main), job.layer_key)] = {k: job.__dict__.get(k) for k in (
             "path", "mtime", "n_bands", "is_frame", "dsm")}
         w, h = self.lay(job)
@@ -788,14 +967,16 @@ class ViewerLayers(QtCore.QObject):
             self._open.add(job.path)
             self._rest.start()
         look = self._look(job)
+        if job.colour and job.bands != job.layer["bands"]:
+            raise VL.LayerError(f"{os.path.basename(job.path)} has no band {job.layer['bands'][0] + 1}"
+                                + (" on the DSM, only its colours" if job.is_frame else ""))
         # (the picture of all of it and the fine one of a part are of the same values when this is the same; a raw
         # frame moved over the DSM is not laid on it again)
-        plain = lambda x: json.dumps(x, sort_keys=True, default=lambda a: np.asarray(a).tolist())
         job.data_key = (VL.norm(job.path), job.mtime, VL.norm(job.main), repr(G.frame_plan(ax, w, h)),
-                        plain([None if job.is_frame else job.own, job.chain, job.dsm]),
+                        _plain([None if job.is_frame else job.own, job.chain, job.dsm]),
                         None if job.is_frame or job.n_bands <= VL.KEEP_BANDS else tuple(job.bands),
                         repr(job.nodata), job.max_pixels, job.layer_key)
-        job.key = (repr(look), job.quick, plain(job.own) if job.is_frame else None) + job.data_key
+        job.key = (repr(look), job.quick, _plain(job.own) if job.is_frame else None) + job.data_key
 
     def _look(self, job):
         """The bands and the stretch the file is drawn with: the layer's own when it was given some here; else those of
@@ -821,7 +1002,7 @@ class ViewerLayers(QtCore.QObject):
             try:
                 if not own:
                     job.bands = VL.shown_bands(job.n_bands, D.display_bands(tab, path, ax, job.n_bands))
-                if not job.stretch:
+                if not job.stretch and not job.colour:             # (three colours have one stretch, the composite's)
                     stretch = D.display_look(tab, path, ax, job.n_bands)
                     plan, frames = D.display_limits_plan(tab, path, ax, job.bands), self._frames
                     plan["ax"] = {}                # (the file's own values are drawn)
@@ -832,18 +1013,18 @@ class ViewerLayers(QtCore.QObject):
 
     def values_of(self, of, stop=None):
         """(any thread) The values of a layer over the image, those kept or read now (None: stopped). `of`: its _Job,
-        or its _Drawn. Raises viewer_layers.LayerError."""
+        or its _Drawn. Raises viewer_layers.LayerError. (A raw frame that was moved by hand: laid_values.)"""
         with self._values_lock:
             s = self._values.get(of.data_key)
             if s is not None:
                 self._values.move_to_end(of.data_key)
                 return s
-        if of.is_frame:
+        if of.parts:
+            s = self._together(of, lambda p: self.laid_values(p, stop))
+        elif of.is_frame:
             s = VL.sample_frame(of.main, of.ax, of.path, of.dsm, max_pixels=of.max_pixels, cancel=stop)
         else:
-            if of.placement is None:
-                of.placement = VL.place(of.main, of.ax, of.path, chain=of.chain, dsm=of.dsm, own=of.own)
-            s = VL.sample(of.placement, of.path, bands=of.bands, nodata=of.nodata, max_pixels=of.max_pixels, cancel=stop)
+            s = VL.sample(self._placed(of), of.path, bands=of.bands, nodata=of.nodata, max_pixels=of.max_pixels, cancel=stop)
         if s is not None:
             with self._values_lock:
                 self._values[of.data_key] = s
@@ -851,6 +1032,45 @@ class ViewerLayers(QtCore.QObject):
                 while size > KEEP_VALUES and len(self._values) > 1:
                     size -= self._values.popitem(last=False)[1].bytes
         return s
+
+    @staticmethod
+    def _by_hand(of, s):
+        """(any thread) The values `s` of a layer where it lies now: a raw frame moved by hand is not laid on the DSM
+        again for that."""
+        return s.moved(of.own, of.ax, VL._file_wh(of.main)) if s is not None and of.is_frame and of.own else s
+
+    def laid_values(self, of, stop=None):
+        """(any thread) values_of(), where the layer lies."""
+        return self._by_hand(of, self.values_of(of, stop))
+
+    @staticmethod
+    def _placed(of):
+        """(any thread) Where a file lies; looked up when it is first asked for."""
+        if of.placement is None:
+            of.placement = VL.place(of.main, of.ax, of.path, chain=of.chain, dsm=of.dsm, own=of.own)
+        return of.placement
+
+    @staticmethod
+    def _together(of, read):
+        """(any thread) The values of a composite, of those `read`(one of its parts) gives; None when it was stopped."""
+        files = {}                                 # (two bands of a small file: read once)
+        for p in of.parts:
+            files.setdefault(p.path, {})[p.data_key] = p
+        got = {}
+        # (those of one file after one another: its tiles, with all the bands in them, are in memory then)
+        for one in _each(files.values(), lambda parts: [(key, read(p)) for key, p in parts.items()]):
+            got.update(one)
+        if any(s is None for s in got.values()):
+            return None
+        return VL.composite([(got[p.data_key], p.bands[0]) for p in of.parts])
+
+    def values_beside(self, viewer, main, colour):
+        """(interface) The values of one more band of the files here, read as those of a composite are; waited for while
+        the windows go on being drawn."""
+        job, = self._job(viewer, main, {"id": "", "rgb": [colour]}).parts
+        self.wait_for(lambda: self._find(job))
+        self._plan(job)
+        return self.wait_for(lambda: self.laid_values(job))
 
     # ---------------- what they hold under the mouse (Inspect) ----------------
     def inspected(self, viewer, at, payload, hover):
@@ -868,8 +1088,9 @@ class ViewerLayers(QtCore.QObject):
             p = item.sceneTransform().inverted()[0].map(at)
             if not item.boundingRect().contains(p):
                 continue
-            under.append((name, item.base, p.x(), p.y()))
-            told = self._in_memory(item, p)
+            rgb = [c["name"] for c in (self.layer(image_of(viewer), key) or {}).get("rgb") or ()]
+            under.append((name, item.base, p.x(), p.y(), rgb))
+            told = self._in_memory(item, p, rgb)
             if told is not None:
                 seen.append((name,) + told)
         payload = dict(payload, layers=seen)
@@ -879,41 +1100,52 @@ class ViewerLayers(QtCore.QObject):
         tab, back = self.tab, self._done
 
         def read():
+            from .layer_values import pixel
             told = []
-            for (name, d, x, y) in under:
+
+            def of_its_files(d, x, y, rgb):        # (a composite: each band where its file has it)
+                v = _each(d.parts, lambda p: self._placed(p).to_layer and pixel(tab, p.path, {}, p.placement, x, y, p.bands, 1))
+                return (rgb, [w[1][0] if w else float("nan") for w in v]) if any(v) else None
+            for (name, d, x, y, rgb) in under:
                 try:
-                    from .layer_values import pixel
+                    if d.parts:
+                        told.append((name,) + ((of_its_files(d, x, y, rgb) or ((), ())) + (True,)))
+                        continue
                     is_image = tab.get_root_by_filepath(d.path) is not None
                     v = pixel(tab, d.path, (tab._load_ax_mods(d.path) or {}) if is_image else {}, d.placement, x, y,
                               d.bands) if d.placement.to_layer is not None else None
                     told.append((name,) + (v + (True,) if v is not None else next((s[1:] for s in seen if s[0] == name),
                                                                                   ((), (), True))))
                 except Exception as e:
-                    logging.info("[layers] %s was not read under the mouse", d.path, exc_info=True)
+                    logging.info("[layers] %s was not read under the mouse", d.path or name, exc_info=True)
                     told.append((name, (), (), str(e) or e.__class__.__name__))
             try:
                 back.emit(self._read_there, (asked, told))
             except RuntimeError:                   # the tab was closed meanwhile
                 pass
         threading.Thread(target=read, name="canopie-layers-inspect", daemon=True).start()
-        self.read_elsewhere(d.path for _n, d, _x, _y in under)
+        self.read_elsewhere(p.path for u in under for p in u[1].parts or [u[1]])
         return payload
 
-    def _in_memory(self, item, p):
+    def _in_memory(self, item, p, rgb=None):
         """(band names, values, are they those of the file's own pixel) of the picture of a layer at a place, or None."""
         from .band_layout import file_band_names
         from .nodata import band_mask, rules_from_values
         d = item.part if item.part is not None and item.part.sampled is not None and item.part.box.contains(p) else item.base
+        if d.parts and any(q.is_frame for q in d.parts):          # (its picture has the colours of a frame, not its values)
+            return None
         s = d.sampled
         if s is None:
             with self._values_lock:
                 s = self._values.get(d.data_key)
+            s = self._by_hand(d, s)
         got = s.at(p.x(), p.y()) if s is not None else None
         if got is None:
             return None
-        use = [i for i, b in enumerate(s.bands) if b in d.bands or s.alpha is None]
-        v, names, rules = [float(got[0][i]) for i in use], file_band_names(max(d.n_bands, 1 + max(s.bands))), rules_from_values(s.nodata)
-        if d.is_frame and not got[0][s.alpha]:     # (ground the camera did not see)
+        use = [i for i, b in enumerate(s.bands) if b in d.bands or s.alpha is None or d.parts and i != s.alpha]
+        v, rules = [float(got[0][i]) for i in use], rules_from_values(s.nodata)
+        names = rgb or file_band_names(max(d.n_bands, 1 + max(s.bands)))
+        if (d.is_frame or d.parts) and not got[0][s.alpha]:        # (ground the camera did not see)
             return None
         for i, b in enumerate(use):
             if rules and band_mask(np.float32([[v[i]]]), s.bands[b], rules)[0, 0]:
@@ -922,10 +1154,10 @@ class ViewerLayers(QtCore.QObject):
 
     def _read_there(self, asked, told):
         """(interface) The files were read where Inspect was clicked."""
-        viewer = asked[0]()
-        if self._asked is not asked or viewer is None or sip.isdeleted(viewer):
+        viewer, now = asked[0](), self._asked
+        if now is None or now[1] is not asked[1] or viewer is None or sip.isdeleted(viewer):
             return                                 # (clicked elsewhere since)
-        payload = dict(asked[2], layers=told)
+        payload = dict(now[2], layers=told)        # (the image's own values may have come first: inspected_again)
         self._asked = (asked[0], asked[1], payload)
         viewer.pixel_clicked.emit(asked[1], payload)
         if viewer.underMouse():
@@ -947,14 +1179,17 @@ class ViewerLayers(QtCore.QObject):
         if self._open:
             self._rest.start()
 
-    def in_thread(self, work, then):
-        """`then`(what `work`() returned) in the interface."""
+    def in_thread(self, work, then, apart=False):
+        """`then`(what `work`() returned) in the interface. `apart`: in a thread of its own, not one of those that draw."""
         def run():
             try:
                 self._done.emit(then, (work(),))
             except RuntimeError:                   # the tab was closed meanwhile
                 pass
-        self._start(run)
+        if apart:
+            threading.Thread(target=run, name="canopie-layers-apart", daemon=True).start()
+        else:
+            self._start(run)
 
     @staticmethod
     def wait_for(work, dialog=None):
@@ -975,18 +1210,17 @@ class ViewerLayers(QtCore.QObject):
             look.timeout.connect(lambda: thread.is_alive() or loop.quit())
             look.start()
             loop.exec_(QtCore.QEventLoop.ExcludeUserInputEvents if dialog is None else QtCore.QEventLoop.AllEvents)
-        if "error" in out:
+            del look, loop                         # (here: an error keeps what is in this function, and a timer that goes
+        if "error" in out:                         # on and is then cleared away by another thread crashes the program)
             raise out["error"]
         return out.get("back")
 
     def _read(self, job):
         """(thread) The picture, and that of the part on screen with the same look."""
         stop, part = job.stop.is_set, job.part
-        s = self.values_of(job, stop)
+        s = self.laid_values(job, stop)
         if s is None:
             return
-        if job.is_frame and job.own:
-            s = s.moved(job.own, job.ax, VL._file_wh(job.main))
         job.limits, job.range = s.limits(job.bands, job.ask, job.stretch), s.range(job.bands)
         job.placement, job.whole_numbers = s.placement, s.arr.dtype.kind in "iub"
         pic = s.picture(job.bands, job.limits, _quick_step(s.arr.shape) if job.quick else 1, stop)
@@ -1028,11 +1262,13 @@ class ViewerLayers(QtCore.QObject):
                     self._kept.move_to_end(job.key)
                     self._forget_oldest()
                     self._say(job, drawn.text, "loose" if drawn.how == "loose" else True)
+        except VL.LayerError as e:
+            job.error = str(e)
         except Exception as e:
-            logging.exception("[layers] %s over %s", job.layer["path"], job.main)
+            logging.exception("[layers] %s over %s", job.name, job.main)
             job.error = f"it could not be drawn ({e})"
-            self._jobs.pop((id(viewer), job.layer_key), None)
         if job.error is not None:
+            self._jobs.pop((id(viewer), job.layer_key), None)
             viewer.remove_layer_item(job.layer_key)
             self._say(job, "not drawn: " + job.error, False)
         if job.again:
@@ -1124,10 +1360,16 @@ class ViewerLayers(QtCore.QObject):
         """(thread)"""
         image = pic = s = None
         try:
+            seen = box.left(), box.top(), box.right(), box.bottom()
+
+            def there(of):
+                if of.is_frame:                    # (of a composite: it was read once, as fine as it gets)
+                    s = self.laid_values(of, stop.is_set)
+                    return s and s.within(seen)
+                return VL.sample(self._placed(of), of.path, bands=of.bands, nodata=of.nodata, box=seen, step=step,
+                                 max_pixels=VL.FRAME_PIXELS, cancel=stop.is_set)
             if not stop.is_set():
-                s = VL.sample(base.placement, base.path, bands=base.bands, nodata=base.nodata,
-                              box=(box.left(), box.top(), box.right(), box.bottom()), step=step,
-                              max_pixels=VL.FRAME_PIXELS, cancel=stop.is_set)
+                s = self._together(base, there) if base.parts else there(base)
             if s is not None:
                 pic = s.picture(base.bands, base.limits, stop=stop.is_set)
             if pic is not None:
@@ -1137,14 +1379,14 @@ class ViewerLayers(QtCore.QObject):
         except Exception:
             logging.info("[layers] part of %s was not read", base.path, exc_info=True)
         try:
-            self._done.emit(self._put_part, (viewer, key, base, stop, image, pic, s))
+            self._done.emit(self._put_part, (viewer, key, base, stop, image, pic, s, step))
         except RuntimeError:                       # the tab was closed meanwhile
             pass
 
     def _on_done(self, do, what):
         do(*what)
 
-    def _put_part(self, viewer, key, base, stop, image, pic, s):
+    def _put_part(self, viewer, key, base, stop, image, pic, s, step):
         viewer = viewer()
         if viewer is None or sip.isdeleted(viewer) or self._parts.get((id(viewer), key)) is not stop:
             return
@@ -1154,6 +1396,8 @@ class ViewerLayers(QtCore.QObject):
             return
         if item.base is base:
             base.last_part = _Drawn(image, pic, base, s)
+            # (all that was asked for: a small move of the view reads nothing again, zooming in does)
+            base.last_part.fine = min(base.last_part.fine, 1.1 * step)
             item.show_pictures(base, base.last_part)
             self._forget_oldest()
         else:                                      # drawn otherwise since
@@ -1206,25 +1450,39 @@ class ViewerLayers(QtCore.QObject):
             if loose:
                 self._offer(loose)
 
-    def on_screen_then(self, viewer, main, key, do):
-        """`do`() with a layer that is on screen; one that is not is chosen first, and waited for."""
+    def on_screen_then(self, viewer, main, key, do, cannot=None):
+        """`do`() with a layer that is on screen; one that is not is chosen first, and waited for. `cannot`(why) when it
+        is not drawn."""
+        self._leave()
         if getattr(viewer.layer_items.get(key), "base", None) is not None:
             do()
             return
         self._new.pop((VL.norm(main), key), None)  # (nothing is asked about it: the user said what to do)
-        self._waiting = (viewer, main, key, do)
+        self._waiting = (viewer, main, key, do, cannot, self.tab._load_token)
         self.select(main, key)
+
+    def _leave(self):
+        """What was waited for is not wanted any more: `cannot`(""), without a word to the user."""
+        waiting, self._waiting = self._waiting, None
+        if waiting is not None and waiting[4] is not None:
+            waiting[4]("")
 
     def _go_on(self):
         if self._waiting is None:
             return
-        viewer, main, key, do = self._waiting
-        x, drawn = self.layer(main, key), self._said.get((VL.norm(main), key), ("", None))[1]
-        there = not sip.isdeleted(viewer) and VL.norm(image_of(viewer) or "") == VL.norm(main) and x is not None
-        if not there or not x["visible"] or drawn is not None:
+        viewer, main, key, do, cannot, load = self._waiting
+        x, (text, drawn) = self.layer(main, key), self._said.get((VL.norm(main), key), ("", None))
+        next_root = self.tab._load_token != load or getattr(self.tab, "_nav_pending_target", None) is not None
+        if x is None or not x["visible"] or next_root or sip.isdeleted(viewer) or VL.norm(image_of(viewer) or "") != VL.norm(main):
+            self._leave()                          # (the user went on)
+        elif getattr(viewer.layer_items.get(key), "base", None) is not None:       # (in this viewer: two may show the image)
             self._waiting = None
-            if there and x["visible"] and drawn and key in viewer.layer_items:
-                QtCore.QTimer.singleShot(0, do)    # (what it opens can wait for an answer)
+            # (later: what it opens can wait for an answer. In a lambda: Qt forgets the method of an object nobody holds)
+            QtCore.QTimer.singleShot(0, lambda: do())
+        elif drawn is False:
+            self._waiting = None
+            if cannot is not None:
+                QtCore.QTimer.singleShot(0, lambda: cannot(text))
 
     def _offer(self, loose):
         """Layers just added lie in the middle of their image, for want of a place: what to do with them. The box
@@ -1259,9 +1517,10 @@ class ViewerLayers(QtCore.QObject):
     def can_align(self, viewer, key):
         """(by its spots, by hand): what can be done with a layer, as it is drawn now or as far as is known."""
         item = viewer.layer_items.get(key) if viewer is not None and not sip.isdeleted(viewer) else None
-        base = getattr(item, "base", None)
+        base, x = getattr(item, "base", None), self.layer(image_of(viewer), key)
+        if x is not None and "rgb" in x:           # (a composite lies where its files do)
+            return False, False
         if base is None:                           # (one that cannot be drawn cannot be aligned either)
-            x = self.layer(image_of(viewer), key)
             can = x is not None and not x["visible"]
             return can, can
         return base.how != "dsm", True
@@ -1271,7 +1530,7 @@ class ViewerLayers(QtCore.QObject):
         screen or not. `start`: they are searched at once; `like`: it takes the place of that window, with its settings.
         Returns whether there is such a layer."""
         from .layer_align import LayerAlignment
-        keys = [k for k in self.names(main) if key in (None, k)]
+        keys = [k for k in map(VL.layer_key, VL.of_files(self.layers(main))) if key in (None, k)]
         if not keys or VL.norm(image_of(viewer) or "") != VL.norm(main):
             return False
         if self.hand is not None:
@@ -1364,7 +1623,7 @@ class ViewerLayers(QtCore.QObject):
     def choices(self, viewer):
         """What the window of the viewer alignment offers of the layers of a viewer: [(text, "layer:" + key)], and
         "layer:" for all of them."""
-        names = self.names(image_of(viewer))
+        names = {k: name for k, name in self.names(image_of(viewer)).items() if "path" in self.layer(image_of(viewer), k)}
         if not names:
             return []
         return [("Layers of this viewer" + (f" ({len(names)})" if len(names) > 1 else ""), "layer:")] + [
@@ -1373,7 +1632,7 @@ class ViewerLayers(QtCore.QObject):
     def align_entries(self, menu, viewer):
         """What the menu of the alignment button (⌖) has for the layers of a viewer."""
         main = image_of(viewer)
-        layers = self.layers(main)
+        layers = VL.of_files(self.layers(main))
         a = menu.addAction("Align the layers of this viewer…", lambda: self.align(viewer, main, start=False))
         a.setEnabled(bool(layers))
         a.setToolTip("Find spots of this image in each layer, and lay the layers by them" if layers else
@@ -1475,10 +1734,13 @@ class ViewerLayers(QtCore.QObject):
             target = viewer.bar_target
             menu.setToolTipsVisible(True)
             act = menu.addAction("Stretch this layer…", lambda: self.on_screen_then(
-                viewer, main, key, lambda: viewer.bar_target is not None and viewer.bar_target.open_window()))
+                viewer, main, key, LayerLook(self, viewer, main, key).open_window))
             act.setEnabled(not layers[i]["visible"] or target is not None and target.key == key)
-            menu.addSeparator()
-            self._align_actions(menu, viewer, main, key)
+            if "rgb" in layers[i]:
+                act.setText("Bands and stretch…")
+            else:
+                menu.addSeparator()
+                self._align_actions(menu, viewer, main, key)
             menu.addSeparator()
             keys = [VL.layer_key(x) for x in layers]
             for text, at, can in (("To the top", 0, i > 0), ("Up", i - 1, i > 0), ("Down", i + 1, i + 1 < len(keys)),
@@ -1490,8 +1752,14 @@ class ViewerLayers(QtCore.QObject):
             menu.addAction("Remove this layer", lambda: self.remove(main, [key]))
         menu.addSeparator()
         menu.addAction("Add layers…", lambda: self.ask_files(viewer))
+        self._composite_action(menu, viewer, main)
         menu.addAction("Layers window…", lambda: self.open_window(viewer))
         return menu
+
+    def _composite_action(self, menu, viewer, main):
+        a = menu.addAction("RGB composite of the layers…", lambda: self.compose(viewer, main))
+        a.setEnabled(bool(VL.of_files(self.layers(main))))
+        a.setToolTip("Red, green and blue from the bands of this image and of the files over it, as one more layer")
 
     def _align_actions(self, menu, viewer, main, key):
         """What puts a layer in its place on this image."""
@@ -1531,6 +1799,7 @@ class ViewerLayers(QtCore.QObject):
         menu.setToolTipsVisible(True)
         main = image_of(viewer)
         menu.addAction("Add layers…", lambda: self.ask_files(viewer)).setEnabled(bool(main))
+        self._composite_action(menu, viewer, main)
         layers = self.layers(main)
         if layers:
             menu.addSeparator()
@@ -1568,10 +1837,11 @@ class ViewerLayers(QtCore.QObject):
 
     def close(self):
         """The tab or the program closes: write what waits, stop reading."""
-        try:
-            self.flush()
-        except Exception:
-            logging.warning("[layers] the lists were not written", exc_info=True)
+        for do in (self._leave, self.flush):
+            try:
+                do()
+            except Exception:
+                logging.warning("[layers] the lists were not written", exc_info=True)
         if self.hand is not None:
             self.hand.end()
         for job in self._jobs.values():
@@ -1732,7 +2002,9 @@ class LayersWindow(QtWidgets.QDialog):
             self.tree.clear()
             for x, (key, name) in zip(self.L.layers(main), self.L.names(main).items()):
                 text, drawn = self.L.said(main, x)
-                it = self._line(name, f"{x['opacity'] * 100:.0f} %", x["path"], text, x["visible"])
+                it = self._line(name, f"{x['opacity'] * 100:.0f} %", x.get("path"), text, x["visible"])
+                if "rgb" in x:
+                    it.setToolTip(self.NAME, self.L.told(main, x))
                 it.setData(0, QtCore.Qt.UserRole, key)
                 it.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsUserCheckable
                             | QtCore.Qt.ItemIsDragEnabled)
@@ -1752,7 +2024,7 @@ class LayersWindow(QtWidgets.QDialog):
         self._selected()
 
     def _line(self, name, opacity, path, text, shown=True):
-        projection = self.L.projection(path, read=shown)
+        projection = self.L.projection(path, read=shown) if path else "of its files"
         it = QtWidgets.QTreeWidgetItem([name, opacity, projection or ("…" if shown else "read when it is shown"), text])
         for column, tip in ((self.NAME, path), (self.PROJECTION, projection), (self.SAID, text)):
             it.setToolTip(column, tip)

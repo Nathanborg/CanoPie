@@ -259,7 +259,7 @@ def _layers_of(tab, mains):
     out = OrderedDict()
     for fp in mains:
         if VL.norm(fp) not in out:
-            out[VL.norm(fp)] = (fp, L.layers(fp))
+            out[VL.norm(fp)] = (fp, VL.of_files(L.layers(fp)))          # (a composite is a picture of them)
     return [(fp, layers) for fp, layers in out.values() if layers]
 
 

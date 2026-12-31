@@ -617,7 +617,8 @@ class LayerAlignment(AlignmentDialog):
     def _on_scope(self):
         what = str(self.scope.currentData())
         if what.startswith("layer:"):
-            self._choose([k for k in self.L.names(self.main) if what[6:] in ("", k)] or self.keys)
+            keys = map(VL.layer_key, VL.of_files(self.L.layers(self.main)))        # (a composite lies where its files do)
+            self._choose([k for k in keys if what[6:] in ("", k)] or self.keys)
         elif not sip.isdeleted(self.ref_viewer):
             self.pt.start_view_alignment(self.ref_viewer, like=self)
             self.close()

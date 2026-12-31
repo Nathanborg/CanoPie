@@ -910,7 +910,8 @@ values measured on its own pixels.
 - **Kept** in `<project>/viewer_layers.json` (`LayerStore`): per image its layers, top first, with path, shown and
   opacity, and what the user set: `bands`, `stretch` (one for each choice of bands), `align`. Not in `global.ax`: that
   file is also read as the `.ax` of an image that has none. A tab without a project folder has them in memory until its
-  first save (`saved_as`). Closing the tab writes what waits.
+  first save (`saved_as`). Closing the tab writes what waits. A list written by another window meanwhile is taken over
+  (`LayerStore.take`), and the layers in it stay the objects they are: a Stretch window may be open on one.
 - **Where a layer goes** (`viewer_layers.place`, a `Placement`), the first that holds:
   1. its own alignment on this image (`layer["align"]`, a warp of `view_alignment.py`; `layer_align.py`);
   2. an enabled viewer alignment of the two images;
@@ -946,6 +947,23 @@ values measured on its own pixels.
   pressed, else the top one shown). `ImageViewer.bar_target` then holds its `layer_look.LayerLook`, on which the stretch
   bar, the band buttons, "stretch to view" and the Stretch window act; None is the image itself. Edits of the layer's
   `.ax` are not drawn.
+- **A composite** (`new_composite`) is a layer with `id` and `rgb`, three of {path, band, name}, in the place of a file; the
+  image itself can be one of them. Its `_Job` has `parts`, a job per colour: each band is found, planned, placed and read
+  as a layer is, so what was read for one serves the other. `viewer_layers.composite` lays the three on the pixels of the
+  finest (`onto`: the nearest pixel, never a mixture) and gives an ordinary `Sampled` of bands 0, 1, 2 and a mask, where all
+  three have data (black in the first three bands of a file is none, as when the file is drawn). Limits, picture, sharp part
+  and Inspect go on from there as for a file; what was read coarser than the screen is told by its coarsest file
+  (`Sampled.coarse`, and `exact` for Inspect). It lies where its files lie, also when one was moved by hand (`laid_values`):
+  it has no alignment of its own, and one of them that is taken off the list leaves its `align` in it. A new one is on
+  trial until its Stretch window is closed with OK: `compose` puts the list back on Cancel, when it cannot be drawn, and
+  when the user goes on to something else first (`_leave`). What takes files
+  (measuring, aligning, the headers) goes by `of_files(layers)`. In the Stretch window `layer_look.offer_bands` adds the
+  bands of the other files to R, G and B, numbered from `ImageStretchDialog.OTHERS` on; picking one in the window of a file
+  or of the image closes it (`beyond`), and `ViewerLayers.compose` opens that of the composite. `compose_everywhere` finds
+  the same bands over other images by the words that tell the files apart (`tell_apart`, `same_bands`). The headers of the
+  files are read in a thread of their own (`look_up_bands`), not in the two that draw; a photo of one band is called by
+  what the camera wrote into it (`camera_band`), and then read before the first guess (`natural`). A CanoPie older than this drops
+  composites when it reads the list.
 - **Measured** (`layer_values.py`). `jobs()` carries each polygon through the `Placement` to the layer's own pixels and
   hands (group, layer's file, record) to `process_polygon`, like any other image: nothing is resampled. `label_rows` signs
   the rows with the polygon's own File Name, Object ID and centroid, and with `Layer`, `Layer Folder`, `Layer Placement`;
@@ -959,7 +977,7 @@ values measured on its own pixels.
   a scrolling list, a `Section` for each owner. Find canopy and the Annotator fill *Raw frames*
   (`CanopyFinderDialog._overlay_ticks`; those overlays are not saved), `ViewerLayers` fills *Added layers*. Anything else
   laid over a viewer should get a section there, not widgets of its own.
-- **Not done:** band math between an image and its layers, training on the bands of a layer, drawing polygons on a layer,
+- **Not done:** band math between an image and its layers or on a composite, training on the bands of a layer, drawing polygons on a layer,
   layers in the thumbnails and in *Export Project Images*.
   World files (`.tfw`) and GeoTIFFs with ground control points only are not read as georeferences.
 

@@ -1808,6 +1808,22 @@ def _compact_band_combo(combo, min_chars=14, popup_max=520):
     return combo
 
 
+class _BandCombo(QtWidgets.QComboBox):
+    """A list of bands. Of a name too long for the closed box the middle is left out: which band it is stands at the end."""
+
+    def paintEvent(self, _event):
+        p, opt = QtWidgets.QStylePainter(self), QtWidgets.QStyleOptionComboBox()
+        p.setPen(self.palette().color(QtGui.QPalette.Text))
+        self.initStyleOption(opt)
+        p.drawComplexControl(QtWidgets.QStyle.CC_ComboBox, opt)
+        opt.currentText = self.shown_text(opt)
+        p.drawControl(QtWidgets.QStyle.CE_ComboBoxLabel, opt)
+
+    def shown_text(self, opt):
+        room = self.style().subControlRect(QtWidgets.QStyle.CC_ComboBox, opt, QtWidgets.QStyle.SC_ComboBoxEditField, self)
+        return self.fontMetrics().elidedText(opt.currentText, QtCore.Qt.ElideMiddle, room.width() - 4)
+
+
 class ImageStretchDialog(QtWidgets.QDialog):
     resetRequested   = QtCore.pyqtSignal(str)
     applyRequested   = QtCore.pyqtSignal(object)  # emits _StretchParams without closing
@@ -1816,6 +1832,14 @@ class ImageStretchDialog(QtWidgets.QDialog):
     _MAX_SCREEN_W = 0.45
     _MAX_SCREEN_H = 0.85
     _MAX_W_PX = 560
+
+    #: Bands of other files -- the layers over the image -- are numbered from
+    #: OTHERS on in the R, G and B lists (layer_look.offer_bands). With
+    #: `lists_others`, picking one closes the window with `beyond` = the three
+    #: numbers: a composite of the layers shows them, in a window of its own.
+    OTHERS = 100000
+    lists_others = False
+    beyond = None
 
     def adjustSize(self):
         """Fit the content, bounded by the screen (CollapsibleBox calls this
@@ -2026,12 +2050,12 @@ class ImageStretchDialog(QtWidgets.QDialog):
             band_items = [("Band 1 (gray)" if b == 0 else f"Band {b+1}", b)
                           for b in range(self._channels)]
 
-        self.cb_band = QtWidgets.QComboBox()
+        self.cb_band = _BandCombo()
         for label, b in band_items:
             self.cb_band.addItem(label, b)
 
         row_rgb = QtWidgets.QHBoxLayout()
-        self.cb_r = QtWidgets.QComboBox(); self.cb_g = QtWidgets.QComboBox(); self.cb_b = QtWidgets.QComboBox()
+        self.cb_r = _BandCombo(); self.cb_g = _BandCombo(); self.cb_b = _BandCombo()
         for combo in (self.cb_r, self.cb_g, self.cb_b):
             for label, b in band_items:
                 combo.addItem(label, b)
@@ -2043,11 +2067,17 @@ class ImageStretchDialog(QtWidgets.QDialog):
         disp_form.addRow("Single band:", self.cb_band)
         disp_form.addRow("RGB bands:", row_rgb)
 
+        # (before every other slot of theirs: it may close the window)
+        for combo in (self.cb_disp_mode, self.cb_r, self.cb_g, self.cb_b):
+            combo.currentIndexChanged.connect(self._look_beyond)
+
         # Compact band pickers: sized to a short label, not to the longest
         # band name; the drop-down list itself is wide enough to read them.
+        # (red, green and blue are narrower: the three fit in the window)
         for combo in (self.cb_band, self.cb_r, self.cb_g, self.cb_b):
-            _compact_band_combo(combo)
+            _compact_band_combo(combo, 14 if combo is self.cb_band else 8)
 
+        self._bands_hint = None
         if self._preview_mode:
             for combo in (self.cb_r, self.cb_g, self.cb_b):
                 combo.setMaxVisibleItems(20)
@@ -2068,6 +2098,7 @@ class ImageStretchDialog(QtWidgets.QDialog):
             hint.setWordWrap(True)
             hint.setStyleSheet("color: #006400; font-size: 11px;")
             disp_form.addRow("", hint)
+            self._bands_hint = hint
             for combo in (self.cb_band, self.cb_r, self.cb_g, self.cb_b, self.cb_disp_mode):
                 combo.currentIndexChanged.connect(self._on_preview_band_changed)
 
@@ -2297,9 +2328,21 @@ class ImageStretchDialog(QtWidgets.QDialog):
         # All widgets are seeded — safe to start live previews now.
         self._live_ready = True
 
+    def _look_beyond(self, *_):
+        """Red, green or blue is a band of another file, or the file has too
+        few for a colour picture: a composite takes over (see OTHERS)."""
+        if not self.lists_others or self.cb_disp_mode.currentData() != "rgb":
+            return
+        picks = [int(c.currentData()) for c in (self.cb_r, self.cb_g, self.cb_b)]
+        own = len(self._all_band_names) if self._preview_mode else self._channels
+        if own < 3 or max(picks) >= self.OTHERS:
+            self.beyond = picks
+            self._live_timer.stop()
+            self.reject()
+
     # ---------- live preview (debounced) ----------
     def _schedule_live_apply(self, *args):
-        if not getattr(self, "_live_ready", False):
+        if self.beyond or not getattr(self, "_live_ready", False):
             return
         try:
             self._live_timer.start()
@@ -2642,7 +2685,8 @@ class ImageStretchDialog(QtWidgets.QDialog):
         # Label text adapts
         if self.cb_disp_mode.currentData() == "single":
             idx = int(self.cb_band.currentData() or 0)
-            self.lb_range.setText(f"Band {idx+1} range: [{self._real_min:.4g}, {self._real_max:.4g}]")
+            name = f"Band {idx+1}" if idx < self.OTHERS else self.cb_band.currentText()
+            self.lb_range.setText(f"{name} range: [{self._real_min:.4g}, {self._real_max:.4g}]")
         else:
             self.lb_range.setText(f"Data range: [{self._real_min:.4g}, {self._real_max:.4g}]")
 
@@ -2812,7 +2856,7 @@ class ImageStretchDialog(QtWidgets.QDialog):
 
     def _on_preview_band_changed(self, *_):
         """Load bands the preview does not hold yet, then refresh the preview."""
-        if not getattr(self, "_preview_mode", False) or self._reload_bands_cb is None:
+        if self.beyond or not getattr(self, "_preview_mode", False) or self._reload_bands_cb is None:
             return
         if getattr(self, "_band_reload_busy", False):
             return
@@ -28374,6 +28418,23 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception:
             pass
 
+        # With layers over the image, R, G and B can be bands of theirs too
+        band = None
+        if fp and self._has_layers() and self.viewer_layers().layers(fp):
+            from .canopy_finder import file_band_count
+            from .layer_look import offer_bands
+
+            def file_band(n):
+                """The band of the file that is number n of the lists, or the name of one that was computed."""
+                if dlg._preview_mode:
+                    return n
+                n_file, at = file_band_count(fp), self._display_band_map(viewer) or []
+                if sum(kind == "file" for kind, _what in at) != n_file:       # (a classification, an expression that failed)
+                    bgr = n_file >= 3 and str(getattr(idata, "channel_order", "bgr") or "bgr").lower() == "bgr"
+                    at = [("file", {0: 2, 2: 0}.get(i, i) if bgr else i) for i in range(n_file)]
+                return at[n][1] if n < len(at) else f"band {n + 1}"
+            band = offer_bands(dlg, self.viewer_layers(), fp, path=fp, file_band=file_band)
+
         # LIVE apply (does not close the dialog)
         dlg.applyRequested.connect(
             lambda params, v=viewer, rn=root_name: self._on_stretch_apply(params, v, rn)
@@ -28385,6 +28446,8 @@ class ProjectTab(QtWidgets.QWidget):
         dlg.resetRequested.connect(lambda scope: self._on_stretch_reset(scope, viewer, root_name))
 
         if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            if dlg.beyond and band is not None:
+                self.viewer_layers().compose(viewer, fp, band.picked())
             return
 
         if action["reset"]:

@@ -117,6 +117,9 @@ FEATURE_MAP = {
     "test_viewer_layers_screen": (
         "Layers over an image: on screen",
         "drawn in their place, order, opacity, stretch and bands of each, zoomed in, saved with the project, the Layers window"),
+    "test_layer_composites": (
+        "RGB composites of the layers",
+        "every value against the file's own pixel, as one file of the three bands, the Stretch windows, kept, other dates"),
     "test_layers_panel": (
         "The list of layers over a viewer",
         "one line each, scrolls and folds, the frames of Find canopy in it"),
