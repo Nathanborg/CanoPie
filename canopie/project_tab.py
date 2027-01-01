@@ -247,6 +247,20 @@ def _why_failed(exc, filepath):
     return text if len(text) <= 160 else text[:159] + "…"
 
 
+def _then_put_back(export):
+    """However an export in front of the user ends -- saved, canceled, with a file that cannot be written, with an error --,
+    the functions it put in its list `at_end` are called: the tab is as it was before."""
+    @functools.wraps(export)
+    def run(self, options=None):
+        at_end = []
+        try:
+            return export(self, options, at_end)
+        finally:
+            for put_back in at_end:
+                put_back()
+    return run
+
+
 def _note_no_rows(opts, group_name, filepath, polygon, why):
     """A polygon of which an export, or a table of statistics, has nothing, and why (an exception, or words). It is
     kept with the options of that run, opts["_no_rows"], which tells it at its end (_no_rows_text)."""
@@ -17920,7 +17934,8 @@ class ProjectTab(QtWidgets.QWidget):
                 _note_no_rows(opts, group, path, record, e)
         return rows
 
-    def save_polygons_to_csv(self, options=None):
+    @_then_put_back
+    def save_polygons_to_csv(self, options=None, at_end=None):
         """
         Saves all polygon data to a CSV file using multithreading for faster processing.
 
@@ -18520,7 +18535,6 @@ class ProjectTab(QtWidgets.QWidget):
             if _snap_cancelled:
                 snap_progress.close()
                 try:
-                    import shutil
                     if snapshot_dir:
                         shutil.rmtree(snapshot_dir, ignore_errors=True)
                 except Exception:
@@ -18634,8 +18648,7 @@ class ProjectTab(QtWidgets.QWidget):
         except Exception:
             pass
         # A faulthandler dump to disk for true hard crashes, while this export
-        # runs (see _export_crash_log_begin; off again where the export flag
-        # is cleared, below).
+        # runs (see _export_crash_log_begin; off again in _over, below).
         _log_dir = None
         try:
             _log_dir = os.path.dirname(save_path) if save_path else None
@@ -18645,13 +18658,18 @@ class ProjectTab(QtWidgets.QWidget):
             _log_dir = tempfile.gettempdir()
         _export_crash_log_begin(os.path.join(_log_dir, "canopie_export_faulthandler.log"))
 
-        # Mark export active so polygon coordinate mapping NEVER consults live viewers.
-        try:
-            setattr(self, "_is_exporting", True)
-        except Exception:
-            pass
+        def _over():
+            if snapshot_dir:                 # (the job list, which only an export in the background reads)
+                shutil.rmtree(snapshot_dir, ignore_errors=True)
+            self._cleanup_export_memory()
+            self._is_exporting = False
+            _export_crash_log_end()
+            progress_dialog.close()
 
-        
+        # Mark export active so polygon coordinate mapping NEVER consults live viewers.
+        self._is_exporting = True
+        at_end.append(_over)
+
         cancelled = False
         processed_count = 0
         errors = 0
@@ -19394,40 +19412,7 @@ class ProjectTab(QtWidgets.QWidget):
         total_duration = time.perf_counter() - total_start_time
         logging.info(f"Total time to execute save_polygons_to_csv: {total_duration:.2f} seconds")
 
-        # MEMORY CLEANUP: Clear all caches and force GC
-        try:
-            self._cleanup_export_memory()
-        except Exception as e:
-            logging.debug(f"[CSV export] Cleanup: {e}")
-            # Fallback cleanup
-            try:
-                if hasattr(self, '_export_cache') and self._export_cache:
-                    self._export_cache.clear()
-                if hasattr(self, '_export_image_cache') and self._export_image_cache:
-                    self._export_image_cache.clear()
-                if hasattr(self, '_scene_stats_cache') and self._scene_stats_cache:
-                    self._scene_stats_cache.clear()
-                if hasattr(self, '_raw_cache') and self._raw_cache:
-                    self._raw_cache.clear()
-                import gc
-                gc.collect()
-                gc.collect()
-                gc.collect()
-            except Exception:
-                pass
-
-        # Always clear export flag
-        try:
-            setattr(self, "_is_exporting", False)
-        except Exception:
-            pass
-        _export_crash_log_end()
-
-        if progress_dialog is not None:
-            progress_dialog.setValue(progress_dialog.maximum() or 100)
-            progress_dialog.close()
-
-        return save_path  # <<< success indicator
+        return save_path  # <<< success indicator (the memory is given back in _over)
 
    
     def _collect_all_image_paths_for_exif(self):

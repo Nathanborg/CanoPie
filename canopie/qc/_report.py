@@ -557,6 +557,10 @@ FEATURE_MAP = {
         "a window, and from a server only what is under the points is downloaded; mean(b1) in a formula, an edit or a training "
         "is the number of the whole image, read once, for polygons too; a formula in capital letters leaves out the pixels "
         "without data"),
+    "test_export_put_back": (
+        "A CSV export leaves the tab as it was, however it ends",
+        "saved, canceled, not written or with an error, in each mode: the export flag, its memory, its crash log, its window "
+        "and its folder of polygons are gone"),
     "test_refused_tile": (
         "A part of an image that cannot be read is told",
         "the CSV exports (the ML Manager's too), Export Shapefile and Polygon Stats name the polygons that they left out, "

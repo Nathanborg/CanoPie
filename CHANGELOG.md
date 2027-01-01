@@ -252,6 +252,10 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   are left out, and the message at the end says why. *Inspect* shows the value of the preview (`~`) until a click has
   had the image read. With `numexpr` installed, a formula that is no more than `max(b1)`, `min(b1)` or `sum(b1)` gave
   each polygon its own number and points no row, on every image; it is the number of the image now, as `mean(b1)` was.
+- **A CSV export that is canceled leaves CanoPie as it was.** After one that was canceled, or whose file could not be
+  written, CanoPie kept fewer images in memory until it was closed, so browsing was slower, and after a failed save the
+  progress window stayed. Every export that was not in the background also left a copy of its polygons in the temporary
+  folder of Windows (the old ones, `canopie_csv_export_...`, can be deleted).
 - **Exports and statistics tell which polygons they had to leave out.** When a part of an image could not be read (its
   server refused it), or a polygon was too large to be read at once, the polygon was missing in the CSV, and only the log
   said so. It was the same in the ML Manager's CSV, in *Polygon Stats* and in the statistics of *Export Shapefile*. Now

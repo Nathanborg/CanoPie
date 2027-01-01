@@ -725,6 +725,9 @@ end-to-end; check the others by inspection when you add a new one.
   polygon that is left out), and `fetch_bytes` says that there is something to wait for, so Inspect does not.
   Which bands an expression reads (`nodata.expression_source_bands`, for the pixels without data) is asked of
   the expression as it was typed: written out, it has lost the bands of its numbers.
+- **What a CSV export in front of the user changes, it puts back in `at_end`** (`_then_put_back`): the
+  export flag, its memory, its crash log, its job list, its window. So each new `return`, or an error,
+  leaves the tab as it was. An export in the background does that in its worker.
 - **A shapefile has one record for a shape, the CSV one row for each of its bands.** Both ways to a
   shapefile (`compute_shapefile_stats` for Export Shapefile, `export_shapefile_bundle` beside a CSV) join
   the rows in `shapefile_io.one_record_per_shape`: what differs between the bands gets their names before
