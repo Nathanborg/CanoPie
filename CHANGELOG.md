@@ -235,6 +235,23 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   in another folder; now the second one has the name of its folder before it (`day2_ortho_mask.png`), and so with
   thumbnails. A set of points was one pixel in the middle of them; now each point has its pixel. What lies wholly outside
   of its image left a pixel at the edge of the mask, and a picture of the image's corner; now it is left out, and told.
+- **Points on a large image have the rows of the formulas in the CSV.** An image that is read in parts, because it is on
+  a server or is a TIFF of more than 64 MB when it is open (23 megapixels with three 8-bit bands), had none of them
+  (NDVI, ...) for points, and only the log said so; polygons had them. And a set of points spread over such an image is
+  now read in small windows, near points together. Before, the box around all of them was read at once: above 1 GB the
+  set was missing in the CSV, in the ML Manager's CSV and in a training, and from a server nearly the whole image was
+  downloaded (for three points in its corners 168 MB, now 3). Points on an image with one band, thermal or heights, had
+  no such rows with NumPy 2.5 either, on small images too.
+- **A formula in capital letters leaves out the pixels without data.** `(B3 - B1) / (B3 + B1)` took them for zeros, on
+  every image: in *Scene Mean*, at a point there, and in a polygon at pixels where the first band has data and another
+  has none. With small letters they were left out.
+- **`mean(b1)` in a formula is the number of the whole image, on a large one too.** So are `min`, `max`, `std`, `median`
+  and `sum` of one band. On an image that is read in parts it was the number of the part around each polygon:
+  `b1/mean(b1)` was 1 for every crown, without a word, in the CSV, in a band that an edit makes and in a training. Now
+  the image is read once for it (1 GB takes some 20 seconds). One on a server is not downloaded for that: its polygons
+  are left out, and the message at the end says why. *Inspect* shows the value of the preview (`~`) until a click has
+  had the image read. With `numexpr` installed, a formula that is no more than `max(b1)`, `min(b1)` or `sum(b1)` gave
+  each polygon its own number and points no row, on every image; it is the number of the image now, as `mean(b1)` was.
 - **Exports and statistics tell which polygons they had to leave out.** When a part of an image could not be read (its
   server refused it), or a polygon was too large to be read at once, the polygon was missing in the CSV, and only the log
   said so. It was the same in the ML Manager's CSV, in *Polygon Stats* and in the statistics of *Export Shapefile*. Now

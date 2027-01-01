@@ -9,6 +9,8 @@ raster tiles under it, and gives the pixels canopie.analysis_replay gives for
 the whole image (same rules; see qc/test_lazy_analysis.py). Steps that need the
 whole image (histogram matching, registration, classification, an up-size)
 are not windowed: `supported(ax)` says no and the caller uses the full read.
+A function of one whole band in an expression (`mean(b1)`) is the number of the
+whole image, which is read once for it, part by part (`of_image`).
 
 The object is a raster_reader.LazyChannels, so every existing lazy consumer
 (CSV, ML export, Inspect, scene statistics) takes it unchanged; its values are
@@ -17,6 +19,7 @@ named by `layout` -- export info `"nodata": "nan"`, nothing left to apply.
 """
 import logging
 import math
+import threading
 
 import numpy as np
 
@@ -24,6 +27,7 @@ from . import ax_geometry as G
 from .band_layout import BandLayout
 from .nodata import band_mask, expression_source_bands, rules_from_values
 from .raster_reader import LazyChannels, OffsetBand
+from .utils import eval_band_expression, takes_whole_band, with_numbers_of_whole_bands
 
 __all__ = ["LazyAnalysis", "supported"]
 
@@ -153,6 +157,9 @@ _WINDOW_CACHE_BYTES = 256 * 1024 * 1024
 #: raw pixels decoded at once for one strip of a window (bytes, as float32)
 _STRIP_RAW_BYTES = 256 * 1024 * 1024
 
+#: a part of the image, when all of it is read for a function of one whole band (bytes)
+_PART_BYTES = 64 * 1024 * 1024
+
 
 class LazyAnalysis(LazyChannels):
     """See the module docstring."""
@@ -202,6 +209,7 @@ class LazyAnalysis(LazyChannels):
                 if e:
                     self._derived.append(e)
                     self.layout.add_expression(e, kind="appended")
+        self._of_image, self._numbers, self._one_at_a_time = {}, {}, threading.RLock()       # (see of_image)
         self._order = list(range(len(self.layout)))       # len(self) = every band
         self.shape = (self.height, self.width, len(self.layout))
         self._integer_raw = np.issubdtype(np.dtype(profile.dtype), np.integer) and self._rules is None
@@ -225,6 +233,55 @@ class LazyAnalysis(LazyChannels):
         x1 = min(self.width, int(x1)); y1 = min(self.height, int(y1))
         bands = self.read_window(x0, y0, x1, y1)
         return [OffsetBand(b, x0, y0, self.height, self.width) for b in bands]
+
+    def of_image(self, expr, k=None):
+        """The expression for a window of this image: its functions of one whole band (`mean(b1)`) are written out as their
+        numbers for the whole image as it is edited. (k: it reads the file's bands and the first k derived ones.)"""
+        if (expr, k) not in self._of_image:
+            with self._one_at_a_time:                     # (the threads of an export ask together)
+                written = expr
+                if (expr, k) not in self._of_image and takes_whole_band(expr):
+                    try:
+                        written = with_numbers_of_whole_bands(expr, lambda name, of: self._number(name, of, k))
+                    except (OSError, MemoryError):
+                        raise
+                    except Exception as e:                # (a band it does not have: no window can be computed)
+                        logging.warning("[lazy_analysis] expression %r failed: %s", expr, e)
+                        written = ""
+                self._of_image.setdefault((expr, k), written)
+        return self._of_image[expr, k]
+
+    def _number(self, name, of, k):
+        """What eval_band_expression makes of `name(of)` on the whole image; all but the median in one reading."""
+        if getattr(self._reader, "is_remote", False):
+            raise OSError(f"{name}({of}) needs the whole image, which would be downloaded")
+        W, H = self.width, self.height
+        if name == "median" and W * H * 4 > _FULL_MATERIALIZE_LIMIT_BYTES:
+            raise OSError(f"{name}({of}) of the whole image needs {W * H * 4 / 1e9:.1f} GB of memory")
+        if max(expression_source_bands(of), default=0) < self.n_file:
+            k = 0                                         # (it reads the file's bands alone)
+        key = (of, k, name == "median")
+        if key not in self._numbers:
+            rows = max(1, int(_PART_BYTES // (W * len(self) * 4)))
+            parts = (eval_band_expression(self._stack(0, y, W, min(H, y + rows), k), of).reshape(-1, W)
+                     for y in range(0, H, rows))
+            if name == "median":
+                values = np.empty((H, W), np.float32)
+                for i, v in enumerate(parts):
+                    values[i * rows:(i + 1) * rows] = v
+                self._numbers[key] = {name: np.median(values, overwrite_input=True)}
+            else:
+                own = [(v.size, v.sum(dtype=np.float64), np.square(v, dtype=np.float64).sum(), v.min(), v.max()) for v in parts]
+                n, total, squares, low, high = (f(c) for f, c in zip((sum, sum, sum, min, max), zip(*own)))
+                mean = total / n
+                self._numbers[key] = {"sum": total, "mean": mean, "avg": mean, "min": low, "max": high,
+                                      "std": math.sqrt(max(0.0, squares / n - mean * mean))}
+        return self._numbers[key][name]
+
+    def fetch_bytes(self, boxes):
+        """(Not 0 while the whole image must be read for its bands: Inspect does not wait for that either.)"""
+        waits = any(takes_whole_band(e) and (e, k) not in self._of_image for k, e in enumerate(self._derived))
+        return super().fetch_bytes(boxes) or int(waits)
 
     def iter_bands(self, x0=None, y0=None, x1=None, y1=None):
         x0 = 0 if x0 is None else x0
@@ -336,6 +393,12 @@ class LazyAnalysis(LazyChannels):
             raise MemoryError(
                 f"{(x1 - x0)} x {(y1 - y0)} x {len(self)} window of a lazily read image "
                 f"({nbytes / 1e9:.1f} GB) -- read it in smaller windows")
+        win = self._stack(x0, y0, x1, y1)
+        return [win[..., k] for k in range(win.shape[2])]
+
+    def _stack(self, x0, y0, x1, y1, k=None):
+        """The file's bands in a window and the derived ones, or the first k of these."""
+        written = [(e, self.of_image(e, i)) for i, e in enumerate(self._derived[:k])]   # (first: it may be refused)
 
         # 1-4) in row strips, so the raw pixels decoded at once stay bounded
         # however strongly the frame is down-sized
@@ -353,12 +416,12 @@ class LazyAnalysis(LazyChannels):
                 win[pm] = np.nan
 
         # 6) derived bands, in layout order
-        for expr in self._derived:
-            res = self._eval(win, expr)
+        for expr, own in written:
+            res = self._eval(win, expr, own)
             if res is None or res.shape != win.shape[:2]:
                 res = np.full(win.shape[:2], np.nan, np.float32)
             win = np.concatenate([win, res[..., None]], axis=2)
-        return [win[..., k] for k in range(win.shape[2])]
+        return win
 
     def _pre_rect(self, x0, y0, x1, y1):
         """The pre-resize frame rect covering export rect [x0,x1) x [y0,y1),
@@ -443,10 +506,10 @@ class LazyAnalysis(LazyChannels):
             m[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0] |= pm[iy0 - by0:iy1 - by0, ix0 - bx0:ix1 - bx0]
         return m if (m is not None and m.any()) else None
 
-    def _eval(self, stack, expr):
+    def _eval(self, stack, expr, written):
         from .analysis_replay import _eval_expression, _with_nan_where_sources_are
         try:
-            res = _eval_expression(self._pt, stack, expr)
+            res = _eval_expression(self._pt, stack, written)
         except Exception as e:
             logging.warning("[lazy_analysis] expression %r failed: %s", expr, e)
             return None

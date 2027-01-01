@@ -316,6 +316,8 @@ class FastBandMathEngine:
 
         # NumExpr evaluation
         result = _ne.evaluate(expr, local_dict=local_dict)
+        if np.ndim(result) == 0:
+            raise ValueError("a number, not an image")      # (`max(b1)`, `0.5`: eval_expression goes on with utils')
 
         # Sanitise the OUTPUT the same way utils.eval_band_expression does.
         # numexpr has no safe_div, so x/0 comes back as +-inf (or NaN for 0/0);

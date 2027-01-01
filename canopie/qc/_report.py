@@ -550,6 +550,13 @@ FEATURE_MAP = {
         "part that a server refuses, too few bands, outside, too large, a file that cannot be written); a model without a "
         "class only when the user says so; images of one name in two folders keep their own files; each point of a set is "
         "a pixel of the mask"),
+    "test_points_on_large_images": (
+        "Points on a large image are as on a small one",
+        "the CSV has the same rows and values, of bands, formulas, a classification and layers, for near points and for a set "
+        "spread over an image too large to be read whole, and so have the ML Manager's CSV and its training; near points share "
+        "a window, and from a server only what is under the points is downloaded; mean(b1) in a formula, an edit or a training "
+        "is the number of the whole image, read once, for polygons too; a formula in capital letters leaves out the pixels "
+        "without data"),
     "test_refused_tile": (
         "A part of an image that cannot be read is told",
         "the CSV exports (the ML Manager's too), Export Shapefile and Polygon Stats name the polygons that they left out, "

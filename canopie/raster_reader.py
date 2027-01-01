@@ -1888,6 +1888,40 @@ class OffsetBand:
             "origin %r of a %r image. Use .local for the window itself."
             % (self.origin, self.shape))
 
+    def pixels(self, ys, xs):
+        """The values at these pixels (arrays of rows and of columns)."""
+        return self._a[ys - self._y0, xs - self._x0]
+
+    def like(self, local):
+        """Other values of the same pixels."""
+        return OffsetBand(local, self._x0, self._y0, *self.shape)
+
+
+class PixelBand:
+    """One band at single pixels that lie far apart, indexed in FULL-image coordinates like an OffsetBand (see
+    :meth:`LazyChannels.read_around`). ``local`` has them one below the other, in one column, so it can be computed with
+    like an image. A pixel that was not read is a KeyError, never the value of another one."""
+
+    __slots__ = ("_at", "local", "shape", "dtype")
+
+    def __init__(self, at, local, full_h, full_w):
+        self._at, self.local = at, local                      # {(y, x): its row in local}
+        self.shape, self.dtype = (int(full_h), int(full_w)), local.dtype
+
+    def __getitem__(self, key):
+        return self.local[self._at[key], 0]
+
+    def pixels(self, ys, xs):
+        return self.local[[self._at[p] for p in zip(np.asarray(ys).tolist(), np.asarray(xs).tolist())], 0]
+
+    def like(self, local):
+        return PixelBand(self._at, local, *self.shape)
+
+
+#: The points of a set are read in windows of at most so many pixels a side, and so many bytes as float32: near ones
+#: share a window. The box around all of them can be a whole mosaic.
+_AROUND_SIDE, _AROUND_BYTES = 1024, 64 * 1024 * 1024
+
 
 class LazyChannels:
     """Behaves like ``list[np.ndarray]`` of H x W bands, but reads on demand.
@@ -2015,6 +2049,45 @@ class LazyChannels:
         # Indices stay in this LazyChannels' (possibly cropped) frame.
         return [OffsetBand(cube[:, :, i], x0, y0, self.height, self.width)
                 for i in range(cube.shape[2])]
+
+    def windows_around(self, xs, ys, half=0):
+        """The windows that hold these pixels and ``half`` more to each side, near ones in one:
+        [(their xs, their ys, (x0, y0, x1, y1))]. For a pixel outside of the image it is the one at the edge."""
+        xs, ys = (np.clip(np.asarray(v, np.int64), 0, n - 1) for v, n in ((xs, self.width), (ys, self.height)))
+        side = max(1, min(_AROUND_SIDE, int((_AROUND_BYTES / (4 * max(1, len(self)))) ** 0.5)))
+        cx = (xs - xs.min()) // side
+        cell = (ys - ys.min()) // side * (cx.max() + 1) + cx
+        order = np.argsort(cell, kind="stable")
+        groups = ((xs[g], ys[g]) for g in np.split(order, np.flatnonzero(np.diff(cell[order])) + 1))
+        return [(x, y, (int(x.min()) - half, int(y.min()) - half, int(x.max()) + half + 1, int(y.max()) + half + 1))
+                for x, y in groups]
+
+    def read_around(self, xs, ys, half=0):
+        """The bands at these pixels and ``half`` more to each side, for ``ch[y, x]`` in the image's own coordinates.
+
+        Pixels near one another are one window (a list of :class:`OffsetBand`). A set spread over a large image is read
+        in the windows of its groups of near ones, downloaded in a few rounds, and only its pixels are kept (a list of
+        :class:`PixelBand`)."""
+        windows = self.windows_around(xs, ys, half)
+        if len(windows) == 1:
+            return self.read_window_offset(*windows[0][2])
+        around, k = np.arange(-half, half + 1), 2 * half + 1
+        at, values, count, ready = {}, [], 0, 0
+        for n, (x, y, box) in enumerate(windows):
+            if n == ready:                                    # the next round
+                coming = 0
+                while ready < len(windows) and coming < _AROUND_BYTES:
+                    coming += self.fetch_bytes([windows[ready][2]])
+                    ready += 1
+                self.prefetch([b for _x, _y, b in windows[n:ready]])
+            yy = np.repeat(y[:, None] + around, k, axis=1).ravel()
+            xx = np.tile(x[:, None] + around, k).ravel()
+            on = (yy >= 0) & (yy < self.height) & (xx >= 0) & (xx < self.width)
+            yy, xx = yy[on], xx[on]
+            at.update(zip(zip(yy.tolist(), xx.tolist()), range(count, count + len(yy))))
+            count += len(yy)
+            values.append(np.stack([b.pixels(yy, xx) for b in self.read_window_offset(*box)]))
+        return [PixelBand(at, v[:, None], self.height, self.width) for v in np.concatenate(values, axis=1)]
 
     def iter_bands(self, x0=None, y0=None, x1=None, y1=None):
         """Bounded-memory band-major iteration over a window (default: full frame)."""

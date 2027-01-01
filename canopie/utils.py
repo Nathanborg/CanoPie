@@ -611,6 +611,38 @@ def eval_band_expression(image: np.ndarray, expr: str) -> np.ndarray:
     return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def _parsed(expr):
+    return ast.parse(normalize_band_expr(expr).strip(), mode="eval")
+
+
+def _of_whole_band(node):
+    """A function of one whole band (`mean(b1)`, see eval_band_expression): computed on a part of an image it is another
+    number."""
+    name = getattr(getattr(node, "func", None), "id", "")
+    return (name in (name.lower(), name.upper()) and name.lower() in ("sum", "mean", "avg", "min", "max", "std", "median") and
+            len(node.args) == 1 and any(getattr(n, "id", "")[:1] in ("b", "B") for n in ast.walk(node.args[0])))
+
+
+def takes_whole_band(expr):
+    """True when a band expression has such a function."""
+    try:
+        return any(map(_of_whole_band, ast.walk(_parsed(expr))))
+    except (SyntaxError, ValueError):
+        return False
+
+
+def with_numbers_of_whole_bands(expr, number):
+    """The band expression for a part of an image: each such function is written out as its number for the whole image,
+    number(its name, the expression of which it is)."""
+    class Written(ast.NodeTransformer):
+        def visit_Call(self, node):
+            self.generic_visit(node)                         # (the inner ones first)
+            if not _of_whole_band(node):
+                return node
+            return ast.parse(repr(float(number(node.func.id.lower(), ast.unparse(node.args[0])))), mode="eval").body
+    return ast.unparse(Written().visit(_parsed(expr)))
+
+
 # =============================================================================
 # Classification feature-stack primitives
 #

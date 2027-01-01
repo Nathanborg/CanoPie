@@ -14475,7 +14475,9 @@ class ProjectTab(QtWidgets.QWidget):
                             xs = [p[0] for p in pts]
                             ys = [p[1] for p in pts]
                             m = _REMOTE_PREFETCH_MARGIN_PX
-                            b = (img, (min(xs) - m, min(ys) - m, max(xs) + m + 1, max(ys) + m + 1))
+                            # (points spread over the image: read_around fetches what is under each group of them)
+                            if pd.get("type") != "point" or len(img.windows_around(xs, ys)) == 1:
+                                b = (img, (min(xs) - m, min(ys) - m, max(xs) + m + 1, max(ys) + m + 1))
             except Exception as e:
                 logging.debug("[prefetch] no box for item %d: %s", i, e)
             boxes[i] = b
@@ -15385,6 +15387,8 @@ class ProjectTab(QtWidgets.QWidget):
         # instead falls back to per-ROI evaluation (see _eval_band_expr_on_roi),
         # which produces the same values over the pixels a polygon actually covers.
         _chans_are_lazy = self._is_lazy_channels(chans)
+        # (`mean(b1)` in a formula is the number of the whole image there too)
+        _written = {e: chans.of_image(e) for e in bm_formulas.values()} if _chans_are_lazy else {}
 
         def _ensure_img_float():
             nonlocal img_float
@@ -15437,7 +15441,7 @@ class ProjectTab(QtWidgets.QWidget):
             if xi is not None and yi is not None:
                 yy = 0 if yi < 0 else (arr.shape[0]-1 if yi >= arr.shape[0] else int(yi))
                 xx = 0 if xi < 0 else (arr.shape[1]-1 if xi >= arr.shape[1] else int(xi))
-                return float(arr[yy, xx])
+                return arr[yy, xx].item()            # (of an image with one band it is an array with one number)
             return arr
 
         # ---------- Pre-compute model expressions (once per image) ----------
@@ -15666,23 +15670,10 @@ class ProjectTab(QtWidgets.QWidget):
                 else:
                     logging.info(f"[process_polygon] NoData mask built: {nd_count} masked pixels across {len(chans)} channels (values={nodata_values})")
 
-        # ---------- parse band dependencies for bm_formulas ----------
-        expr_bands_used = {}
-        if bm_formulas:
-            for fname, expr in bm_formulas.items():
-                try:
-                    expr_norm = _normalize_expr(expr)
-                    code = expr_code_cache.get(expr_norm) or compile(expr_norm, "<expr>", "eval")
-                    expr_code_cache[expr_norm] = code
-                    used = []
-                    for name in code.co_names:
-                        if name.startswith('b'):
-                            bi = int(name[1:]) - 1
-                            if 0 <= bi < len(chans):
-                                used.append(bi)
-                    expr_bands_used[fname] = used
-                except Exception:
-                    expr_bands_used[fname] = []
+        # ---------- the bands each formula reads (b3, and B3 too) ----------
+        from .nodata import expression_source_bands
+        expr_bands_used = {fname: [bi for bi in sorted(expression_source_bands(expr)) if bi < len(chans)]
+                           for fname, expr in bm_formulas.items()}
 
         # ---------- label band detection ----------
         count_cfg      = ((opts or {}).get('count', {}) or {})
@@ -16149,9 +16140,11 @@ class ProjectTab(QtWidgets.QWidget):
                             pos = {bi: i for i, bi in enumerate(used)}
                             local = {f"b{bi + 1}": samp[..., pos[bi]] for bi in used}
                             # Evaluate expression on the sample using safe division
-                            from .utils import eval_band_expression as _shared_eval_band_expression
+                            # (`mean(b1)` is the number of the whole image, not of the sample)
+                            from .utils import _BAND_TOKEN_RE, eval_band_expression as _shared_eval_band_expression
                             try:
-                                arrf = _shared_eval_band_expression(samp, expr).astype(np.float64, copy=False)
+                                own = _BAND_TOKEN_RE.sub(lambda m: f"b{pos[int(m[2]) - 1] + 1}", _written[expr])
+                                arrf = _shared_eval_band_expression(samp, own).astype(np.float64, copy=False)
                             except Exception:
                                 expr_norm = _normalize_expr(expr)
                                 arrf = np.asarray(
@@ -16262,32 +16255,26 @@ class ProjectTab(QtWidgets.QWidget):
             # for bands=10/30/139 after it (see
             # canopie/qc/test_perf_budgets.py's point-extraction tests).
             #
-            # Fetch the small bounding box around this point cluster ONCE (all
-            # bands, one threaded windowed read) and keep every existing
-            # chans[bi][yi, xi] access unchanged via OffsetBand, which supports
-            # the same full-image [y, x] indexing over just that window. This
-            # mirrors the identical, already-shipped fix in
-            # MachineLearningManager.export_csv_data (see
-            # LazyChannels.read_window_offset's docstring) -- that fix never
-            # covered process_polygon's own point path.
-            if _chans_are_lazy:
+            # Fetch the pixels of these points ONCE, all bands: one small window
+            # around a cluster, or one for each group of near points of a set
+            # that is spread over the image (LazyChannels.read_around). Every
+            # chans[bi][yi, xi] access below stays as it is.
+            _points_only = _chans_are_lazy
+            if _points_only:
+                xs0, ys0 = (np.array(c, dtype=np.int64) for c in zip(*pts_img))
+                half = int(model_window_size or 1) // 2
                 try:
-                    pad = max(1, int(model_window_size or 1) // 2) + 1
-                    xs0 = [xi for xi, _ in pts_img]
-                    ys0 = [yi for _, yi in pts_img]
-                    chans = chans.read_window_offset(
-                        min(xs0) - pad, min(ys0) - pad,
-                        max(xs0) + pad + 1, max(ys0) + pad + 1)
+                    chans = chans.read_around(xs0, ys0, half)
                 except Exception as e:
                     logging.warning(
                         "[process_polygon] windowed point read failed for %s: %s",
                         os.path.basename(filepath), e)
-                    from .remote_raster import RemoteError
-                    if isinstance(e, RemoteError):
-                        try:
-                            chans[0]                     # (the whole bands are read next)
-                        except MemoryError:              # (they are too large: what the server said is the reason)
-                            raise e
+                    chans = chans.read_around(xs0, ys0, half)      # (once more: a server may be well again)
+                _chans_are_lazy = False
+                # The formulas (_get_bm_arr) have these pixels for an image, one point below the other
+                if bm_formulas:
+                    img_float = np.stack([c.pixels(ys0, xs0) for c in chans], axis=-1).astype(np.float32)[:, None]
+                    bm_file_cache, _fast_bm_engine = {}, None        # (computed as in the polygons of a large image)
 
                 # NoData for POINTS on the lazy path (BUG-036). The full-frame
                 # masks are never built here -- they are deferred to each ROI as
@@ -16323,6 +16310,11 @@ class ProjectTab(QtWidgets.QWidget):
                     except Exception as e:
                         logging.warning("[process_polygon] point NoData check failed for %s: %s",
                                         os.path.basename(filepath), e)
+
+            def _formula_at(expr, idx, xi, yi):
+                if not _points_only:
+                    return _eval_band_expr(expr, xi=xi, yi=yi)
+                return _eval_band_expr(_written[expr], xi=0, yi=idx)
 
             # BATCH PREDICTION OPTIMIZATION START
             # Collect all feature vectors first
@@ -16686,9 +16678,9 @@ class ProjectTab(QtWidgets.QWidget):
                         try:
                             if nd_masks is not None and expr_bands_used.get(fname):
                                 bad = any(nd_masks[bi][yi, xi] for bi in expr_bands_used[fname])
-                                val = float('nan') if bad else _eval_band_expr(expr, xi=xi, yi=yi)
+                                val = float('nan') if bad else _formula_at(expr, idx, xi, yi)
                             else:
-                                val = _eval_band_expr(expr, xi=xi, yi=yi)
+                                val = _formula_at(expr, idx, xi, yi)
                             v_arr = np.array([val], dtype=np.float32)
                             channel_stats = _calc_stats(v_arr)
                             pixel_count = channel_stats.pop('_valid_count')
@@ -16881,6 +16873,7 @@ class ProjectTab(QtWidgets.QWidget):
                 if roi_stack is None:
                     roi_stack = np.stack(roi_slices, axis=2).astype(np.float32, copy=False)
                 from .utils import eval_band_expression as _shared_eval_band_expression
+                expr = _written.get(expr, expr)
                 try:
                     return _shared_eval_band_expression(roi_stack, expr)
                 except Exception:

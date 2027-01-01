@@ -709,9 +709,22 @@ end-to-end; check the others by inspection when you add a new one.
   (`_no_statistics`) and the ML Manager's CSV (`_CsvExportWorker.lost`). Its training, thumbnails and
   masks begin with `_new_run`, note with `_lose` and tell with `_left_out`; a class without pixels is
   asked about before the models are fitted. A new early `return` in
-  `process_polygon` needs that line too, or the polygon is missing without a word. When a window of
-  an image cannot be read the whole bands are read next; where they are too large for that, what is
+  `process_polygon` needs that line too, or the polygon is missing without a word. When a polygon's
+  window cannot be read the whole bands are read next; where they are too large for that, what is
   told is why the window failed.
+- **Points of an image that is read in windows** come from `LazyChannels.read_around`: one window when
+  they are near one another, else one for each group of near ones (`_AROUND_SIDE`), never the box around
+  them all. What it gives is indexed like the whole image (`ch[y, x]`; a pixel that was not read is a
+  KeyError, `PixelBand`), and `.local` is a small image to compute with: `process_polygon` computes the
+  formulas on the points' pixels alone.
+- **A function of one whole band in an expression (`mean(b1)`) is another number on a window.** So on an
+  image that is read in windows it is written out first: `LazyAnalysis.of_image(expr)` gives the expression
+  with the numbers of the whole image, which is read once for them, part by part. Whatever computes an
+  expression on a window goes through it: the bands an `.ax` makes, the formulas of `process_polygon`, the
+  expressions of a training. A remote image is refused there (an `OSError`, which is told as the reason of a
+  polygon that is left out), and `fetch_bytes` says that there is something to wait for, so Inspect does not.
+  Which bands an expression reads (`nodata.expression_source_bands`, for the pixels without data) is asked of
+  the expression as it was typed: written out, it has lost the bands of its numbers.
 - **A shapefile has one record for a shape, the CSV one row for each of its bands.** Both ways to a
   shapefile (`compute_shapefile_stats` for Export Shapefile, `export_shapefile_bundle` beside a CSV) join
   the rows in `shapefile_io.one_record_per_shape`: what differs between the bands gets their names before

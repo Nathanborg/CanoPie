@@ -308,7 +308,7 @@ def test_on_a_large_image_the_reason_is_the_servers(screen, flight, export, monk
 
 
 def test_a_server_that_is_well_again_costs_no_points(screen, flight, export):
-    """The whole bands bring what the window could not."""
+    """Their window is read once more."""
     screen.pt.all_polygons = {"dots": {flight.ref: dict(square("dots", 620, 620, 9), type="point")}}
     flight.refuse(screen.pt, 620, 620)
     flight.srv.most = 4                                            # (a request, and the three times it is made again)

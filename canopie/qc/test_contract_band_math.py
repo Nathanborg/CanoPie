@@ -34,6 +34,7 @@ numexpr branch's input and output the same way.
 import numpy as np
 import pytest
 
+from .. import performance
 from ..performance import FastBandMathEngine, numexpr_available
 from ..utils import eval_band_expression
 
@@ -134,6 +135,19 @@ def test_engines_agree(stack_name, expr):
         f"{stack_name} / {expr!r}: engines disagree -- "
         f"fast[0,0]={fast.flat[0]!r} ref[0,0]={ref.flat[0]!r}, "
         f"max|diff|={np.nanmax(np.abs(fast - ref))}")
+
+
+@pytest.mark.parametrize("expr", ["max(b1)", "min(b2)", "sum(b1)", "0.5", "b1 / max(b1)"])
+def test_a_number_of_a_whole_band_is_an_image_with_numexpr_too(monkeypatch, expr):
+    """numexpr gives `max(b1)` as the number alone: a point had no row in the CSV, and a polygon the maximum of its own."""
+    numexpr = pytest.importorskip("numexpr")
+    monkeypatch.setattr(performance, "USE_NUMEXPR", True)           # (conftest.py turns it off, for its threads)
+    threads = numexpr.set_num_threads(1)
+    try:
+        fast, ref = _both(_random_stack(), expr)
+    finally:
+        numexpr.set_num_threads(threads)
+    assert fast.shape == ref.shape and np.allclose(fast, ref, rtol=1e-5)
 
 
 def test_single_band_image_agrees():

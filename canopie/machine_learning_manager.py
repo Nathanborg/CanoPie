@@ -157,6 +157,8 @@ def _csvexp_gather_paired(ch, ys, xs):
         ly = np.clip(ys - oy, 0, local.shape[0] - 1)
         lx = np.clip(xs - ox, 0, local.shape[1] - 1)
         return np.asarray(local)[ly, lx].astype(np.float32, copy=False)
+    if hasattr(ch, "pixels"):                                # (raster_reader.PixelBand)
+        return ch.pixels(ys, xs).astype(np.float32, copy=False)
     return np.asarray(ch)[ys, xs].astype(np.float32, copy=False)
 
 
@@ -746,15 +748,12 @@ def _csvexp_apply_nodata_rule(chans, rules):
     """Raw-valued (lazily read) bands: NaN wherever the per-band NoData rule
     (canopie.nodata) says so -- the same rule the analysis image encodes."""
     from .nodata import band_mask
-    from .raster_reader import OffsetBand
     out = []
     for k, ch in enumerate(chans):
-        if _csvexp_is_offset_band(ch):
+        if hasattr(ch, "local"):
             loc = np.array(ch.local, dtype=np.float32, copy=True)
             loc[band_mask(loc, k, rules)] = np.nan
-            x0, y0 = ch.origin
-            fh, fw = ch.shape[:2]
-            out.append(OffsetBand(loc, x0, y0, fh, fw))
+            out.append(ch.like(loc))
         else:
             a = np.array(ch, dtype=np.float32, copy=True)
             a[band_mask(a, k, rules)] = np.nan
@@ -904,7 +903,7 @@ class _CsvExportWorker(QtCore.QThread):
 
     def _process_one_file(self, group_name, filepath, writer):
         """How many rows it wrote; None when there are none by right, or that has been told."""
-        import os, logging
+        import logging
         import numpy as np
 
         mgr = self.mgr
@@ -964,7 +963,8 @@ class _CsvExportWorker(QtCore.QThread):
             return 0
 
         chans = self._around(filepath, ax, info, chans, [p[0] for sh in shapes for p in sh],
-                             [p[1] for sh in shapes for p in sh], H, W)
+                             [p[1] for sh in shapes for p in sh], H, W,
+                             int(self.window_size or 1) // 2 if poly_type == "point" else None)
 
         if poly_type == "point":
             return self._emit_points(group_name, filepath, shapes[0], chans, H, W, colmap,
@@ -972,8 +972,9 @@ class _CsvExportWorker(QtCore.QThread):
         return sum(self._emit_polygon(group_name, filepath, chans, H, W, sh, writer, colmap, prop_vals)
                    for sh in shapes)
 
-    def _around(self, filepath, ax, info, chans, xs0, ys0, H, W):
-        """The bands of an analysis image, ready for these pixels of it."""
+    def _around(self, filepath, ax, info, chans, xs0, ys0, H, W, half=None):
+        """The bands of an analysis image, ready for the box around these pixels of it; with `half` only for the pixels
+        themselves and so many to each side, which may lie far apart."""
         mgr = self.mgr
         # Lazily-read cubes: read the bounding box of the MAPPED pixels once.
         # It used to be built from the RAW stored points -- a different frame
@@ -984,7 +985,9 @@ class _CsvExportWorker(QtCore.QThread):
                 pad = max(1, int(self.window_size or 1) // 2) + 1
                 x0 = max(0, min(xs0) - pad); y0 = max(0, min(ys0) - pad)
                 x1 = min(W, max(xs0) + pad + 1); y1 = min(H, max(ys0) + pad + 1)
-                if x1 > x0 and y1 > y0:
+                if half is not None:
+                    chans = chans.read_around(xs0, ys0, half)
+                elif x1 > x0 and y1 > y0:
                     chans = chans.read_window_offset(x0, y0, x1, y1)
             except Exception as e:
                 logging.warning("[export_csv_data] windowed read failed for %s: %s",
@@ -1007,9 +1010,9 @@ class _CsvExportWorker(QtCore.QThread):
         return chans
 
     # ---- the layers over an image (layer_values.Beside) ------------------
-    def _beside(self, group_name, filepath, ys=None, xs=None, H=0, W=0):
-        """The cells of the layers over this image: a list of them for each of these pixels of it, or (no pixels) one
-        list with the means of the polygon."""
+    def _beside(self, group_name, filepath, ys=None, xs=None, H=0, W=0, apart=False):
+        """The cells of the layers over this image: a list of them for each of these pixels of it (`apart`: points, which
+        may lie far from one another), or (no pixels) one list with the means of the polygon."""
         parts, n = [], 1 if ys is None else len(ys)
         for number, names, spot in self.layers.over(filepath):
             wide = len(names) * (self.window_size ** 2 if self.window_size else 1)
@@ -1019,22 +1022,22 @@ class _CsvExportWorker(QtCore.QThread):
                     if ys is None:
                         cells = [self._mean_on(spot, self.layers.polygon(filepath, number, group_name), names)]
                     else:
-                        cells = self._pixels_on(spot, names, np.asarray(ys), np.asarray(xs), H, W)
+                        cells = self._pixels_on(spot, names, np.asarray(ys), np.asarray(xs), H, W, apart)
                 except Exception as e:
                     logging.error(f"[CSV export] layer {spot.path} over {filepath}: {e}", exc_info=True)
                     self._lose(group_name, spot.path, {"_layer": {"main": filepath}}, e)
             parts.append([[spot.name if spot is not None else ""] + c for c in cells])
         return [sum(row, []) for row in zip(*parts)] if parts else [[] for _ in range(n)]
 
-    def _bands_on(self, spot, names, ys, xs):
-        """(which band of a layer's file each of these names is, its bands ready for these pixels)."""
+    def _bands_on(self, spot, names, ys, xs, half=None):
+        """(which band of a layer's file each of these names is, its bands ready for these pixels, see _around)."""
         img, _C = self.mgr._get_export_image(spot.path)
         if img is None:
             raise ValueError("it could not be read")
         info = self.mgr._export_info(spot.path)
         chans, lay = self.mgr._channels_for_analysis(img, info), info.get("layout")
         own = lay.names() if lay is not None else [f"band_{j + 1}" for j in range(len(chans))]
-        chans = self._around(spot.path, spot.layer_ax, info, chans, xs, ys, *img.shape[:2])
+        chans = self._around(spot.path, spot.layer_ax, info, chans, xs, ys, *img.shape[:2], half)
         return [own.index(nm) if nm in own else None for nm in names], chans
 
     def _mean_on(self, spot, record, names):
@@ -1049,7 +1052,7 @@ class _CsvExportWorker(QtCore.QThread):
         colmap, chans = self._bands_on(spot, names, [ys.min(), ys.max()], [xs.min(), xs.max()])
         return self._means(_csvexp_gather_by_map(colmap, chans, ys, xs))
 
-    def _pixels_on(self, spot, names, ys, xs, H, W):
+    def _pixels_on(self, spot, names, ys, xs, H, W, apart=False):
         """The layer's own pixel under the middle of each of these pixels, or of each in the window around it."""
         r, n = (self.window_size or 1) // 2, len(ys)
         around = [(dy, dx) for dy in range(-r, r + 1) for dx in range(-r, r + 1)]
@@ -1059,7 +1062,8 @@ class _CsvExportWorker(QtCore.QThread):
         out = np.full((len(names), len(yy)), np.nan, np.float32)
         if on.any():
             ly, lx = ly[on], lx[on]
-            colmap, chans = self._bands_on(spot, names, [ly.min(), ly.max()], [lx.min(), lx.max()])
+            box = (ly, lx, 0) if apart else ([ly.min(), ly.max()], [lx.min(), lx.max()])
+            colmap, chans = self._bands_on(spot, names, *box)
             out[:, on] = np.stack(_csvexp_gather_by_map(colmap, chans, ly, lx))
         return _csvexp_rows([band[k * n:(k + 1) * n] for band in out for k in range(len(around))],
                             drop_all_nodata=False)[0]
@@ -1135,7 +1139,7 @@ class _CsvExportWorker(QtCore.QThread):
         value_rows, kept = _csvexp_rows(cols)
         if self.layers is not None:
             value_rows = [v + more for v, more in zip(
-                value_rows, self._beside(group_name, filepath, yi_arr[kept], xi_arr[kept], H, W))]
+                value_rows, self._beside(group_name, filepath, yi_arr[kept], xi_arr[kept], H, W, apart=True))]
         pv = list(prop_vals or [])
         if mode == "Average Pixel Value":
             # "Average" for a POINT is the value AT that pixel (no x/y columns).
@@ -1321,7 +1325,7 @@ class MachineLearningManager(QtWidgets.QDialog):
         self.populate_polygon_groups()
 
     def _select_bands_and_expressions(self, img, chans, selected_band_indices, selected_expressions,
-                                      order=None, nodata_rules=None, n_file_bands=None):
+                                      order=None, nodata_rules=None, n_file_bands=None, written=None):
         """Extract the selected bands (in order, None for a band index
         beyond what `chans` has) and evaluate every custom band expression,
         from ONE source image array.
@@ -1355,6 +1359,9 @@ class MachineLearningManager(QtWidgets.QDialog):
         `n_file_bands`), never to a derived band. A custom expression is NaN
         wherever a band it reads is, so a row is eligible exactly when the
         model could classify that pixel (no non-finite feature).
+
+        `written`: {an expression: what is computed in its place}, for a window
+        of a large image (LazyAnalysis.of_image).
 
         Returns (selected_chans: list[np.ndarray|None],
         expr_images: list[np.ndarray|None]).
@@ -1415,7 +1422,7 @@ class MachineLearningManager(QtWidgets.QDialog):
             for expr_name, expr_str in selected_expressions:
                 try:
                     if eval_band_expression is not None:
-                        result = eval_band_expression(img_for_expr, expr_str)
+                        result = eval_band_expression(img_for_expr, (written or {}).get(expr_str, expr_str))
                     else:
                         fn = getattr(self, "_eval_band_expression", None)
                         result = fn(img_for_expr, expr_str) if fn else None
@@ -1787,37 +1794,36 @@ class MachineLearningManager(QtWidgets.QDialog):
             mx1 = min(W, int(_v[:, 0].max()) + 1); my1 = min(H, int(_v[:, 1].max()) + 1)
             if mx1 <= mx0 or my1 <= my0:
                 continue
-            mask = np.zeros((my1 - my0, mx1 - mx0), dtype=np.uint8)
 
             # Handle based on extraction type and number of points
-            if is_point_extraction or len(pts_img) <= 2:
-                # Point mode (or a 1-2 vertex shape): each coordinate is a pixel
-                for (xi, yi) in pts_img:
-                    xi, yi = int(round(xi)), int(round(yi))
-                    if 0 <= yi < H and 0 <= xi < W:
-                        mask[yi - my0, xi - mx0] = 255
+            is_point_data = is_point_extraction or len(pts_img) <= 2
+            if is_point_data:
+                # Point mode (or a 1-2 vertex shape): each coordinate is a pixel,
+                # row by row and each once. No mask: points can lie far apart.
+                _v = _v[(_v[:, 0] >= 0) & (_v[:, 0] < W) & (_v[:, 1] >= 0) & (_v[:, 1] < H)]
+                ys, xs = np.divmod(np.unique(_v[:, 1] * W + _v[:, 0]), W)
+                n_pix = len(ys)
             else:
                 # Polygon - fill (vertices shifted into the box; fillPoly clips
                 # at the box edge exactly where it clipped at the frame edge)
+                mask = np.zeros((my1 - my0, mx1 - mx0), dtype=np.uint8)
                 arr = np.array([_v - (mx0, my0)], dtype=np.int32)
                 cv2.fillPoly(mask, arr, 255)
-
-            mask_bool = mask.astype(bool)
-            n_pix = int(mask_bool.sum())
+                mask_bool = mask.astype(bool)
+                n_pix = int(mask_bool.sum())
+                ys, xs = np.where(mask_bool)
+                ys = ys + my0
+                xs = xs + mx0
             if n_pix == 0:
                 continue
 
-            ys, xs = np.where(mask_bool)
-            ys = ys + my0
-            xs = xs + mx0
-
             if _lazy_img:
-                # this polygon's window (+ the feature window's halo), only
-                from .raster_reader import OffsetBand
-                wx0 = max(0, mx0 - _half); wy0 = max(0, my0 - _half)
-                wx1 = min(W, mx1 + _half); wy1 = min(H, my1 + _half)
+                # this shape's pixels (+ the feature window's halo), only
                 try:
-                    _win = img.read_window(wx0, wy0, wx1, wy1)
+                    _written = {e: img.of_image(e) for _n, e in selected_expressions or ()}
+                    _read = (img.read_around(xs, ys, _half) if is_point_data else
+                             img.read_window_offset(mx0 - _half, my0 - _half, mx1 + _half, my1 + _half))
+                    _win = [c.local for c in _read]
                 except Exception as e:
                     # a window too large to hold (the lazy image refuses > 1 GB),
                     # or one that a server refuses: the training goes on without it
@@ -1826,12 +1832,11 @@ class MachineLearningManager(QtWidgets.QDialog):
                 _stack = np.dstack(_win) if len(_win) > 1 else _win[0][..., None]
                 _sel, _ex = self._select_bands_and_expressions(
                     _stack, _win, selected_band_indices, selected_expressions,
-                    order=_order, nodata_rules=_rules, n_file_bands=_n_file)
-                selected_chans = [OffsetBand(c, wx0, wy0, H, W) if c is not None else None for c in _sel]
-                expr_images = [OffsetBand(e, wx0, wy0, H, W) if e is not None else None for e in _ex]
+                    order=_order, nodata_rules=_rules, n_file_bands=_n_file, written=_written)
+                selected_chans = [_read[0].like(c) if c is not None else None for c in _sel]
+                expr_images = [_read[0].like(e) if e is not None else None for e in _ex]
             # Only subsample if this is a true polygon with many pixels
             # For points, use all pixels (no subsampling)
-            is_point_data = is_point_extraction or len(pts_img) <= 2
             if not is_point_data and n_pix > samples_per_poly:
                 sel = rng.choice(n_pix, size=samples_per_poly, replace=False)
                 ys = ys[sel]; xs = xs[sel]

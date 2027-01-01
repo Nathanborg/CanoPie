@@ -1168,7 +1168,8 @@ class Frames:
                 nd = file_nodata(fp)
                 if nd is not None and nd not in vals:
                     vals.append(nd)
-            lz = LazyAnalysis(rd, rd.profile, ax, pt=self.pt, filepath=fp, values=vals, mask_records=masks)
+            own = {k: v for k, v in ax.items() if k not in ("band_expression", "appended_bands")}     # (the file's bands)
+            lz = LazyAnalysis(rd, rd.profile, own, pt=self.pt, filepath=fp, values=vals, mask_records=masks)
             if len(self._lazy) > 8:
                 self._lazy.clear()
             self._lazy[key] = lz
