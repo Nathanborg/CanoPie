@@ -227,6 +227,14 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   one along, and on the image of another day those stood in the new shapefile, in place of the new ones. The CSV was right.
   Now the old ones are only there under the name they have in the CSV (`prop_R_Mean`). And a point could get the numbers of
   its neighbour in a shapefile, when another point of its set lay beside the image.
+- **A training, the thumbnails and the masks of the ML Manager tell which polygons they go on without**, and why. An image
+  that was gone or could not be read, a polygon outside of its image or an image with too few bands was only told in the
+  log. When a class lost all its pixels, the model was made without that class; now CanoPie asks first. And when a
+  server refused a part of an image, the training or the thumbnails ended there without a message; now the others are made.
+- **Masks and thumbnails keep all they are made of.** The mask of an image replaced that of another one with the same name
+  in another folder; now the second one has the name of its folder before it (`day2_ortho_mask.png`), and so with
+  thumbnails. A set of points was one pixel in the middle of them; now each point has its pixel. What lies wholly outside
+  of its image left a pixel at the edge of the mask, and a picture of the image's corner; now it is left out, and told.
 - **Exports and statistics tell which polygons they had to leave out.** When a part of an image could not be read (its
   server refused it), or a polygon was too large to be read at once, the polygon was missing in the CSV, and only the log
   said so. It was the same in the ML Manager's CSV, in *Polygon Stats* and in the statistics of *Export Shapefile*. Now

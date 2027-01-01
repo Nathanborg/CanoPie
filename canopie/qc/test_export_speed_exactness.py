@@ -536,14 +536,14 @@ def test_training_skips_a_polygon_too_large_to_read(synthetic_project, ml_manage
     img, _c = mgr._get_export_image(fp)
     assert not isinstance(img, np.ndarray), "lazy path not engaged"
     monkeypatch.setattr(LA, "_FULL_MATERIALIZE_LIMIT_BYTES", 16)     # every polygon window is "too large"
-    mgr._train_skipped_polygons = []
+    mgr._new_run()
     out = mgr._sample_training_file(
         group, fp, img, mgr._snapshot_polygons_by_group([group]),
         selected_band_indices=[0, 1, 2], selected_expressions=[], window_size=1, samples_per_poly=50,
         num_features=3, augmentation_cfg={"enabled": False}, augmentation_enabled=False,
         n_variants=1, rng=np.random.default_rng(0))
     assert len(out[0]) == 0, "rows from a polygon that could not be read"
-    assert mgr._train_skipped_polygons and group in mgr._train_skipped_polygons[0]
+    assert group in mgr._left_out("pixels") and "too large to be read at once" in mgr._left_out("pixels")
     _clear(pt)
 
 

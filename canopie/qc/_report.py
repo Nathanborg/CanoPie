@@ -544,6 +544,12 @@ FEATURE_MAP = {
         "Hover Inspect on a remote image streams nothing",
         "a mouse move over a .cogref asks for a hover readout, which never downloads the full-resolution tile under the cursor "
         "(the preview's value, marked ~, unless that tile is already in memory); an Inspect click still fetches the exact value"),
+    "test_ml_lost_polygons": (
+        "The ML Manager tells the polygons it goes on without",
+        "a training, the thumbnails and the masks name them with the reason and use the others (image gone or unreadable, a "
+        "part that a server refuses, too few bands, outside, too large, a file that cannot be written); a model without a "
+        "class only when the user says so; images of one name in two folders keep their own files; each point of a set is "
+        "a pixel of the mask"),
     "test_refused_tile": (
         "A part of an image that cannot be read is told",
         "the CSV exports (the ML Manager's too), Export Shapefile and Polygon Stats name the polygons that they left out, "

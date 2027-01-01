@@ -706,7 +706,9 @@ end-to-end; check the others by inspection when you add a new one.
   A polygon that is left out is told by name: `_note_no_rows(opts, ...)` keeps it, with the reason,
   in the options of that run (`opts["_no_rows"]`, so runs side by side stay apart), and
   `_no_rows_text` tells it at the end: of the CSV exports, Polygon Stats, Export Shapefile
-  (`_no_statistics`) and the ML Manager's CSV (`_CsvExportWorker.lost`). A new early `return` in
+  (`_no_statistics`) and the ML Manager's CSV (`_CsvExportWorker.lost`). Its training, thumbnails and
+  masks begin with `_new_run`, note with `_lose` and tell with `_left_out`; a class without pixels is
+  asked about before the models are fitted. A new early `return` in
   `process_polygon` needs that line too, or the polygon is missing without a word. When a window of
   an image cannot be read the whole bands are read next; where they are too large for that, what is
   told is why the window failed.

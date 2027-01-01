@@ -575,6 +575,16 @@ def estimate_tile_yield(polys, tile, zoom, inside_only, allow_na=False, sample_c
     }
 
 
+def _own_name(name, filepath, taken):
+    """`name`, or, when another file of this run has it, one with the folder of its image before it: images in two folders
+    can have the same name, and the picture of the second would replace that of the first."""
+    folder, new, n = os.path.basename(os.path.dirname(filepath)), name, 1
+    while new.lower() in taken:
+        new, n = f"{folder}_{n}_{name}" if n > 1 else f"{folder}_{name}", n + 1
+    taken.add(new.lower())
+    return new
+
+
 def _fill_mask_shape(canvas, pts_img, label, H, W):
     """Draw one labelled shape into a full-size mask canvas.
 
@@ -924,10 +934,9 @@ class _CsvExportWorker(QtCore.QThread):
         img, _C = mgr._get_export_image(filepath)
         if img is None:
             logging.warning(f"Could not load/export image for {filepath}")
-            skipped = getattr(getattr(mgr, "parent_tab", None), "_export_errors", None) or {}
-            if os.path.normcase(os.path.abspath(filepath)) not in skipped:         # (else _refusals_note tells the image)
-                self._lose(group_name, filepath, polydata, "the image "
-                           + ("could not be read" if os.path.exists(filepath) else "was not found"))
+            why = mgr._why_no_image(filepath)
+            if why:
+                self._lose(group_name, filepath, polydata, why)
             return None
         info = mgr._export_info(filepath)
         H, W = img.shape[:2]
@@ -1732,6 +1741,8 @@ class MachineLearningManager(QtWidgets.QDialog):
         if max_required_band >= 0 and len(chans) <= max_required_band:
             logging.warning(f"[train] Image {filepath} has only {len(chans)} bands, "
                            f"but band index {max_required_band} is required. Skipping.")
+            self._lose(group_name, filepath, polygons_by_group.get(group_name, {}).get(filepath),
+                       f"the image has only {len(chans)} band{'s' if len(chans) > 1 else ''}")
             return _done()
 
         if _lazy_img:
@@ -1807,13 +1818,10 @@ class MachineLearningManager(QtWidgets.QDialog):
                 wx1 = min(W, mx1 + _half); wy1 = min(H, my1 + _half)
                 try:
                     _win = img.read_window(wx0, wy0, wx1, wy1)
-                except MemoryError as e:
-                    # a window too large to hold (the lazy image refuses > 1 GB):
-                    # skip this polygon, never let it escape the Qt slot
-                    logging.warning("[train] %s / %s skipped: %s", os.path.basename(filepath), group_name, e)
-                    skipped = self.__dict__.setdefault("_train_skipped_polygons", [])
-                    skipped.append(f"{group_name} on {os.path.basename(filepath)} "
-                                   f"({wx1 - wx0} x {wy1 - wy0} px window)")
+                except Exception as e:
+                    # a window too large to hold (the lazy image refuses > 1 GB),
+                    # or one that a server refuses: the training goes on without it
+                    self._lose(group_name, filepath, file_polys, e)
                     continue
                 _stack = np.dstack(_win) if len(_win) > 1 else _win[0][..., None]
                 _sel, _ex = self._select_bands_and_expressions(
@@ -1928,8 +1936,7 @@ class MachineLearningManager(QtWidgets.QDialog):
         # ---- 0.5) Detect available bands across all files (with caching) ----
         max_bands = 0
         _image_cache = {}  # Cache: filepath -> (img, C) to avoid loading twice
-        self._take_export_refusals()            # this training's refusals only
-        self._train_skipped_polygons = []       # polygons too large to read at once
+        self._new_run()
         
         # Show progress during band detection (this can be slow for many large images)
         band_progress = QtWidgets.QProgressDialog("Detecting image bands...", "Cancel", 0, len(entries), self)
@@ -2631,16 +2638,28 @@ class MachineLearningManager(QtWidgets.QDialog):
             else:
                 img, _ = self._get_export_image(filepath)
 
+            polydata = polygons_by_group[group_name][filepath]
             if img is None:
                 logging.warning(f"[train] Could not load {filepath}")
+                self._lose(group_name, filepath, polydata, self._why_no_image(filepath))
                 continue
-            _xr, _yr, _xt, _yt, _dn, _dm = self._sample_training_file(
-                group_name, filepath, img, polygons_by_group,
-                selected_band_indices=selected_band_indices,
-                selected_expressions=selected_expressions,
-                window_size=window_size, samples_per_poly=samples_per_poly,
-                num_features=num_features, augmentation_cfg=augmentation_cfg,
-                augmentation_enabled=augmentation_enabled, n_variants=n_variants, rng=rng)
+            try:
+                _xr, _yr, _xt, _yt, _dn, _dm = self._sample_training_file(
+                    group_name, filepath, img, polygons_by_group,
+                    selected_band_indices=selected_band_indices,
+                    selected_expressions=selected_expressions,
+                    window_size=window_size, samples_per_poly=samples_per_poly,
+                    num_features=num_features, augmentation_cfg=augmentation_cfg,
+                    augmentation_enabled=augmentation_enabled, n_variants=n_variants, rng=rng)
+            except Exception as e:
+                logging.error("[train] %s of %s", group_name, filepath, exc_info=True)
+                self._lose(group_name, filepath, polydata, e)
+                continue
+            if not _xr:
+                self._lose(group_name, filepath, polydata,
+                           "an expression cannot be computed from its bands" if _dm else
+                           "no pixel with data lies in it" if window_size == 1 else
+                           f"no pixel in it has data all around ({window_size} x {window_size})")
             X_rows_report.extend(_xr)
             y_rows_report.extend(_yr)
             if augmentation_enabled:
@@ -2659,10 +2678,23 @@ class MachineLearningManager(QtWidgets.QDialog):
         # Free memory from image cache (no longer needed)
         _image_cache.clear()
 
-        if not X_rows_report:
-            QtWidgets.QMessageBox.warning(self, "No Samples",
-                                          "No valid training pixels could be collected.")
+        # What it goes on without. A class that lost all its pixels would be missing in the model.
+        lost, classes = self._left_out("pixels in the training"), set(y_rows_report)
+        if len(classes) < 2:
+            QtWidgets.QMessageBox.warning(self, "No Samples", (
+                f"Only the class {y_rows_report[0]} has pixels: a model needs two." if classes else
+                "No valid training pixels could be collected.") + lost)
             return
+        gone = [g for g in selected_groups if g not in classes]
+        if gone:
+            if QtWidgets.QMessageBox.question(
+                    self, "Classes Without Pixels", "No pixels for " + ", ".join(gone[:5])
+                    + (f" and {len(gone) - 5} more" if len(gone) > 5 else "") + f".{lost}\n\n"
+                    f"Train a model of the other {len(classes)} classes?",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+                return
+            selected_groups = [g for g in selected_groups if g in classes]
 
         X_report = np.asarray(X_rows_report, dtype=np.float32)
         y_report = np.asarray(y_rows_report, dtype=object)
@@ -3317,16 +3349,7 @@ class MachineLearningManager(QtWidgets.QDialog):
                 details.append(f"{dropped_missing_band} missing bands")
             if details:
                 msg += f" ({', '.join(details)})."
-        _refused = self._take_export_refusals()
-        msg += self._refusals_note(_refused)
-        _too_big = list(getattr(self, "_train_skipped_polygons", None) or [])
-        if _too_big:
-            msg += (f"\n\nWARNING: {len(_too_big)} polygon(s) skipped -- too large to read at once:\n"
-                    + "\n".join(_too_big[:3]) + (f"\n... and {len(_too_big) - 3} more" if len(_too_big) > 3 else ""))
-        if _refused or _too_big:
-            QtWidgets.QMessageBox.warning(self, "Training Complete", msg)
-        else:
-            QtWidgets.QMessageBox.information(self, "Training Complete", msg)
+        self._tell("Training Complete", msg, lost)
 
     def _rotate_any_channels(self, img, rot):
         """Rotate 2D or HxWxC arrays; supports C > 4 using NumPy."""
@@ -4215,6 +4238,44 @@ class MachineLearningManager(QtWidgets.QDialog):
         more = f"\n... and {len(lines) - 3} more" if len(lines) > 3 else ""
         return (f"\n\nWARNING: {len(lines)} image(s) skipped (not enough memory for a whole-image "
                 f"step):\n" + "\n".join(lines[:3]) + more)
+
+    # ---- what a training, the thumbnails and the masks go on without ----
+    def _new_run(self):
+        """One of them begins: nothing is lost yet, and no image was refused."""
+        self.lost = {"_no_rows": {}}
+        self._take_export_refusals()
+
+    def _lose(self, group_name, filepath, polydata, why):
+        """A polygon this run goes on without, and why: an exception, or words ("" for one that is told already)."""
+        from .project_tab import _note_no_rows
+        if why:
+            _note_no_rows(self.__dict__.setdefault("lost", {"_no_rows": {}}), group_name, filepath, polydata, why)
+
+    def _why_no_image(self, filepath):
+        """Why an image gives no pixels, for _lose: "" when _refusals_note tells it."""
+        if os.path.normcase(os.path.abspath(filepath)) in (getattr(self.parent_tab, "_export_errors", None) or {}):
+            return ""
+        return "the image " + ("could not be read" if os.path.exists(filepath) else "was not found")
+
+    def _left_out(self, what):
+        """For the box at the end: the images that were refused, and the polygons without `what`. "" for none."""
+        from .project_tab import _no_rows_text
+        lost = _no_rows_text(self.lost, what)
+        return self._refusals_note(self._take_export_refusals()) + (f"\n\n{lost}" if lost else "")
+
+    def _tell(self, title, text, lost):
+        """The box at the end, a warning if anything is missing."""
+        (QtWidgets.QMessageBox.warning if lost else QtWidgets.QMessageBox.information)(self, title, text + lost)
+
+    @staticmethod
+    def _lies_outside(points, polydata, w, h):
+        """Does a shape lie wholly outside of its image (w x h)? _map_points_scene_to_image would put it on the edge."""
+        ref = polydata.get("image_ref_size") or {}
+        rw, rh = int(ref.get("w") or 0) or w, int(ref.get("h") or 0) or h
+        if str(polydata.get("coord_space") or "").lower() not in ("image", "pixel"):
+            return False                     # (of an old record that is not known)
+        xs, ys = zip(*points)
+        return max(xs) < 0 or max(ys) < 0 or min(xs) >= rw or min(ys) >= rh
 
     def _export_info(self, filepath):
         """What ProjectTab._get_export_image said about `filepath` (layout,
@@ -5874,7 +5935,8 @@ class MachineLearningManager(QtWidgets.QDialog):
         # fixed up front, one value-list build per polygon (not per tile),
         # so this never touches the per-tile render path below.
         prop_keys = collect_polygon_property_keys(iter_polygons_by_group(polygons_by_group))
-        thumb_records = []
+        thumb_records, names = [], set()
+        self._new_run()
 
         for group_name in selected_groups:
             file_polygons = polygons_by_group.get(group_name, {})
@@ -5892,12 +5954,14 @@ class MachineLearningManager(QtWidgets.QDialog):
                     parsed = self.parse_polygon_points(raw_pts)
                     polys = [parsed] if parsed else []
                 if not polys:
+                    self._lose(group_name, filepath, pdata, "its points are not valid")
                     continue
 
                 # Export image (includes rotate/crop/resize/expr)
                 img, _ = self._get_export_image(filepath)
                 if img is None:
                     logging.warning(f"Could not load image at {filepath}")
+                    self._lose(group_name, filepath, pdata, self._why_no_image(filepath))
                     continue
                 H, W = img.shape[:2]
 
@@ -5914,15 +5978,23 @@ class MachineLearningManager(QtWidgets.QDialog):
                 # the same whole-frame preview as before; for a lazily-read
                 # raster it reads one polygon's window at a time instead of
                 # materialising 4.48 GiB per band. See _ThumbSource.
-                src = _ThumbSource(self, img)
-                if not src.ok:
+                try:
+                    src, why = _ThumbSource(self, img), "no picture can be made of its image"
+                except Exception as e:
+                    src, why = None, e
+                if src is None or not src.ok:
                     logging.warning("Could not build a preview for %s", filepath)
+                    self._lose(group_name, filepath, pdata, why)
                     continue
 
                 # Loop over polygons in this file
                 for idx, poly in enumerate(polys, start=1):
                     parsed = self.parse_polygon_points(poly)
                     if not parsed:
+                        self._lose(group_name, filepath, pdata, "its points are not valid")
+                        continue
+                    if self._lies_outside(parsed, pdata, W, H):
+                        self._lose(group_name, filepath, pdata, "it lies outside the image")
                         continue
 
                     # Map to export-image pixel coords (viewer-independent)
@@ -5968,27 +6040,33 @@ class MachineLearningManager(QtWidgets.QDialog):
                         stem = os.path.splitext(os.path.basename(filepath))[0]
                         suffix = f"_p{idx}" if len(polys) > 1 else ""
                         out_name = f"{group_name}_{stem}{suffix}.jpg"
+                    out_name = _own_name(out_name, filepath, names)
 
                     # Fetched once per polygon, not per tile -- never touches
                     # the per-tile render loop just below.
                     prop_vals = polygon_property_values(pdata, prop_keys) if prop_keys else []
 
-                    for fname, image in self._render_thumbnail_outputs(
-                            src, pts_img, x0, y0, new_w, new_h, W, H,
-                            color, opts, out_name):
-                        out_path = os.path.join(save_dir, fname)
-                        if not cv2.imwrite(out_path, image):
-                            logging.error(f"Failed to write thumbnail: {out_path}")
-                        else:
-                            thumb_records.append((fname, group_name, filepath, idx, prop_vals))
+                    try:
+                        for fname, image in self._render_thumbnail_outputs(
+                                src, pts_img, x0, y0, new_w, new_h, W, H,
+                                color, opts, out_name):
+                            out_path = os.path.join(save_dir, fname)
+                            if not cv2.imwrite(out_path, image):
+                                logging.error(f"Failed to write thumbnail: {out_path}")
+                                self._lose(group_name, filepath, pdata, f"{fname} could not be written")
+                            else:
+                                thumb_records.append((fname, group_name, filepath, idx, prop_vals))
+                    except Exception as e:                 # (its part of the image cannot be read)
+                        self._lose(group_name, filepath, pdata, e)
 
+        lost = self._left_out("thumbnail")
         try:
             sidecar_path = os.path.join(save_dir, "thumbnail_properties.csv")
             _write_thumbnail_sidecar_csv(sidecar_path, prop_keys, thumb_records)
-        except Exception:
+        except Exception as e:
             logging.exception("[thumbnails] failed to write thumbnail_properties.csv sidecar")
-
-        QtWidgets.QMessageBox.information(self, "Thumbnails Generated", f"Saved in {save_dir}")
+            lost += f"\n\nthumbnail_properties.csv could not be written: {e}"
+        self._tell("Thumbnails Generated", f"Saved in {save_dir}", lost)
 
     def _normalize_to_polygons(self, raw_pts):
         """
@@ -6082,6 +6160,8 @@ class MachineLearningManager(QtWidgets.QDialog):
 
         import os, numpy as np, cv2, logging, csv
 
+        self._new_run()
+        names = set()
         filepath_to_polygons = {}
         for g in selected_groups:
             for fp, pdata in polygons_by_group.get(g, {}).items():
@@ -6091,7 +6171,7 @@ class MachineLearningManager(QtWidgets.QDialog):
                 if not pts:
                     continue
                 # normalize to list-of-polygons
-                if isinstance(pts[0][0], list):
+                if isinstance(pts[0], (list, tuple)) and isinstance(pts[0][0], list):
                     for poly in pts:
                         filepath_to_polygons[fp].append((g, poly))
                 else:
@@ -6123,9 +6203,14 @@ class MachineLearningManager(QtWidgets.QDialog):
                     # whole file: 17.93 GiB for the BCI COG on a 15.7 GiB
                     # machine, then float32 on top of that. It could not
                     # succeed, and all of it was discarded.
-                    shape = self._geometry_only_shape(filepath)
+                    try:
+                        shape, why = self._geometry_only_shape(filepath), None
+                    except Exception as e:
+                        shape, why = None, e
                     if shape is None:
                         logging.warning(f"Could not open image at {filepath}")
+                        for g, _pts in polys:
+                            self._lose(g, filepath, polygons_by_group[g][filepath], why or self._why_no_image(filepath))
                         continue
                     H, Wimg, Cimg = shape
 
@@ -6137,37 +6222,34 @@ class MachineLearningManager(QtWidgets.QDialog):
                     label = 1
                     poly_idx = 1
                     for group_name, poly_points in polys:
-                        parsed = self.parse_polygon_points(poly_points)
-                        if not parsed:
-                            logging.warning(f"Invalid polygon in {filepath}")
-                            continue
                         # map without viewer, using SNAPSHOT payload
                         pdata = polygons_by_group.get(group_name, {}).get(filepath, {})
-                        pts_img = self._map_points_scene_to_image(
-                            filepath, parsed, (H, Wimg, Cimg), polygon_data=pdata)
-
-                        # --- NEW: collapse decorated "point" shapes to a single pixel
-                        is_point_shape = str(pdata.get("type", "")).lower() == "point"
-                        if is_point_shape and pts_img:
-                            cx = int(round(sum(x for x, _ in pts_img) / len(pts_img)))
-                            cy = int(round(sum(y for _, y in pts_img) / len(pts_img)))
-                            pts_img = [(cx, cy)]
-
-                        shapes.append((label, pts_img))
+                        parsed, at = self.parse_polygon_points(poly_points), []
+                        if parsed and str(pdata.get("type", "")).lower() == "point":     # (each point of a set is a pixel)
+                            at = [[(x, y)] for x, y in self._point_pixels(
+                                filepath, parsed, (H, Wimg, Cimg), polygon_data=pdata) if 0 <= x < Wimg and 0 <= y < H]
+                        elif parsed and not self._lies_outside(parsed, pdata, Wimg, H):
+                            at = [self._map_points_scene_to_image(
+                                filepath, parsed, (H, Wimg, Cimg), polygon_data=pdata)]
+                        if not at:
+                            self._lose(group_name, filepath, pdata,
+                                       "it lies outside the image" if parsed else "its points are not valid")
+                            continue
+                        shapes += [(label, pts) for pts in at]
                         W.writerow([label, group_name, filepath, poly_idx]
                                    + polygon_property_values(pdata, prop_keys))
                         label += 1
                         poly_idx += 1
 
                     # --- pass 2: rasterise ------------------------------------
-                    stem = os.path.splitext(os.path.basename(filepath))[0]
+                    stem, why = os.path.splitext(os.path.basename(filepath))[0], ""
                     if H * Wimg <= _MASK_PNG_MAX_PIXELS:
                         mask = np.zeros((H, Wimg), dtype=np.uint16)
                         for lbl, pts_img in shapes:
                             _fill_mask_shape(mask, pts_img, lbl, H, Wimg)
-                        out = os.path.join(save_dir, f"{stem}_mask.png")
+                        out = os.path.join(save_dir, _own_name(f"{stem}_mask.png", filepath, names))
                         if not cv2.imwrite(out, mask):
-                            logging.error(f"Failed to write mask {out}")
+                            why = f"{os.path.basename(out)} could not be written"
                     else:
                         # Past OpenCV's CV_IO_MAX_IMAGE_PIXELS cv2.imwrite
                         # cannot encode a PNG at all, whatever the memory
@@ -6175,20 +6257,24 @@ class MachineLearningManager(QtWidgets.QDialog):
                         # cap. Full resolution still matters (a segmentation
                         # mask has to align pixel-for-pixel with the source),
                         # so it is written as a tiled BigTIFF instead.
-                        out = os.path.join(save_dir, f"{stem}_mask.tif")
+                        out = os.path.join(save_dir, _own_name(f"{stem}_mask.tif", filepath, names))
                         try:
                             _write_mask_tiled(out, H, Wimg, shapes)
                             logging.info("[segmentation] %s: %d x %d exceeds the PNG "
                                          "pixel cap; wrote tiled TIFF %s",
                                          stem, Wimg, H, os.path.basename(out))
                         except Exception as e:
-                            logging.error(f"Failed to write mask {out}: {e}")
+                            why = e
+                    if why:
+                        logging.error(f"Failed to write mask {out}: {why}")
+                        for g, _pts in polys:
+                            self._lose(g, filepath, polygons_by_group[g][filepath], why)
         except Exception as e:
             logging.critical(f"Failed to write segmentation CSV/masks: {e}")
             QMessageBox.critical(self, "Export Failed", f"Error exporting segmentation:\n{e}")
             return
 
-        QtWidgets.QMessageBox.information(self, "Done", f"Masks + CSV saved to:\n{save_dir}")
+        self._tell("Done", f"Masks + CSV saved to:\n{save_dir}", self._left_out("mask"))
 
 
     def parse_polygon_points(self, poly_points):
