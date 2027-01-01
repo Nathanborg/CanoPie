@@ -4489,7 +4489,7 @@ class PolygonManager(QtWidgets.QDialog):
 
             base_stem = os.path.splitext(save_path)[0]
             written_paths, crs_notes = write_feature_collection(features, base_stem)
-            warnings = list(warnings or []) + list(crs_notes or [])
+            warnings = list(crs_notes or []) + list(warnings or [])
             if stats_lookup is not None:
                 warnings = list(getattr(parent, "_no_statistics", ())) + warnings
 

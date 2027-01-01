@@ -710,6 +710,15 @@ end-to-end; check the others by inspection when you add a new one.
   `process_polygon` needs that line too, or the polygon is missing without a word. When a window of
   an image cannot be read the whole bands are read next; where they are too large for that, what is
   told is why the window failed.
+- **A shapefile has one record for a shape, the CSV one row for each of its bands.** Both ways to a
+  shapefile (`compute_shapefile_stats` for Export Shapefile, `export_shapefile_bundle` beside a CSV) join
+  the rows in `shapefile_io.one_record_per_shape`: what differs between the bands gets their names before
+  its own (`R_Mean`), and that in every shape of the file. The rows of a shape are found by its group and
+  image, never by names, which repeat; so in these runs each row carries its group, and a point's row
+  which of the stored points it is (`_group`, `_point`: a key that begins with `_` is no column). An
+  attribute of a polygon that is called like a statistic of the run, with or without its band (`R_Mean`,
+  `Mean`, of an imported shapefile), gives way to it. A `.dbf` takes some 2,000 columns (`MOST_FIELDS`); with more of them the
+  statistics of the first band are written, and the message at the end says so.
 - **Don't force `QFileDialog.DontUseNativeDialog`.** Every folder/file picker in the app
   (`main_window.py`'s Load Project/Load All Projects/model picker, `project_tab.py`'s Open
   Folder/Open RGB Folder/Save/Load Project/thumbnail-output/change-folder pickers,

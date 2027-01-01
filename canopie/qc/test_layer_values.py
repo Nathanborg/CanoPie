@@ -487,8 +487,9 @@ def test_the_statistics_table_has_the_layers_too(screen, tmp_path, monkeypatch):
     assert heads[3:8] == ["File Name", *LV.COLUMNS, "Object ID"] and name == "layer.tif"
     assert any("1 added layer measured too" in x for x in labels)
     lookup = screen.pt.compute_shapefile_stats({"crown": {fp: screen.pt.all_polygons["crown"][fp]}}, dict(STATS))
-    assert [r.get("L1") for r in lookup[("crown", fp)]] == ["layer.tif"] * 3
-    assert lookup[("crown", fp)][0]["L1_B_Mean"] == pytest.approx(rows[5]["Mean"])
+    one, = lookup[("crown", fp)]                                         # (a record has all bands)
+    assert one["L1"] == "layer.tif" and one["L1_B_Mean"] == pytest.approx(rows[5]["Mean"])
+    assert one["B_Mean"] == pytest.approx(rows[2]["Mean"])
 
 
 def test_the_option_is_there_when_there_are_layers(screen, tmp_path):

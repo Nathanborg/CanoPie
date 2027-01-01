@@ -216,6 +216,17 @@ All notable changes to CanoPie. Versions follow `pyproject.toml`.
   all the lists.
 
 ### Fixed
+- **Export Shapefile has the statistics of every band.** Its table had those of the first band alone, while the CSV had
+  them all. Now each band and each formula has its columns (`R_Mean`, `band_4_Median`, `NDVI_Q5`), with the numbers of the
+  CSV, for points too. A shapefile allows ten letters for a name; the `_fields.csv` beside it tells the whole ones.
+- **In the shapefile written with a CSV each shape has its own numbers.** Polygons of one name on the same image got those
+  of the last one (an import keeps the names of its file, so they can repeat), and so did two images of one name in two
+  folders. The CSV was right. A band's column is also no longer empty where all bands of a polygon have the same value.
+  And a table with too many columns is told at the end: the shapefile came without it, and only the log said so.
+- **Crowns imported from a CanoPie shapefile get the numbers of their new image.** They bring the statistics of the old
+  one along, and on the image of another day those stood in the new shapefile, in place of the new ones. The CSV was right.
+  Now the old ones are only there under the name they have in the CSV (`prop_R_Mean`). And a point could get the numbers of
+  its neighbour in a shapefile, when another point of its set lay beside the image.
 - **Exports and statistics tell which polygons they had to leave out.** When a part of an image could not be read (its
   server refused it), or a polygon was too large to be read at once, the polygon was missing in the CSV, and only the log
   said so. It was the same in the ML Manager's CSV, in *Polygon Stats* and in the statistics of *Export Shapefile*. Now

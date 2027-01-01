@@ -186,6 +186,11 @@ FEATURE_MAP = {
     "test_shapefile_crs": (
         "Shapefile CRS handling",
         "per-feature CRS, mixed-CRS split into separate files, pixel coords get no .prj"),
+    "test_shapefile_every_band": (
+        "A shapefile has the numbers of the CSV",
+        "each band and each formula of the CSV has its columns in Export Shapefile and in the shapefile beside a CSV, for "
+        "polygons and points; polygons of one name, and images of one name in two folders, keep their own numbers; a table "
+        "that is too wide, or cannot be written, is told"),
     "test_shapefile_batch_export": (
         "Shapefile export during batched/background CSV runs",
         "ExportWorker writes the shapefile, processed-subset scoping, CSV-ordered DBF fields"),

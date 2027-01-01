@@ -531,11 +531,13 @@ class ExportWorker(QtCore.QThread):
                                 # shipped in real exports exactly this way.
                                 # Underscore-prefixed keys are private by
                                 # convention -- never export them.
+                                whose = {k: r[k] for k in ("_group", "_point") if k in r}     # (for the shapefile)
                                 r = {k: v for k, v in r.items()
                                      if not (isinstance(k, str) and k.startswith("_"))}
                                 for k in r.keys():
                                     keys_union.add(k)
                                 r2 = {k: _to_jsonable(v) for k, v in r.items()}
+                                r2.update(whose)
                                 rows_f.write(json.dumps(r2, ensure_ascii=False, allow_nan=True) + "\n")
                     except Exception as e:
                         errors += 1
@@ -684,6 +686,7 @@ class ExportWorker(QtCore.QThread):
                         self.output_path, self.polygons_to_process, rows_for_shp,
                         fieldnames_raw=all_keys)
                     shp_note = ("; shapefile: OK" if ok else "; shapefile FAILED")
+                    shp_note += "".join(f"; {x}" for x in getattr(self.project_tab, "_shapefile_said", ()))
                     logging.info("[ExportWorker] %s", msg)
                 except Exception as e:
                     shp_note = f"; shapefile FAILED: {e}"
@@ -16231,7 +16234,8 @@ class ProjectTab(QtWidgets.QWidget):
             pts_img = _to_index_coords(pts_img, W, H)
 
             # Filter out points outside image bounds
-            pts_img = [(xi, yi) for (xi, yi) in pts_img if 0 <= xi < W and 0 <= yi < H]
+            on_image = [k for k, (xi, yi) in enumerate(pts_img) if 0 <= xi < W and 0 <= yi < H]
+            pts_img = [pts_img[k] for k in on_image]
 
             if not pts_img:
                 logging.warning(f"All points for '{filepath}' are outside image bounds. Skipping.")
@@ -17517,6 +17521,7 @@ class ProjectTab(QtWidgets.QWidget):
         # ONCE here rather than per row; every row gets the SAME polygon's
         # properties, so there is nothing to recompute per row.
         _prop_cells = polygon_property_cells(polygon_dict)
+        _for_shapefile = bool((opts or {}).get("export_shapefile"))
 
         unique_data_rows, seen = [], set()
         for row in data_rows:
@@ -17525,6 +17530,12 @@ class ProjectTab(QtWidgets.QWidget):
             row.setdefault("Centroid Y", None)
             # Blank for channels that are not file bands (band math, label band).
             row.setdefault("Band Name", _band_names.get(row.get("Channel"), ""))
+            if _for_shapefile:
+                # Whose row it is (export_shapefile_bundle): its group, for names repeat, and which of the points that
+                # are stored; the row of the classes of a whole set has none. No columns: they begin with "_"
+                row["_group"] = group_name
+                if extraction_type == "point" and row.get("Object ID") != name:
+                    row["_point"] = on_image[int(row["Object ID"].rpartition("_point_")[2])]
 
             # PERF: Deduplicate by the columns that define unique rows,
             # instead of hashing every value in every row.
@@ -17628,8 +17639,7 @@ class ProjectTab(QtWidgets.QWidget):
             `message` is "" when nothing was requested. `ok` is False when the
             export produced no features or raised.
         """
-        from .shapefile_io import json_polygons_to_features, write_feature_collection
-        from collections import OrderedDict as _OD
+        from .shapefile_io import json_polygons_to_features, one_record_per_shape, write_feature_collection
 
         try:
             logging.info("[CSV export] Starting Shapefile export...")
@@ -17637,76 +17647,32 @@ class ProjectTab(QtWidgets.QWidget):
             # ---- Embed the SAME statistics this CSV run just computed -------
             # `data_rows` already holds every row process_polygon produced, so
             # nothing is recomputed here and the shapefile carries exactly the
-            # numbers written to the CSV.
-            #
-            # Two shapes of row have to be reconciled with "one record per
-            # feature":
-            #   * multi-channel imagery emits ONE ROW PER CHANNEL (Channel=R/G/B)
-            #     for the same polygon -> flattened into R_Mean, G_Mean, ... so a
-            #     single feature keeps every channel's statistics;
-            #   * a point SET emits one row per point (Object ID "<name>_point_N")
-            #     -> kept as separate rows, since each becomes its own Point
-            #     feature downstream.
+            # numbers written to the CSV (one_record_per_shape).
             shp_stats_lookup = None
+            self._shapefile_said = []         # what is missing in the table: an export in the background tells no more
             # Rows of added layers are no shapes of their own: their statistics
             # go to the shape's record, under names that begin with L1, L2 ...
             from . import layer_values
             layer_jobs = [job for job in polygons_to_process if isinstance(job[2], dict) and "_layer" in job[2]]
-            layer_rows, layer_said = [], ""
+            layer_rows, shp_said = [], []
             if layer_jobs:
                 polygons_to_process = [job for job in polygons_to_process if not (isinstance(job[2], dict)
                                                                                   and "_layer" in job[2])]
                 layer_rows = [_r for _r in data_rows or [] if isinstance(_r, dict) and _r.get("Layer")]
                 data_rows = [_r for _r in data_rows or [] if not (isinstance(_r, dict) and _r.get("Layer"))]
             try:
-                def _obj_base(obj_id):
-                    s = str(obj_id or "")
-                    return s.split("_point_")[0] if "_point_" in s else s
-
-                _rows_index = {}
-                for _r in (data_rows or []):
-                    if not isinstance(_r, dict):
-                        continue
-                    _rows_index.setdefault(
-                        (str(_r.get("File Name", "")), _obj_base(_r.get("Object ID"))), []
-                    ).append(_r)
-
-                def _merge_channel_rows(rs):
-                    """Collapse one shape's per-channel rows into a single record.
-                    A key with the same value in every row (identity/EXIF/RF class)
-                    stays unprefixed; a key that varies by channel is emitted as
-                    '<Channel>_<key>'."""
-                    if len(rs) == 1:
-                        return {k: v for k, v in rs[0].items() if k != "Channel"}
-                    merged = _OD()
-                    keys = _OD()
-                    for _r in rs:
-                        for k in _r.keys():
-                            keys.setdefault(k, None)
-                    for k in keys:
-                        if k == "Channel":
-                            continue
-                        vals = [_r.get(k) for _r in rs]
-                        if all(v == vals[0] for v in vals):
-                            merged[k] = vals[0]
-                        else:
-                            for _r in rs:
-                                ch = str(_r.get("Channel") or "").strip()
-                                merged[f"{ch}_{k}" if ch else k] = _r.get(k)
-                    return merged
-
-                shp_stats_lookup = {}
-                for _g, _fp, _pd in polygons_to_process:
-                    _name = (_pd.get("name") if isinstance(_pd, dict) else None) or _g
-                    _matched = _rows_index.get((os.path.basename(_fp), str(_name)), [])
-                    _by_obj = _OD()
-                    for _r in _matched:
-                        _by_obj.setdefault(str(_r.get("Object ID")), []).append(_r)
-                    shp_stats_lookup[(_g, _fp)] = [
-                        _merge_channel_rows(rs) for rs in _by_obj.values()
-                    ]
+                # The group and the image tell whose row it is. A name does not:
+                # images in two folders can have the same one, and polygons of
+                # one image too (an import keeps the labels of the file).
+                norm, rows_of = functools.lru_cache(None)(layer_values.VL.norm), {}
+                for _r in data_rows or []:
+                    if isinstance(_r, dict):
+                        _image = norm(os.path.join(_r.get("Root Folder") or "", _r.get("File Name") or ""))
+                        rows_of.setdefault((_r.get("_group"), _image), []).append(_r)
+                shp_stats_lookup, shp_said = one_record_per_shape(
+                    {(_g, _fp): rows_of.get((_g, norm(_fp)), []) for _g, _fp, _pd in polygons_to_process})
                 if layer_rows:
-                    layer_said = layer_values.into_shapes(shp_stats_lookup, layer_rows, layer_jobs)
+                    shp_said.append(layer_values.into_shapes(shp_stats_lookup, layer_rows, layer_jobs))
                 logging.info(
                     f"[CSV export] Shapefile: prepared statistics for "
                     f"{sum(1 for v in shp_stats_lookup.values() if v)}/"
@@ -17714,7 +17680,7 @@ class ProjectTab(QtWidgets.QWidget):
             except Exception as e:
                 logging.error(f"[CSV export] Shapefile: could not attach CSV statistics, "
                               f"exporting geometry only: {e}")
-                shp_stats_lookup = None
+                shp_stats_lookup, shp_said = None, [f"the shapefile has no statistics ({e})"]
 
             # Geometry comes from the SHAPES THIS EXPORT ACTUALLY PROCESSED, not
             # from self.all_polygons. Passing the whole project put every polygon
@@ -17731,8 +17697,7 @@ class ProjectTab(QtWidgets.QWidget):
                 get_ax_path_fn=getattr(self, "_ax_path_for", None),
                 stats_lookup=shp_stats_lookup,
             )
-            if layer_said:
-                shp_warnings = [layer_said] + list(shp_warnings or [])
+            shp_warnings = [_s for _s in shp_said if _s] + list(shp_warnings or [])
 
             if not features:
                 warn_msg = "No features could be converted for shapefile export."
@@ -17753,7 +17718,8 @@ class ProjectTab(QtWidgets.QWidget):
 
             written_paths, notes = write_feature_collection(
                 features, shp_stem, field_order=fieldnames_raw)
-            shp_warnings = list(shp_warnings or []) + list(notes or [])
+            shp_warnings = list(notes or []) + shp_warnings
+            self._shapefile_said = list(notes or []) + [_s for _s in shp_said if _s]
 
             methods = {}
             for feat in features:
@@ -17810,7 +17776,9 @@ class ProjectTab(QtWidgets.QWidget):
 
         Returns
         -------
-        dict : (group_name, filepath) -> list[row_dict]
+        dict : (group_name, filepath) -> list[record]
+            One record for a polygon, one for each point of a point set, with
+            the statistics of all bands (shapefile_io.one_record_per_shape).
             An EMPTY list means process_polygon found nothing exportable for that
             shape (masked / out of image bounds / invalid) — callers should treat
             that the same way CSV would: no row, so skip the shape.
@@ -17883,7 +17851,7 @@ class ProjectTab(QtWidgets.QWidget):
             self._sklearn_predict_lock = threading.Lock()
         self._active_csv_delimiter = opts.get('csv_delimiter', ',')
         self.analysis_options = opts
-        opts = dict(opts, _no_rows={})                         # (see _note_no_rows)
+        opts = dict(opts, _no_rows={}, export_shapefile=True)  # (see _note_no_rows; and rows then tell their group)
 
         results = {}
         for group_name, by_fp in selected_polys.items():
@@ -17903,14 +17871,16 @@ class ProjectTab(QtWidgets.QWidget):
                     _note_no_rows(opts, group_name, filepath, polygon_dict, e)
                     rows = []
                 results[(group_name, filepath)] = rows or []
+        from .shapefile_io import one_record_per_shape
+        results, said_of_bands = one_record_per_shape(results)
         jobs = self._layer_jobs([(g, fp, pd) for g, by_fp in selected_polys.items() if isinstance(by_fp, dict)
                                  for fp, pd in by_fp.items() if isinstance(pd, dict)], opts)
         if jobs:
             from . import layer_values
             said = layer_values.into_shapes(results, self._rows_of_layers(jobs, opts, exif_data_dict, exif_tags), jobs)
             self._layers_note = "; ".join(x for x in (self._layers_note, said) if x)
-        self._no_statistics = [x for x in [_no_rows_text(opts, "statistics")] + self._layers_note.split("; ")
-                               if x and "measured too" not in x]
+        self._no_statistics = [x for x in [_no_rows_text(opts, "statistics")] + said_of_bands
+                               + self._layers_note.split("; ") if x and "measured too" not in x]
         return results
 
     # ---------------- the added layers (layer_values.py) ----------------
@@ -37157,7 +37127,8 @@ class ProjectTab(QtWidgets.QWidget):
             except Exception as e:
                 logging.warning(f"RF model load failed for stats: {e}")
                 model_loaded = False
-        return dict(opts, _no_rows={}), exif_data_dict, exif_tags, model_loaded      # (see _note_no_rows)
+        return (dict(opts, _no_rows={}, export_shapefile=False),                     # (see _note_no_rows)
+                exif_data_dict, exif_tags, model_loaded)
 
     def stats_rows_for_polygons(self, pairs, inputs=None):
         """process_polygon rows -- the CSV export's statistics -- for the given

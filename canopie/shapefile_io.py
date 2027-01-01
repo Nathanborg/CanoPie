@@ -9,7 +9,8 @@ import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from itertools import chain
 import functools
 import numpy as np
 import tifffile
@@ -223,9 +224,58 @@ def _dbf_safe_fieldname(name, used_upper):
     return candidate
 
 
+#: the most columns a table may have (its head, 32 bytes for each, tells its length in 16 bits), and those ArcGIS reads
+MOST_FIELDS, ARCGIS_FIELDS = 2000, 255
+
+
+def one_record_per_shape(lookup):
+    """The rows of a CSV as the records of a shapefile, which has one for each shape, not for each band.
+
+    lookup: {(group, image): the rows process_polygon made of it}, for each band and formula, and in a point set for each
+    point, which "_point" tells. Returns ({(group, image): [the records of its shapes]}, [what is to be said of them]).
+
+    What differs between the bands of a shape gets their names before its own (R_Mean, NDVI_Q5), and that in every shape:
+    where the bands of a crown have the same median, R_Median must not be empty. What is the same in all rows (the image,
+    the EXIF, the share of a class, of which the rows of formulas know nothing) keeps its name, as does all of an image
+    with one band."""
+    shapes, columns = {}, {k for k in set().union(*chain(*lookup.values())) if not k.startswith("_") or k == "_point"}
+    same = columns - {"Channel"}                       # those that are the same in all rows of each shape
+    for key, rows in lookup.items():
+        by_point = OrderedDict()
+        # (a set of points has a row of its classes too, which is no point's: they are in the rows of bands as well)
+        for r in [r for r in rows if "_point" in r] or rows:
+            by_point.setdefault(r.get("_point"), []).append(r)
+        shapes[key] = list(by_point.values())
+        for first, *others in shapes[key]:
+            for r in others:
+                same.difference_update([k for k in same if r.get(k) != first.get(k)])
+
+    def record(rs):
+        if len(rs) == 1:
+            return OrderedDict((k, v) for k, v in rs[0].items() if k in columns)
+        out, bands = OrderedDict(), [str(r.get("Channel") or "").strip() for r in rs]
+        for k in dict.fromkeys(chain(*rs)):
+            if k in same:
+                out[k] = rs[0].get(k)
+            elif k in columns and k != "Channel":
+                values = [r.get(k) for r in rs]
+                known = [v for v in values if v is not None or not k.startswith("Class ")] or [None]
+                if all(v == known[0] for v in known):
+                    out[k] = known[0]
+                out.update(zip([f"{band}_{k}" for band in bands], values))
+        return out
+    records = {key: [record(rs) for rs in made] for key, made in shapes.items()}
+    many = len(set().union(*chain(*records.values())) - {"_point"})
+    if many <= MOST_FIELDS:
+        return records, []
+    return ({key: [record(rs[:1]) for rs in made] for key, made in shapes.items()},
+            [f"the shapefile has the statistics of the first band only: those of all bands would make {many} "
+             "columns, too many for its table. The CSV has them all; with fewer statistics chosen they fit"])
+
+
 def write_dbf(dbf_path, features, legend_path=None, field_order=None):
     """
-    Write a DBF file using struct.
+    Write a DBF file using struct. Returns what is to be said of it ("" for nothing).
 
     Schema is derived from the UNION of every feature's property keys, not just the
     first feature's — once per-shape statistics are embedded, later features
@@ -299,6 +349,8 @@ def write_dbf(dbf_path, features, legend_path=None, field_order=None):
     num_records = len(features)
     header_length = 32 + 32 * len(fields) + 1
     record_length = 1 + sum(f[3] for f in fields)
+    if max(header_length, record_length) > 0xFFFF:             # (16 bits for each)
+        raise ValueError(f"{len(fields)} columns are too many for it")
 
     with open(dbf_path, 'wb') as f:
         # DBF Header
@@ -356,6 +408,8 @@ def write_dbf(dbf_path, features, legend_path=None, field_order=None):
                     lf.write(f'{short},"{safe_orig}"\n')
         except Exception as e:
             logging.warning(f"Failed to write field-name legend: {e}")
+    return (f"has {len(fields)} columns: QGIS reads all of them, ArcGIS only the first {ARCGIS_FIELDS}"
+            if len(fields) > ARCGIS_FIELDS else "")
 
 
 def write_shapefile(features, output_path, crs_wkt=None, shape_type=5, legend_path=None,
@@ -370,6 +424,8 @@ def write_shapefile(features, output_path, crs_wkt=None, shape_type=5, legend_pa
 
     For shape_type == 1, each feature's geometry must be a single [(x, y)] pair.
     For shape_type == 5, each feature's geometry is the polygon ring's points.
+
+    Returns what is to be said of its table ("" for nothing).
     """
     if not features:
         logging.warning("No features to write.")
@@ -501,9 +557,12 @@ def write_shapefile(features, output_path, crs_wkt=None, shape_type=5, legend_pa
     # DBF writing — same `written` list as shp/shx, so record N always describes
     # the correct geometry.
     try:
-        write_dbf(dbf_path, written, legend_path=legend_path, field_order=field_order)
+        return write_dbf(dbf_path, written, legend_path=legend_path, field_order=field_order)
     except Exception as e:
         logging.warning(f"Error writing DBF file: {e}")
+        if os.path.exists(dbf_path):       # half of it, or that of the shapefile this one replaces
+            os.remove(dbf_path)
+        return f"has no table, so no names and no statistics: {e}"
 
 
 def get_geotiff_transform(filepath, strict=False):
@@ -1008,13 +1067,13 @@ def json_polygons_to_features(all_polygons, project_folder,
         else a temp cache, else a legacy image-sidecar). Without it the crop/rotate/resize
         modifications cannot be undone and shapes are misplaced for edited images.
     stats_lookup : dict, optional
-        ``(group_name, filepath) -> list[row_dict]`` — the SAME per-shape statistics
+        ``(group_name, filepath) -> list[record]`` — the SAME per-shape statistics
         CSV export computes (see ``ProjectTab.compute_shapefile_stats``, which calls
         ``process_polygon`` directly, the canonical implementation CSV export itself
-        uses). When given:
-          - a 'polygon' shape's single row (if any) is merged into its feature's
+        uses), with those of all bands in one record (``one_record_per_shape``). When given:
+          - a 'polygon' shape's single record (if any) is merged into its feature's
             properties;
-          - a 'point' shape's list of rows (there is one row PER independently
+          - a 'point' shape's list of records (there is one PER independently
             measured point) each becomes its OWN Point feature, located at that
             row's own "Centroid X"/"Centroid Y" — which is already in the same
             export/.ax-frame pixel space this function maps through M_inv, so no
@@ -1060,6 +1119,14 @@ def json_polygons_to_features(all_polygons, project_folder,
 
     # Cache transforms per image filepath to avoid re-reading the same raster
     _transform_cache = {}
+
+    # The names of this run's statistics, whole and as a table cuts them. Also without the band, as older shapefiles have
+    # them: beside R_Mean, an old `Mean` would be read as a new one
+    measured = set().union(*(r for records in (stats_lookup or {}).values() for r in records or ()))
+    if measured:
+        ends = Counter(k.split("_", n)[n] for k in measured if not k.startswith("prop_") for n in range(1, 1 + k.count("_")))
+        measured |= {"Channel"} | {k for k in ends if ends[k] > 1}
+    measured |= {_dbf_safe_fieldname(k, set()) for k in measured}
 
     try:
         for group_name, by_filepath in all_polygons.items():
@@ -1181,6 +1248,15 @@ def json_polygons_to_features(all_polygons, project_folder,
                     p['gps_lon'] = float(coords.get('longitude') or 0.0)
                     return p
 
+                def _with_values(props, record):
+                    """The polygon's own attributes, then the statistics of this run. An attribute with the name of one
+                    came with a shapefile of CanoPie that was imported: it is the number of another image."""
+                    own = {k: v for k, v in (polygon_data.get('properties') or {}).items() if k not in measured}
+                    for k, v in {**own, **record}.items():
+                        if k not in props and k != '_point':
+                            props[k] = _sanitize_dbf_value(v)
+                    return props
+
                 def _stored_to_export(p):
                     """
                     Stored point -> .ax/export pixel frame. This is the ONE coordinate
@@ -1212,36 +1288,11 @@ def json_polygons_to_features(all_polygons, project_folder,
                 if extraction_type == 'point':
                     export_pts = [_stored_to_export(p) for p in points]
 
-                    # Attach stats per point where we can match confidently.
-                    # process_polygon emits rows in order but skips masked /
-                    # out-of-bounds points, so the counts can legitimately differ.
-                    row_for_idx = {}
-                    if rows:
-                        if len(rows) == len(export_pts):
-                            row_for_idx = dict(enumerate(rows))
-                        else:
-                            used = set()
-                            for r in rows:
-                                rx, ry = r.get('Centroid X'), r.get('Centroid Y')
-                                if rx is None or ry is None:
-                                    continue
-                                best_i, best_d = None, None
-                                for i, (ex, ey) in enumerate(export_pts):
-                                    if i in used:
-                                        continue
-                                    d = (ex - float(rx)) ** 2 + (ey - float(ry)) ** 2
-                                    if best_d is None or d < best_d:
-                                        best_i, best_d = i, d
-                                # Centroids are floored to whole pixels, so allow ~2px.
-                                if best_i is not None and best_d is not None and best_d <= 4.0:
-                                    row_for_idx[best_i] = r
-                                    used.add(best_i)
-                            if len(row_for_idx) < len(rows):
-                                warnings_list.append(
-                                    f"Point set '{polygon_data.get('name', group_name)}' on "
-                                    f"'{os.path.basename(filepath)}': matched "
-                                    f"{len(row_for_idx)}/{len(rows)} statistic rows to points."
-                                )
+                    # Each record tells which of the stored points is its own: those beside the image have none. (Where they
+                    # do not tell it, and are not as many as the points, no point gets one: it could be another's.)
+                    whose = range(len(rows)) if len(rows) == len(export_pts) else [None] * len(rows)
+                    record_of = {r.get('_point', i): {k: v for k, v in r.items() if k not in ('Centroid X', 'Centroid Y')}
+                                 for i, r in zip(whose, rows)}
 
                     for i, (ex, ey) in enumerate(export_pts):
                         pt_mod = np.array([ex, ey, 1.0], dtype=np.float64)
@@ -1249,22 +1300,7 @@ def json_polygons_to_features(all_polygons, project_folder,
                         px, py = float(pt_raw[0]), float(pt_raw[1])
                         geo_pt = pixel_to_geo([(px, py)], transform)[0] if transform else (px, py)
 
-                        props = _base_props(polygon_data.get('name', group_name), 'point')
-                        # User/imported attributes (PolygonManager's "Edit
-                        # properties") -- merged BEFORE stats so a CSV/stats
-                        # column of the same name still wins, matching the
-                        # precedence stats already has over the identity
-                        # fields below.
-                        for k, v in (polygon_data.get('properties') or {}).items():
-                            if k in props:
-                                continue
-                            props[k] = _sanitize_dbf_value(v)
-                        r = row_for_idx.get(i)
-                        if r:
-                            for k, v in r.items():
-                                if k in ('Centroid X', 'Centroid Y') or k in props:
-                                    continue
-                                props[k] = _sanitize_dbf_value(v)
+                        props = _with_values(_base_props(polygon_data.get('name', group_name), 'point'), record_of.get(i, {}))
                         features_list.append({'geometry': [geo_pt], 'properties': props,
                                               'crs_wkt': crs if transform else None})
                     continue
@@ -1290,23 +1326,7 @@ def json_polygons_to_features(all_polygons, project_folder,
                 if geo_points and geo_points[0] != geo_points[-1]:
                     geo_points.append(geo_points[0])
 
-                props = _base_props(polygon_data.get('name', group_name), extraction_type)
-                # User/imported attributes -- see the point-shape branch above
-                # for why this is merged before stats.
-                for k, v in (polygon_data.get('properties') or {}).items():
-                    if k in props:
-                        continue
-                    props[k] = _sanitize_dbf_value(v)
-                if rows:
-                    if len(rows) > 1:
-                        warnings_list.append(
-                            f"Polygon '{props['name']}' produced {len(rows)} stat rows; "
-                            "using the first."
-                        )
-                    for k, v in rows[0].items():
-                        if k in props:
-                            continue
-                        props[k] = _sanitize_dbf_value(v)
+                props = _with_values(_base_props(polygon_data.get('name', group_name), extraction_type), rows[0] if rows else {})
 
                 features_list.append({
                     'geometry': geo_points,
@@ -1382,11 +1402,13 @@ def write_feature_collection(features, output_stem, field_order=None):
                 continue
             # Only disambiguate by geometry when both kinds are present.
             sub_stem = stem + suffix if (pts and pgs) else stem
-            write_shapefile(feats_sub, sub_stem, crs_wkt=crs_wkt,
-                            shape_type=shape_type,
-                            legend_path=sub_stem + "_fields.csv",
-                            field_order=field_order)
+            said = write_shapefile(feats_sub, sub_stem, crs_wkt=crs_wkt,
+                                   shape_type=shape_type,
+                                   legend_path=sub_stem + "_fields.csv",
+                                   field_order=field_order)
             written.append(sub_stem + ".shp")
+            if said:
+                notes.append(f"'{os.path.basename(sub_stem)}.shp' {said}")
 
     return written, notes
 

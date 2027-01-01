@@ -127,7 +127,7 @@ def test_bundle_writes_a_shapefile_and_reports_success(synthetic_project, tmp_pa
     a = _write_geotiff(str(tmp_path / "a.tif"), 32620, 600000.0, 1000000.0)
     polygons_to_process = [("g", a, _shape(a))]
     data_rows = [{
-        "File Name": "a.tif", "Object ID": "a.tif", "Channel": "Gray",
+        "_group": "g", "Root Folder": str(tmp_path), "File Name": "a.tif", "Object ID": "a.tif", "Channel": "Gray",
         "Mean": 12.5, "Median": 12.0, "Pixel Count": 100,
     }]
 
@@ -137,6 +137,8 @@ def test_bundle_writes_a_shapefile_and_reports_success(synthetic_project, tmp_pa
 
     assert ok, f"export reported failure: {msg}"
     assert os.path.exists(str(tmp_path / "run.shp")), f"no shapefile written: {msg}"
+    from ..shapefile_io import read_dbf
+    assert read_dbf(str(tmp_path / "run.dbf"))[0]["Mean"] == 12.5
 
 
 def test_bundle_reports_failure_without_raising(synthetic_project, tmp_path):

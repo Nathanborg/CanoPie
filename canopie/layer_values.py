@@ -35,6 +35,7 @@ from . import ax_geometry as G
 from . import canopy_finder as CF
 from . import view_alignment as VA
 from . import viewer_layers as VL
+from .shapefile_io import MOST_FIELDS
 
 __all__ = ["Beside", "COLUMNS", "beside", "carry", "count", "files", "into_shapes", "jobs", "label_rows", "pixel",
            "placed_by"]
@@ -49,8 +50,6 @@ MOST_CORNERS = 64
 #: a part of a layer larger than this is not measured at once (lazy_analysis has the same limit)
 MAX_BYTES = 1024 * 1024 * 1024
 
-#: the most fields the table of a shapefile may have (its header's length is told in 16 bits), and those ArcGIS reads
-MOST_FIELDS, ARCGIS_FIELDS = 2000, 255
 #: the columns of a row that are statistics
 _STAT = re.compile(r"Pixel Count|Mean|Median|Standard Deviation|Scene .+|counts_[01]|Counts|Q\d+(\.\d+)?")
 #: what a record says of its place on the image, given anew for the layer
@@ -390,10 +389,10 @@ def into_shapes(lookup, rows, layer_jobs):
     for _g, _fp, record in layer_jobs:
         of = record["_layer"]
         number[(VL.norm(of["main"]), of["name"])] = of["number"]
-    of_shape = {}                                    # (image, Object ID) -> its fields
+    of_shape = {}                                    # (group, image, Object ID) -> its fields
     for row in sorted(rows, key=lambda r: number.get((image(r), r["Layer"]), 0)):
         n = number.get((image(row), row["Layer"]))
-        fields = of_shape.setdefault((image(row), str(row["Object ID"])), OrderedDict())
+        fields = of_shape.setdefault((row.get("_group"), image(row), str(row["Object ID"])), OrderedDict())
         fields[f"L{n}"] = row["Layer"]
         for k, v in row.items():
             if _STAT.fullmatch(str(k)):
@@ -403,12 +402,9 @@ def into_shapes(lookup, rows, layer_jobs):
     if len(have) + len(more) > MOST_FIELDS:
         return (f"the statistics of the added layers are not in the shapefile: {len(more)} more columns are too many "
                 "for one (the CSV has them)")
-    for (_group, fp), records in lookup.items():
+    for (group, fp), records in lookup.items():
         for r in records:
-            r.update(of_shape.get((VL.norm(fp), str(r.get("Object ID"))), {}))
-    if more and len(have) + len(more) > ARCGIS_FIELDS:
-        return (f"with the added layers the shapefile has {len(have) + len(more)} columns: QGIS reads all of them, "
-                f"ArcGIS only the first {ARCGIS_FIELDS}")
+            r.update(of_shape.get((group, VL.norm(fp), str(r.get("Object ID"))), {}))
     return ""
 
 
